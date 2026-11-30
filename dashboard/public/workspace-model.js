@@ -41,6 +41,26 @@
     CRAWLED_NOT_INDEXED: [3, "content", "Crawled, not indexed", "Review intent, duplication and useful internal links; submitting again is not a fix."],
     INDEXED: [4, "monitor", "Reported indexed", "Monitor the evidence date and changes; a historical report is not a live guarantee."],
   });
+  // The three counts worth acting on, instead of one "needs review" total: pages that answer with an error, pages a
+  // sitemap lists although they are blocked, and content only the owner can judge.
+  const BROKEN = ["SERVER_ERROR", "FETCH_FAILED", "BROKEN"];
+  const BLOCKED = [...BROKEN, "ROBOTS_BLOCKED", "NOINDEX", "REDIRECTS", "CANONICAL_ELSEWHERE", "NOT_HTML"];
+  const listed = v => v === 1 || v === true || v === "1" || v === "true";
+  function focusOf(bucket, flags, inSitemap) {
+    const out = [];
+    if (BROKEN.includes(bucket)) out.push("broken");
+    if (BLOCKED.includes(bucket) && listed(inSitemap)) out.push("conflicts");
+    if (!BLOCKED.includes(bucket) && (bucket === "GOOGLE_PICKED_OTHER" || flags.includes("TRUST_RISK") || flags.includes("NEAR_DUPLICATE"))) out.push("decisions");
+    return out;
+  }
+  function counts(items) {
+    const out = { broken: 0, conflicts: 0, decisions: 0, review: 0 };
+    for (const r of list(items)) {
+      for (const k of r.focus || []) out[k]++;
+      if (r.review) out.review++;
+    }
+    return out;
+  }
   function latest(...dates) {
     const valid = dates.filter(v => Number.isFinite(time(v)));
     return valid.sort((a, b) => time(b) - time(a))[0] || null;
@@ -85,7 +105,7 @@
         const followup = verification(row, owner, now);
         items.push({ ...row, url, site: meta.site, title: String(row.title || row.url), flags, owner, meta,
           tier, group, label, next: String(row.action || next), ignored: Object.hasOwn(owner, "ignored") ? owner.ignored === 1 || owner.ignored === true : flags.includes("IGNORED"),
-          paused: disabled.has(meta.site), auditAge, snapshotAge, followup,
+          paused: disabled.has(meta.site), auditAge, snapshotAge, followup, focus: focusOf(row.bucket, flags, row.in_sitemap),
           stale: snapshotAge === null || snapshotAge > 1.5 || auditAge === null || auditAge > 7,
           clicks: (num(row.gsc_clicks) || 0) + (num(row.bing_clicks) || 0),
           clicksKnown: num(row.gsc_clicks) !== null || num(row.bing_clicks) !== null,
@@ -102,6 +122,7 @@
     return items.filter(r => (!options.site || r.site === options.site)
       && (!options.group || r.group === options.group)
       && (options.includePaused || !r.paused) && (options.includeIgnored || !r.ignored)
+      && (!options.focus || (r.focus || []).includes(options.focus))
       && (options.mode === "all" || (options.mode === "followup" ? r.followup.key !== "untracked" : r.review))
       && (!q || (r.url + " " + r.title + " " + r.label + " " + r.flags.join(" ")).toLowerCase().includes(q)));
   }
@@ -114,5 +135,5 @@
     const fields = ["site", "url", "title", "bucket", "label", "checked_at", "inspected_at", "google_verdict", "reason", "next"];
     return [fields, ...rows.map(r => fields.map(k => r[k]))].map(row => row.map(cell).join(",")).join("\r\n");
   }
-  root.IndexWorkspace = Object.freeze({ build, select, verification, pageURL, age, num, setting, csv, TYPES });
+  root.IndexWorkspace = Object.freeze({ build, select, counts, verification, pageURL, age, num, setting, csv, TYPES });
 })(globalThis);
