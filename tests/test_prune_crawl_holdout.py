@@ -177,6 +177,20 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(wpc.rules["noindex"], {})
         self.assertEqual(self.reports[-1][1], "undone")
 
+    def test_an_undo_the_helper_does_not_take_is_undo_failed_and_can_be_retried(self):
+        wpc = FakeWP()
+        it = {"id": "a" * 16, "site": S, "url": U, "action": "noindex", "status": "approved"}
+        self.run_apply([it], wpc)
+        wpc.helper = False                              # the helper's route does not answer: the rule cannot be removed
+        self.run_apply([dict(it, status="undo")], wpc)
+        self.assertEqual(self.reports[-1][1], "undo_failed")
+        self.assertIn("still live", self.reports[-1][2])
+        self.assertEqual(self.db.execute("SELECT status FROM prune_ops").fetchone()[0], "applied")
+        wpc.helper = True
+        self.run_apply([dict(it, status="undo")], wpc)  # Retry undo
+        self.assertEqual(self.reports[-1][1], "undone")
+        self.assertEqual(wpc.rules["noindex"], {})
+
     def test_a_rule_the_site_does_not_serve_is_taken_back(self):
         wpc = FakeWP()
         it = {"id": "a" * 16, "site": S, "url": U, "action": "noindex", "status": "approved"}

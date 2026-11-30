@@ -180,9 +180,21 @@ class ApplyTests(unittest.TestCase):
             cl.apply(self.db, [self.item], {}, {S: wp}, self.report)
         wp.posts[(7, "posts")] += "<p>owner edit</p>"
         cl.apply(self.db, [dict(self.item, status="undo")], {}, {S: wp}, self.report)
-        self.assertEqual(self.reports[-1][1], "failed")
+        self.assertEqual(self.reports[-1][1], "undo_failed")         # the cut is still live: not a failed apply
         self.assertIn("edited after the cleanup", self.reports[-1][2])
         self.assertIn("owner edit", wp.posts[(7, "posts")])
+        self.assertEqual(self.db.execute("SELECT status FROM cleanup_ops").fetchone()[0], "applied")
+
+    def test_an_undo_whose_save_already_landed_is_finished_not_refused(self):
+        wp = FakeWP(self.raw)
+        with self.live(wp):
+            cl.apply(self.db, [self.item], {}, {S: wp}, self.report)
+        wp.posts[(7, "posts")] = self.raw                            # restored, but the save timed out on our side
+        saves = wp.saves
+        cl.apply(self.db, [dict(self.item, status="undo")], {}, {S: wp}, self.report)
+        self.assertEqual(self.reports[-1][1], "undone")
+        self.assertIn("already back", self.reports[-1][2])
+        self.assertEqual(wp.saves, saves)
 
     def test_wordpress_not_storing_the_change_restores_the_original(self):
         wp = FakeWP(self.raw, store_ok=False)
@@ -302,6 +314,50 @@ class ProposeTests(unittest.TestCase):
         self.assertEqual([x["url"] for x in out], [f"https://{S}/a/"])
         self.assertEqual(len(out[0]["sections"]), 7)
         self.assertEqual(out[0]["id"], cl.cleanup_id(f"https://{S}/a/"))
+        self.assertIs(out[0]["owner_only"], False)
+
+    def test_each_proposal_says_whether_only_the_owner_may_cut_it(self):
+        db = new_db()
+        sources = ("<h2>Sources and further reading</h2><p>We checked every study below against the original paper, "
+                   "and each link opens the publisher's own page so you can read the method yourself.</p>")
+        posts = {**{f"https://{S}/src{k}/": post(sources, f"s{k}") for k in range(6)},
+                 **{f"https://{S}/plain{k}/": post(BOILER, f"p{k}") for k in range(6)}}
+        for u, raw in posts.items():
+            db.execute("INSERT INTO link_corpus(url, site, post_id, post_type, modified, raw) VALUES(?,?,?,?,?,?)",
+                       (u, S, 1, "posts", "x", zlib.compress(raw.encode())))
+        with patch.object(cl.holdout, "assign", lambda *a, **k: set()):
+            out = {x["url"]: x for x in cl.propose(db, {}, [S])}
+        self.assertEqual(len(out), 12)
+        for k in range(6):
+            src, plain = out[f"https://{S}/src{k}/"], out[f"https://{S}/plain{k}/"]
+            self.assertEqual([c["heading"] for c in src["sections"]], ["Sources and further reading"])
+            self.assertIs(src["owner_only"], True)
+            self.assertEqual([c["kind"] for c in plain["sections"]], ["boilerplate"])
+            self.assertIs(plain["owner_only"], False)
+
+
+class ExcerptTests(unittest.TestCase):
+    LD = ('<script type="application/ld+json">{"@type":"FAQPage","@context":"https://schema.org","mainEntity":'
+          '[{"name":"What are the negatives of HIIT? {really}","@type":"Question","acceptedAnswer":{"text":"Too much '
+          'too often.","@type":"Answer"}}]}</script>')
+
+    def test_json_ld_markup_and_escaped_code_are_left_out(self):
+        body = f"<p>All references verified for accuracy as of 2026.</p><!-- gs-jsonld:start -->{self.LD}<p>Read on.</p>"
+        self.assertEqual(cl.excerpt(body), "All references verified for accuracy as of 2026. Read on.")
+        escaped = ('<p>Checked sources.</p><p>&lt;script type="application/ld+json"&gt;{"@type":"FAQPage"}&lt;/script&gt;'
+                   '</p><p>{"@type":"HowTo","step":[{"@type":"HowToStep","text":"a"},{"@type":"HowToStep"}]}</p>'
+                   '<p>&lt;div class="box"&gt;Plain words.&lt;/div&gt; 3 &lt; 4.</p><style>.x{color:red}</style>')
+        self.assertEqual(cl.excerpt(escaped), "Checked sources. Plain words. 3 < 4.")
+        self.assertEqual(cl.excerpt('<p>Before.</p>{"@type":"FAQPage","mainEntity":[{"name":"cut off'), "Before.")
+
+    def test_a_cut_section_carrying_faq_schema_shows_readable_text(self):
+        long = " ".join(f"word{k}" for k in range(60))
+        raw = (f"<h2>Intro</h2>{para(20)}<h2>Visual Examples From the WordPress Media Library</h2>"
+               f"<p>Short note.</p>{self.LD}<p>{long}</p><h2>Who should buy it</h2>{para(20)}")
+        cut = cl.find_cuts(raw)[0]
+        self.assertNotIn('{"@type"', cut["excerpt"])
+        self.assertTrue(cut["excerpt"].startswith("Short note. word0 word1"))
+        self.assertEqual(len(cut["excerpt"]), cl.EXCERPT_CHARS)
 
 
 if __name__ == "__main__":

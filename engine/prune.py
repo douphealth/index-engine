@@ -300,9 +300,33 @@ def live_state(url, action, target=None):
 
 # ---------------------------------------------------------------- apply / undo
 
-def apply(db, items, settings, clients, report):
+def _op(db, pid):
+    return db.execute("SELECT * FROM prune_ops WHERE id=?", (pid,)).fetchone()
+
+
+def _resync(db, it, report):
+    """A rule this PC already set whose report did not arrive: report it again instead of setting it twice."""
+    op = _op(db, it["id"])
+    if not op or op["status"] != "applied":
+        return False
+    report(it["id"], "applied", op["result"], op["applied_at"])
+    log(f"[prune] {it['url']}: already applied on this PC; the result was reported again")
+    return True
+
+
+def _blocked(site, wpc):
+    """Why the engine cannot touch this site's rules, or None."""
+    if site in EXCLUDED:
+        return f"not done: {site} {EXCLUDED[site]}"
+    if not wpc or not getattr(wpc, "ok", False):
+        return "no WordPress login for this site"
+    return None
+
+
+def apply(db, items, settings, clients, report, undo_only=False):
     """Apply approved prune proposals and process undo requests. Never acts on a proposal the owner has not approved.
-    report(id, status, result, applied_at) mirrors each outcome to the dashboard. Returns the sites changed."""
+    report(id, status, result, applied_at) mirrors each outcome to the dashboard. Returns the sites changed.
+    undo_only: process the undo requests and nothing else (changes are paused, but taking one back only lowers the risk)."""
     cap = max(0, min(MAX_PER_DAY, int(settings.get("prunes_per_site_per_day", DEFAULT_PER_DAY) or 0)))
     done = defaultdict(int)
     for r in db.execute("SELECT site FROM prune_ops WHERE status='applied' AND julianday('now') - julianday(applied_at) < 1"):
@@ -310,17 +334,17 @@ def apply(db, items, settings, clients, report):
     ready, touched = {}, set()
     for it in items:
         site, wpc = it["site"], clients.get(it["site"])
-        if it["status"] not in ("approved", "undo"):
-            continue
-        if site in EXCLUDED:
-            report(it["id"], "failed", f"not done: {site} {EXCLUDED[site]}", None)
-            continue
-        if not wpc or not getattr(wpc, "ok", False):
-            report(it["id"], "failed", "no WordPress login for this site", None)
+        if it["status"] not in ("approved", "undo") or (undo_only and it["status"] != "undo"):
             continue
         if it["status"] == "undo":
             if _undo(db, it, wpc, report):
                 touched.add(site)
+            continue
+        if _resync(db, it, report):
+            continue
+        why = _blocked(site, wpc)
+        if why:
+            report(it["id"], "failed", why, None)
             continue
         if done[site] >= cap:
             continue
@@ -379,9 +403,18 @@ def _apply_one(db, it, wpc):
 
 
 def _undo(db, it, wpc, report):
-    op = db.execute("SELECT * FROM prune_ops WHERE id=?", (it["id"],)).fetchone()
+    """Remove the rule. 'failed' only when this PC has nothing to undo; when the rule is recorded but could not be
+    removed, 'undo_failed': it is still live, and prune_ops keeps it as 'applied'."""
+    op = _op(db, it["id"])
     if not op:
         report(it["id"], "failed", "nothing recorded to undo on this PC", None)
+        return False
+    if op["status"] == "undone":                    # undone earlier, but that report did not arrive
+        report(it["id"], "undone", "already undone on this PC; the page is served as before", None)
+        return False
+    why = _blocked(it["site"], wpc)
+    if why:
+        report(it["id"], "undo_failed", f"{why}; the rule is still live", None)
         return False
     try:
         from .links import _log_change, purge
@@ -393,7 +426,7 @@ def _undo(db, it, wpc, report):
         _log_change(it["site"], f"- {now_iso()[:16]}Z | Index Engine prune queue | UNDO: {op['action']} removed from {op['url']}")
         return True
     except Exception as e:
-        report(it["id"], "failed", f"undo failed: {type(e).__name__}: {str(e)[:120]}", None)
+        report(it["id"], "undo_failed", f"undo failed, the rule is still live: {type(e).__name__}: {str(e)[:120]}", None)
         return False
 
 
