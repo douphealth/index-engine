@@ -2,15 +2,24 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex, nofollow">
 <title>Index Engine</title>
+<meta name="theme-color" content="#f4f5f8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0c0e13" media="(prefers-color-scheme: dark)">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Index Engine">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
 <link rel="stylesheet" href="/app.css">
 <script src="/theme.js"></script>
 <script src="/guide.js" defer></script>
 <script src="/ops.js" defer></script>
 <script src="/app.js" defer></script>
+<script src="/today.js" defer></script>
+<script src="/notify.js" defer></script>
 <script src="/shell.js" defer></script>
 </head>
 <body>
@@ -26,43 +35,46 @@
       <section class="nav-group" data-g="today">
         <button class="nav-label" type="button" aria-expanded="true" aria-controls="ng-today"><span>Today</span><svg class="chev" viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg></button>
         <div class="nav-items" id="ng-today">
-          <a href="#/" data-r=""><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 9.5 10 3l7 6.5V17h-4.5v-4.5h-5V17H3z"/></svg></span><span class="t">Action Center</span></a>
-          <a href="#/alerts" data-r="alerts"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 14V9a5 5 0 0 1 10 0v5l1.5 1.5h-13z"/><path d="M8.5 17.5h3"/></svg></span><span class="t">Alerts</span><span class="badge" id="b-alerts"></span></a>
+          <a href="#/" data-r=""><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 9.5 10 3l7 6.5V17h-4.5v-4.5h-5V17H3z"/></svg></span><span class="t">Today</span></a>
         </div>
       </section>
-      <section class="nav-group" data-g="grow">
-        <button class="nav-label" type="button" aria-expanded="true" aria-controls="ng-grow"><span>Grow</span><svg class="chev" viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg></button>
-        <div class="nav-items" id="ng-grow">
-          <a href="#/growth" data-r="growth"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 15l4.5-5 3.5 3L17 5"/><path d="M12.5 5H17v4.5"/></svg></span><span class="t">Growth</span></a>
+      <section class="nav-group" data-g="approvals">
+        <button class="nav-label" type="button" aria-expanded="true" aria-controls="ng-approvals"><span>Approvals</span><svg class="chev" viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg></button>
+        <div class="nav-items" id="ng-approvals">
+          <a href="#/prune" data-r="prune"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6h12"/><path d="M8 6V4.5h4V6"/><path d="M5.5 6l.8 10h7.4l.8-10"/><path d="M8.5 9v4.5M11.5 9v4.5"/></svg></span><span class="t">Prune queue</span><span class="badge" id="b-prune"></span></a>
+          <a href="#/cleanups" data-r="cleanups"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><circle cx="6" cy="6" r="2.2"/><circle cx="6" cy="14" r="2.2"/><path d="M8 7.2 16 13M8 12.8 16 7"/></svg></span><span class="t">Cleanups</span></a>
           <a href="#/links" data-r="links"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M8.5 11.5a3 3 0 0 0 4.2 0l3-3a3 3 0 0 0-4.2-4.2l-1 1"/><path d="M11.5 8.5a3 3 0 0 0-4.2 0l-3 3a3 3 0 0 0 4.2 4.2l1-1"/></svg></span><span class="t">Links</span><span class="badge" id="b-links"></span></a>
+          <a href="#/requests" data-r="requests"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 10 17 4l-4 13-3-5.5z"/><path d="m10 11.5 3-3.5"/></svg></span><span class="t">Request indexing</span></a>
+          <a href="#/fixes" data-r="fixes"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M12 4a3.5 3.5 0 0 0-3.3 4.7L3.5 14 6 16.5l5.3-5.2A3.5 3.5 0 0 0 16 8l-2.2 2.2-2-2L14 6a3.5 3.5 0 0 0-2-2z"/></svg></span><span class="t">Fixes</span></a>
+        </div>
+      </section>
+      <section class="nav-group" data-g="sites">
+        <button class="nav-label" type="button" aria-expanded="true" aria-controls="ng-sites"><span>Sites</span><svg class="chev" viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg></button>
+        <div class="nav-items" id="ng-sites">
+          <a href="#/sites" data-r="sites"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M3 10h14M10 3c2 2.2 2.8 4.6 2.8 7S12 14.8 10 17c-2-2.2-2.8-4.6-2.8-7S8 5.2 10 3z"/></svg></span><span class="t">All sites</span></a>
+          <a href="#/pages" data-r="pages"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h9"/></svg></span><span class="t">Pages</span></a>
+          <a href="#/growth" data-r="growth"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 15l4.5-5 3.5 3L17 5"/><path d="M12.5 5H17v4.5"/></svg></span><span class="t">Growth</span></a>
+          <a href="#/recovery" data-r="recovery"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10a6 6 0 1 0 2-4.5"/><path d="M4 4v3.5h3.5"/></svg></span><span class="t">Recovery</span></a>
+          <a href="#/revival" data-r="revival"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 11h3l2-5 3.5 9 2-4H17"/></svg></span><span class="t">Revival</span></a>
+          <a href="#/crawl" data-r="crawl"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="2.2"/><path d="M10 3v2.5M10 14.5V17M3 10h2.5M14.5 10H17M5 5l1.8 1.8M13.2 13.2 15 15M15 5l-1.8 1.8M6.8 13.2 5 15"/></svg></span><span class="t">Crawlers</span><span class="badge" id="b-crawl"></span></a>
           <a href="#/plan" data-r="plan"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 4h12v12H4z"/><path d="M7 8h6M7 11h6M7 14h3"/></svg></span><span class="t">Plan</span></a>
         </div>
       </section>
-      <section class="nav-group" data-g="recover">
-        <button class="nav-label" type="button" aria-expanded="true" aria-controls="ng-recover"><span>Recover</span><svg class="chev" viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg></button>
-        <div class="nav-items" id="ng-recover">
-          <a href="#/recovery" data-r="recovery"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10a6 6 0 1 0 2-4.5"/><path d="M4 4v3.5h3.5"/></svg></span><span class="t">Recovery</span></a>
-          <a href="#/prune" data-r="prune"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6h12"/><path d="M8 6V4.5h4V6"/><path d="M5.5 6l.8 10h7.4l.8-10"/><path d="M8.5 9v4.5M11.5 9v4.5"/></svg></span><span class="t">Prune queue</span><span class="badge" id="b-prune"></span></a>
-          <a href="#/revival" data-r="revival"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 11h3l2-5 3.5 9 2-4H17"/></svg></span><span class="t">Revival</span></a>
-          <a href="#/fixes" data-r="fixes"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M12 4a3.5 3.5 0 0 0-3.3 4.7L3.5 14 6 16.5l5.3-5.2A3.5 3.5 0 0 0 16 8l-2.2 2.2-2-2L14 6a3.5 3.5 0 0 0-2-2z"/></svg></span><span class="t">Fixes</span></a>
-          <a href="#/requests" data-r="requests"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 10 17 4l-4 13-3-5.5z"/><path d="m10 11.5 3-3.5"/></svg></span><span class="t">Requests</span></a>
-          <a href="/workspace"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h9"/></svg></span><span class="t">Issues workspace</span></a>
-        </div>
-      </section>
-      <section class="nav-group" data-g="measure">
-        <button class="nav-label" type="button" aria-expanded="true" aria-controls="ng-measure"><span>Measure</span><svg class="chev" viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg></button>
-        <div class="nav-items" id="ng-measure">
-          <a href="#/overview" data-r="overview"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16V9m4 7V4m4 12v-5m4 5V7"/></svg></span><span class="t">Analytics</span></a>
+      <section class="nav-group" data-g="activity">
+        <button class="nav-label" type="button" aria-expanded="true" aria-controls="ng-activity"><span>Activity</span><svg class="chev" viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg></button>
+        <div class="nav-items" id="ng-activity">
+          <a href="#/runs" data-r="runs"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="M10 6.5V10l2.5 1.5"/></svg></span><span class="t">Runs &amp; logs</span></a>
+          <a href="#/alerts" data-r="alerts"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 14V9a5 5 0 0 1 10 0v5l1.5 1.5h-13z"/><path d="M8.5 17.5h3"/></svg></span><span class="t">Alerts</span><span class="badge" id="b-alerts"></span></a>
           <a href="#/results" data-r="results"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="m7 10 2 2 4-4"/></svg></span><span class="t">Results</span></a>
-          <a href="#/crawl" data-r="crawl"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="2.2"/><path d="M10 3v2.5M10 14.5V17M3 10h2.5M14.5 10H17M5 5l1.8 1.8M13.2 13.2 15 15M15 5l-1.8 1.8M6.8 13.2 5 15"/></svg></span><span class="t">Crawlers</span><span class="badge" id="b-crawl"></span></a>
-          <a href="#/runs" data-r="runs"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="6.5"/><path d="M10 6.5V10l2.5 1.5"/></svg></span><span class="t">Runs</span></a>
+          <a href="#/overview" data-r="overview"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16V9m4 7V4m4 12v-5m4 5V7"/></svg></span><span class="t">Analytics</span></a>
         </div>
       </section>
-      <section class="nav-group" data-g="manage">
-        <button class="nav-label" type="button" aria-expanded="true" aria-controls="ng-manage"><span>Manage</span><svg class="chev" viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg></button>
-        <div class="nav-items" id="ng-manage">
-          <a href="#/connections" data-r="connections"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M7 3v4M13 3v4M5 7h10v3a5 5 0 0 1-10 0zM10 15v2"/></svg></span><span class="t">Connections</span></a>
+      <section class="nav-group" data-g="settings">
+        <button class="nav-label" type="button" aria-expanded="true" aria-controls="ng-settings"><span>Settings</span><svg class="chev" viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg></button>
+        <div class="nav-items" id="ng-settings">
           <a href="#/settings" data-r="settings"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6h7M15 6h1M4 14h1M9 14h7"/><circle cx="13" cy="6" r="2"/><circle cx="7" cy="14" r="2"/></svg></span><span class="t">Settings</span></a>
+          <a href="#/connections" data-r="connections"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M7 3v4M13 3v4M5 7h10v3a5 5 0 0 1-10 0zM10 15v2"/></svg></span><span class="t">Connections</span></a>
+          <a href="#/settings?section=notifications" data-r="notifications"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><rect x="6" y="2.5" width="8" height="15" rx="2"/><path d="M9 15h2"/></svg></span><span class="t">Notifications</span></a>
         </div>
       </section>
     </nav>
@@ -78,17 +90,32 @@
       <button class="btn icon" id="menu-btn" type="button" aria-label="Open navigation" aria-controls="side" aria-expanded="false">
         <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5.5h14M3 10h14M3 14.5h14"/></svg>
       </button>
-      <div class="page-title" id="page-title">Action Center</div>
+      <div class="page-title" id="page-title">Today</div>
       <span class="spacer"></span>
-      <button class="btn icon" id="jump-btn-top" type="button" aria-label="Search or jump to a page or website" title="Search or jump (Ctrl K)">
+      <button class="btn icon" id="jump-btn-top" type="button" aria-label="Search or jump to a page, a website or an action" title="Search or jump (Ctrl K)">
         <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="m13.5 13.5 3.5 3.5"/></svg>
       </button>
-      <span id="engine-pill" class="pill"><span class="dot"></span>engine</span>
-      <button class="btn primary" id="run-btn" type="button">Run now</button>
+      <!-- Everything OK? Filled from IndexGuide; #engine-pill inside it is filled by app.js versions that predate the chip. -->
+      <a id="status-chip" class="status-chip" href="#/" title="Today: is everything OK, and what needs you"><span id="engine-pill"><span class="dot"></span><span>Checking…</span></span></a>
+      <!-- Run now lives on Runs, on site pages and in Search or jump. This hidden button keeps older app.js versions that bind it working. -->
+      <button id="run-btn" type="button" hidden>Run now</button>
     </header>
-    <main id="app" tabindex="-1"><div class="empty">Loading…</div></main>
+    <main id="app" tabindex="-1">
+      <div class="today" aria-busy="true" aria-label="Loading">
+        <span class="skeleton card sk-verdict"></span>
+        <div class="today-col"><span class="skeleton card sk-card"></span><span class="skeleton card sk-card"></span><span class="skeleton card sk-card"></span></div>
+      </div>
+    </main>
   </div>
 </div>
+
+<nav class="tabbar" id="tabbar" aria-label="Sections">
+  <a href="#/" data-tab="today"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 9.5 10 3l7 6.5V17h-4.5v-4.5h-5V17H3z"/></svg><span>Today</span><span class="badge" id="b-today"></span></a>
+  <a href="#/approvals" data-tab="approvals"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 11.5 5.5 4h9l2.5 7.5V16H3z"/><path d="M3 11.5h4l1 2h4l1-2h4"/></svg><span>Approvals</span><span class="badge soft" id="b-approvals"></span></a>
+  <a href="#/sites" data-tab="sites"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M3 10h14M10 3c2 2.2 2.8 4.6 2.8 7S12 14.8 10 17c-2-2.2-2.8-4.6-2.8-7S8 5.2 10 3z"/></svg><span>Sites</span></a>
+  <a href="#/activity" data-tab="activity"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 10.5h3l2-5 4 9 2-4h3"/></svg><span>Activity</span></a>
+  <a href="#/settings" data-tab="settings"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6h7M15 6h1M4 14h1M9 14h7"/><circle cx="13" cy="6" r="2"/><circle cx="7" cy="14" r="2"/></svg><span>Settings</span></a>
+</nav>
 
 <dialog id="run-dlg">
   <form method="dialog" class="stack" id="run-form">
