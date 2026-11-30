@@ -35,6 +35,8 @@ jobs:
       - run: npm ci
       - name: Apply database migrations
         run: npx wrangler d1 migrations apply index-engine --remote --config wrangler.worker.jsonc
+      # npm run deploy builds functions/ into dist/worker and deploys wrangler.worker.jsonc, whose main is
+      # worker-entry.js: the dashboard plus the watchdog cron (every 15 minutes).
       - name: Build and deploy
         run: npm run deploy
       - name: Smoke test
@@ -43,6 +45,10 @@ jobs:
           test "$code" = "401" || { echo "expected 401 from /api/state without a session, got $code"; exit 1; }
           code=$(curl -s -o /dev/null -w "%{http_code}" https://index-engine-dashboard.papalexios.workers.dev/api/engine/state)
           test "$code" = "401" || { echo "expected 401 from /api/engine/state without the engine token, got $code"; exit 1; }
+          for path in api/notifications api/push/key; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" "https://index-engine-dashboard.papalexios.workers.dev/$path")
+            test "$code" = "401" || { echo "expected 401 from /$path without a session, got $code"; exit 1; }
+          done
           code=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Content-Type: application/json" -d '{"password":"x"}' https://index-engine-dashboard.papalexios.workers.dev/api/auth/login)
           test "$code" = "401" -o "$code" = "429" || { echo "expected 401 (or 429) for a wrong password, got $code"; exit 1; }
           curl -s https://index-engine-dashboard.papalexios.workers.dev/login | grep -q "Index Engine" || { echo "the login page did not load"; exit 1; }

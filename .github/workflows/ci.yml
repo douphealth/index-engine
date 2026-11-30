@@ -41,10 +41,22 @@ jobs:
       - run: npm ci
       - name: Syntax-check the page scripts
         run: for f in public/*.js; do node --check "$f"; done
-      - name: Test workflow guidance, evidence and queue behavior
-        run: node --test tests/*.test.cjs
+      - name: Test workflow guidance, evidence, queues, the API and the watchdog
+        run: npm test
       - name: Build the Worker
         run: npm run build
+      # The production Worker is worker-entry.js (the built functions plus the watchdog cron): bundle it as a deploy
+      # would, without deploying, and check it has both handlers and the cron schedule.
+      - name: Bundle the production Worker with its cron (dry run)
+        run: |
+          npx wrangler deploy --dry-run --config wrangler.worker.jsonc --outdir dist/bundle
+          node -e "import('./dist/bundle/worker-entry.js').then(({ default: w }) => {
+            if (typeof w.fetch !== 'function' || typeof w.scheduled !== 'function') throw new Error('the Worker bundle lacks fetch or scheduled');
+            console.log('Worker handlers:', Object.keys(w).join(', '));
+          })"
+          grep -o '"crons": \[[^]]*\]' wrangler.worker.jsonc
+          grep -q '"crons": \["\*/15 \* \* \* \*"\]' wrangler.worker.jsonc
+          grep -q '"main": "./worker-entry.js"' wrangler.worker.jsonc
 
   browser:
     # Match the explicitly pinned Playwright release; ubuntu-latest can change major versions.
