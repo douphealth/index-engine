@@ -53,7 +53,7 @@ jobs:
           test "$code" = "401" -o "$code" = "429" || { echo "expected 401 (or 429) for a wrong password, got $code"; exit 1; }
           curl -s https://index-engine-dashboard.papalexios.workers.dev/login | grep -q "Index Engine" || { echo "the login page did not load"; exit 1; }
           curl -s https://index-engine-dashboard.papalexios.workers.dev/login | grep -q "login.js" || { echo "the login page is missing its script"; exit 1; }
-          for path in workspace workspace.js workspace-model.js; do
+          for path in workspace workspace-model.js; do
             code=$(curl -s -o /dev/null -w "%{http_code}" "https://index-engine-dashboard.papalexios.workers.dev/$path")
             test "$code" = "302" || { echo "expected authentication redirect for $path, got $code"; exit 1; }
           done

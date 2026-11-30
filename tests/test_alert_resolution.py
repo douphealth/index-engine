@@ -33,6 +33,8 @@ def memory_db(resolution=True):
     db.row_factory = sqlite3.Row
     db.executescript(store.SCHEMA)
     for migration in store.MIGRATIONS:
+        if not resolution and "resolved_" in migration:
+            continue                                   # an install from before the resolution columns
         try:
             db.execute(migration)
         except sqlite3.OperationalError:

@@ -194,7 +194,7 @@ def _new_items(db, site, meta, found, waiting):
         if url in have and not (trusted and lm and have[url] and lm > have[url]):
             continue
         items[url] = (url, "page", lm.isoformat() if lm else now, None)
-    cap = config.AUDIT_SITE_MAX.get(site, SITEMAP_ITEMS_DEFAULT)
+    cap = min(config.AUDIT_SITE_MAX.get(site, SITEMAP_ITEMS_DEFAULT), SITEMAP_ITEMS_DEFAULT)   # a tick stays light
     ordered = sorted(items.values(), key=lambda x: (x[2], x[0]), reverse=True)
     return ordered[:cap], len(ordered) > cap
 

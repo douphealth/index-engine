@@ -140,7 +140,7 @@ def read_meta():
 # ---------------------------------------------------------------- WordPress (shared with publish.setup_gaps)
 
 def is_wordpress(site, meta):
-    return bool((meta or {}).get("wp")) or site in wp.SITE_DIRS or site in WORDPRESS_BY_CONFIG
+    return bool((meta or {}).get("wp")) or bool(wp.site_dir(site)) or site in WORDPRESS_BY_CONFIG
 
 
 def credentials_dir(site):

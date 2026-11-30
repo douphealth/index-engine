@@ -492,16 +492,4 @@ const TodayUI = (() => {
 /** The Today screen. The router calls it for "#/". */
 async function viewToday() { return TodayUI.view(); }
 
-// Until the router calls viewToday() for "#/" itself (ui-views), the old Action Center route hands over to it.
-if (typeof viewActionCenter === "function") {
-  viewActionCenter = function () {      // eslint-disable-line no-func-assign
-    const box = TodayUI.skeleton();
-    const title = document.getElementById("page-title");
-    if (title) title.textContent = "Today";
-    document.title = "Today · Index Engine";
-    viewToday().then((node) => box.replaceWith(node)).catch((e) => box.replaceWith(h("div", { class: "card empty", text: `Could not load: ${e.message}` })));
-    return box;
-  };
-}
-
 if (typeof module !== "undefined") module.exports = TodayModel;

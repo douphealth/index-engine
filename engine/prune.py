@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from . import config
+from . import config, util
 from .util import log, norm, now_iso
 
 MIN_AGE_DAYS = 120
@@ -196,7 +196,10 @@ def propose(db, results, sites):
 # ---------------------------------------------------------------- the helper
 
 def _wp(wpc, method, path, **kw):
-    return wpc.s.request(method, f"{wpc.base}/wp-json/{path}", timeout=60, **kw)
+    call = lambda: wpc.s.request(method, f"{wpc.base}/wp-json/{path}", timeout=60, **kw)
+    if method == "GET":
+        return util.retrying(call, what=f"{wpc.base} {path}")
+    return util.retrying_write(call, what=f"{wpc.base} {path}")    # never sent twice once it reached the server
 
 
 def helper_rules(wpc):

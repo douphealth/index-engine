@@ -43,7 +43,7 @@ from engine import (aiaccess, alerts, audit, bing, brain, cleanup, config, disco
                     queries, report, revival, sitemaps, store, submit, traffic, update, util, wp)
 from engine import results as measured  # noqa: E402
 from engine.dashboard import Dashboard, apply_state, cached_settings, register_sites, safe  # noqa: E402
-from engine import crawl, holdout, power, prune  # noqa: E402
+from engine import crawl, holdout, model, power, prune  # noqa: E402
 from engine.util import (days_since, load_credentials, log, log_text, now_iso, open_log, parse_ts, stage_report,  # noqa: E402
                          utf8_stdout)
 
@@ -1140,7 +1140,10 @@ def pipeline(db, args, sites):
     wp_sites = wp.wp_sites(sites)
     if not args.no_links and not args.no_creds:
         with stage("link proposals"):
-            proposals = links.propose(db, results, intel["link_gain"], wp_clients(wp_sites, db))
+            clients = wp_clients(wp_sites, db)
+            proposals = links.propose(db, results, intel["link_gain"], clients)
+            safe(model.mark_anchors, db, intel["actions"], proposals,
+                 scanned=[s for s, c in clients.items() if getattr(c, "ok", False)], what="anchor status")
     if not args.no_wp:                                              # from the stored content: no WordPress calls
         with stage("cleanup proposals"):
             intel["cleanups"] = cleanup.propose(db, results, wp_sites)

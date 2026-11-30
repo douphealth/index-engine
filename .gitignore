@@ -36,3 +36,6 @@ Thumbs.db
 
 # Local preview settings for the coding assistant
 .claude/
+
+# PC-local map of WordPress sites to their credentials folders (engine/wp.py site_dir)
+wp_sites.json

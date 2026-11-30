@@ -95,10 +95,9 @@
       <button class="btn icon" id="jump-btn-top" type="button" aria-label="Search or jump to a page, a website or an action" title="Search or jump (Ctrl K)">
         <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="m13.5 13.5 3.5 3.5"/></svg>
       </button>
-      <!-- Everything OK? Filled from IndexGuide; #engine-pill inside it is filled by app.js versions that predate the chip. -->
-      <a id="status-chip" class="status-chip" href="#/" title="Today: is everything OK, and what needs you"><span id="engine-pill"><span class="dot"></span><span>Checking…</span></span></a>
+      <!-- Everything OK? Filled by app.js renderChrome from IndexGuide. -->
+      <a id="status-chip" class="status-chip" href="#/" title="Today: is everything OK, and what needs you"><span class="dot"></span><span>Checking…</span></a>
       <!-- Run now lives on Runs, on site pages and in Search or jump. This hidden button keeps older app.js versions that bind it working. -->
-      <button id="run-btn" type="button" hidden>Run now</button>
     </header>
     <main id="app" tabindex="-1">
       <div class="today" aria-busy="true" aria-label="Loading">

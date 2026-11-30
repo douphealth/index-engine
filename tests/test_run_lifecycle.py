@@ -170,6 +170,7 @@ class Reaper(Sandbox):
         self.row(start.astimezone(dt.timezone.utc).isoformat(), dash_run_id=1)
         with ie.RunLock():
             ie.reap_dead_runs(self.db, FakeDash())
+        self.db.execute("UPDATE alerts SET pushed=1")      # the warning already reached the dashboard
         self.row(start.astimezone(dt.timezone.utc).isoformat(), dash_run_id=2)
         self.row(start.astimezone(dt.timezone.utc).isoformat(), dash_run_id=3)
         with ie.RunLock():

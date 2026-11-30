@@ -458,8 +458,8 @@ function noData() {
 }
 /** A page heading row: the title, then anything else (pills, a button), wrapping on a phone. */
 // Where the top bar already shows the page's name (under 961px), the page's own h1 stays for screen readers only.
-const HIDDEN = { position: "absolute", width: "1px", height: "1px", overflow: "hidden", clip: "rect(0 0 0 0)", whiteSpace: "nowrap" };
-const pageTitle = (title) => h("h1", { text: title, style: typeof matchMedia === "function" && matchMedia("(max-width: 960px)").matches ? HIDDEN : null });
+// On narrow screens the top bar already shows the title (#page-title): the page's own h1 stays for screen readers.
+const pageTitle = (title) => h("h1", { class: "page-h1", text: title });
 const pageHead = (title, ...rest) => {
   const tools = rest.filter(Boolean);
   return h("div", { class: "page-head" }, pageTitle(title), tools.length ? h("div", { class: "row" }, ...tools) : null);
