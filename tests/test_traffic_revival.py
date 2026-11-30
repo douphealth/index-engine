@@ -374,7 +374,58 @@ class AlertTests(unittest.TestCase):
         self.assertEqual(self.kinds(), ["bing_index_bloat"])               # 10 days later: still suppressed
         self.db.execute("UPDATE alerts SET at=datetime('now','-31 days')")
         revival.raise_alerts(self.db, self.results(now=1000, prev=1000, findings=f))
+        self.assertEqual(self.kinds(), ["bing_index_bloat", "bing_index_bloat"])   # no numbers to compare: monthly as before
+
+    @staticmethod
+    def bloat(ratio):
+        return [{"kind": "index_bloat", "severity": "warn", "ratio": ratio,
+                 "message": f"Bing reports {ratio * 1000:,.0f} pages in its index for a site with 1,000 URLs the engine can find "
+                            f"({ratio:.0f} times as many). Check Bing Webmaster Tools."}]
+
+    @staticmethod
+    def robots(share):
+        return [{"kind": "robots_blocked", "severity": "warn", "share": share,
+                 "message": f"{share:.0f}% of the URLs Bing tried last week (900) were blocked by robots.txt."}]
+
+    def month_later(self, findings):
+        self.db.execute("UPDATE alerts SET at=datetime('now','-31 days')")
+        revival.raise_alerts(self.db, self.results(now=1000, prev=1000, findings=findings))
+
+    def test_unchanged_bing_bloat_is_not_raised_again_next_month(self):
+        revival.raise_alerts(self.db, self.results(now=1000, prev=1000, findings=self.bloat(49)))
+        self.month_later(self.bloat(49))
+        self.month_later(self.bloat(55))                                  # +12%: still the same finding
+        self.assertEqual(self.kinds(), ["bing_index_bloat"])
+
+    def test_bing_bloat_from_49_to_70_is_raised_again(self):
+        revival.raise_alerts(self.db, self.results(now=1000, prev=1000, findings=self.bloat(49)))
+        self.month_later(self.bloat(70))                                  # +43%
         self.assertEqual(self.kinds(), ["bing_index_bloat", "bing_index_bloat"])
+        self.month_later(self.bloat(75))                                  # compared with 70 now: +7%
+        self.assertEqual(len(self.kinds()), 2)
+
+    def test_robots_blocked_share_must_rise_15_points(self):
+        revival.raise_alerts(self.db, self.results(now=1000, prev=1000, findings=self.robots(30)))
+        self.month_later(self.robots(40))
+        self.assertEqual(self.kinds(), ["bing_robots_blocked"])
+        self.month_later(self.robots(46))
+        self.assertEqual(self.kinds(), ["bing_robots_blocked", "bing_robots_blocked"])
+
+    def test_an_alert_from_before_the_numbers_were_kept_is_read_from_its_text(self):
+        self.db.execute("INSERT INTO alerts(at, site, url, kind, severity, message) VALUES(datetime('now','-40 days'), 'a.example', NULL, "
+                        "'bing_index_bloat', 'warn', ?)", (self.bloat(49)[0]["message"],))
+        revival.raise_alerts(self.db, self.results(now=1000, prev=1000, findings=self.bloat(50)))
+        self.assertEqual(len(self.kinds()), 1)
+        revival.raise_alerts(self.db, self.results(now=1000, prev=1000, findings=self.bloat(62)))
+        self.assertEqual(len(self.kinds()), 2)
+
+    def test_bing_health_findings_carry_their_numbers(self):
+        db = self.db
+        db.execute("INSERT INTO bing_crawl(site, day, crawled, in_index, errors, c4xx, c5xx, robots, timeouts, dns, in_links) "
+                   "VALUES('a.example', '2026-11-28', 1000, 49000, 0, 0, 0, 600, 0, 0, 0)")
+        db.executemany("INSERT INTO urls(url, site, in_sitemap) VALUES(?, 'a.example', 1)", [(f"https://a.example/{i}",) for i in range(1000)])
+        found = {f["kind"]: f for f in traffic.bing_health(db, "a.example")["findings"]}
+        self.assertEqual((found["index_bloat"]["ratio"], found["robots_blocked"]["share"]), (49.0, 37.5))
 
 
 if __name__ == "__main__":

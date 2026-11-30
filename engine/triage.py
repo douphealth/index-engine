@@ -111,10 +111,10 @@ def load_site(db, site):
                COALESCE(p.gsc_clicks,0) AS gsc_clicks, COALESCE(p.gsc_impr,0) AS gsc_impr,
                COALESCE(p.gsc_recent_impr,0) AS recent, COALESCE(p.bing_clicks,0) AS bing_clicks,
                COALESCE(p.bing_impr,0) AS bing_impr,
-               b.checked_at AS bing_checked, b.last_crawled AS bing_crawled,
+               b.checked_at AS bing_checked, b.last_crawled AS bing_crawled, pt.g_end AS impr_end,
                (SELECT MAX(submitted_at) FROM submissions s WHERE s.url=u.url AND s.http_status BETWEEN 200 AND 299) AS submitted_at
         FROM urls u LEFT JOIN audits a ON a.url=u.url LEFT JOIN gsc g ON g.url=u.url
-        LEFT JOIN perf p ON p.url=u.url LEFT JOIN bing_info b ON b.url=u.url
+        LEFT JOIN perf p ON p.url=u.url LEFT JOIN bing_info b ON b.url=u.url LEFT JOIN page_trend pt ON pt.url=u.url
         WHERE u.site=? AND (u.in_sitemap=1 OR u.in_wp=1)""", (site,)).fetchall()
 
 
@@ -140,6 +140,14 @@ def link_graph(db, site, urls):
             if in_content:
                 pair[1].add(src)
     return {k: (len(a), len(c)) for k, (a, c) in counts.items()}, out_of
+
+
+def verdict_is_newer(r, st):
+    """True when Google's not-indexed verdict was given after the last day the page's impressions can be from (the end
+    of its Search data, page_trend): the impressions are older news than the verdict. Recent impressions otherwise count
+    as indexed. On 30 Nov 2026, 72 pages read as indexed from impressions while their latest inspection said not indexed."""
+    end, at = _g(r, "impr_end", None), _g(r, "inspected_at", None)
+    return st in ("crawled", "discovered", "unknown") and bool(end and at) and str(at)[:10] > str(end)[:10]
 
 
 def classify(r, inl, audit_coverage, dup, dup_title, site=""):
@@ -209,7 +217,7 @@ def classify(r, inl, audit_coverage, dup, dup_title, site=""):
         flags.append("NOT_IN_SITEMAP")              # only here: sitemap plugins rightly omit noindexed/redirected posts
     st = state_of(r["coverage"], r["verdict"])
     cov = r["coverage"] or ""
-    if r["recent"] or st == "indexed":
+    if st == "indexed" or (r["recent"] and not verdict_is_newer(r, st)):
         return "INDEXED", flags, cov or f"{r['recent']} Google impressions in the last {config.EVIDENCE_DAYS} days", ""
     if st == "other" and any(s in cov.lower() for s in STALE_STATES):
         return ("GOOGLE_STALE", flags, f"Google last saw: {cov} (crawled {(r['last_crawl'] or '?')[:10]})",
@@ -333,15 +341,51 @@ def link_plan(rows, buckets, inl_src, per_site=200):
     return plan
 
 
+FAILED_ANSWERS = {"BROKEN", "SERVER_ERROR", "FETCH_FAILED"}
+OUTAGE_SHARE = 0.8          # this share of a site's sitemap conflicts failing on one day, ...
+OUTAGE_LATER_MIN = 20       # ... with at least this many pages fetched on later days ...
+OUTAGE_LATER_BAD = 0.05     # ... and at most this share of those failing, reads as a passing outage
+
+
+def _failed(r):
+    return r["status"] is None or r["status"] >= 400
+
+
+def passing_outage(rows, buckets):
+    """{"day", "n", "codes", "later"} when most of the site's sitemap conflicts are error answers from a single day and
+    the pages fetched on later days answered normally: a passing fault of the site, not broken pages. None otherwise.
+    tenderatlas.shop: 1,230 pages answered 404 on 25 Nov 2026 when its database read cap ran out, and every page fetched
+    from 27 Nov on answered 200, yet the diagnosis told the owner to drop 1,326 pages from the sitemap."""
+    listed = [r for r in rows if r["in_sitemap"] and buckets[r["url"]][0] in BLOCKERS]
+    by_day = Counter((r["checked_at"] or "")[:10] for r in listed if buckets[r["url"]][0] in FAILED_ANSWERS and r["checked_at"])
+    if not listed or not by_day:
+        return None
+    day, n = by_day.most_common(1)[0]
+    if n < OUTAGE_SHARE * len(listed):
+        return None
+    later = [r for r in rows if r["checked_at"] and r["checked_at"][:10] > day]
+    if len(later) < OUTAGE_LATER_MIN or sum(map(_failed, later)) > OUTAGE_LATER_BAD * len(later):
+        return None
+    codes = Counter("no answer" if r["status"] is None else f"HTTP {r['status']}" for r in listed
+                    if (r["checked_at"] or "")[:10] == day and buckets[r["url"]][0] in FAILED_ANSWERS)
+    return {"day": day, "n": n, "codes": dict(codes.most_common(3)), "later": len(later)}
+
+
 def site_diagnosis(counts, meta, missing=0, conflicts=0, excluded=None, blocked_earners=(0, 0), near_dup=(0, 0), thin=0,
-                   trust=0, heavy=0):
-    """Plain-English verdict for the whole site."""
+                   trust=0, heavy=0, outage=None):
+    """Plain-English verdict for the whole site. outage: passing_outage() for the site, or None."""
     excluded = excluded or Counter()
     indexable = sum(n for b, n in counts.items() if b not in BLOCKERS and b != "NOT_CHECKED")
     known = sum(counts.get(b, 0) for b in ("INDEXED", "CRAWLED_NOT_INDEXED", "DISCOVERED_NOT_INDEXED", "UNKNOWN_TO_GOOGLE",
                                            "GOOGLE_STALE", "GOOGLE_PICKED_OTHER"))
     msgs = []
-    if conflicts:
+    if outage:
+        codes = ", ".join(f"{n:,} {code}" for code, n in outage["codes"].items())
+        msgs.append(("info", f"{plural(outage['n'], 'URL')} listed in a sitemap answered an error on {outage['day']} ({codes}), "
+                             f"and the {outage['later']:,} pages fetched since answered normally: probably a passing outage on "
+                             f"{outage['day']}; the pages are being checked again."))
+        conflicts -= outage["n"]
+    if conflicts > 0:
         msgs.append(("fix", f"{plural(conflicts, 'URL')} listed in a sitemap but blocked (noindex, redirect, error, robots or canonical "
                             "elsewhere). Mixed signals: fix each page or drop it from the sitemap (fix_technical.csv)."))
     if missing:
@@ -437,7 +481,7 @@ def run(db, sites, with_manual=True):
             if bucket not in BLOCKERS and (r["jsonld_errors"] or 0) > 0:
                 flags.append("SCHEMA_ERROR")
             extra = detail(bucket, flags, r, dups.get(r["url"]), dup_title.get(r["url"]), inl)
-            if r["inspected_at"] and r["coverage"] and bucket not in BLOCKERS and not r["recent"]:
+            if r["inspected_at"] and r["coverage"] and bucket not in BLOCKERS and (not r["recent"] or bucket != "INDEXED"):
                 reason += f" [Google checked {r['inspected_at'][:10]}]"
             if bucket == "INDEXED":
                 action = ""
@@ -461,7 +505,8 @@ def run(db, sites, with_manual=True):
         heavy = sum(1 for b, f in buckets.values() if "HEAVY_PAGE" in f)
         diag = site_diagnosis(counts, meta, sum(1 for _, f in buckets.values() if "NOT_IN_SITEMAP" in f), conflicts, excluded,
                               (len(earners), sum(r["bing_clicks"] for r in earners)),
-                              (len(nd), sum(1 for r in nd if r["bing_clicks"])), thin, trust, heavy)
+                              (len(nd), sum(1 for r in nd if r["bing_clicks"])), thin, trust, heavy,
+                              outage=passing_outage(rows, buckets))
         plan = link_plan(rows, buckets, inl_src)
         manual = manual_queue(db, site, rows, buckets, owner) if with_manual else []
         snap = {"total": len(rows), "audited": audited, "buckets": dict(counts), "conflicts": conflicts,
@@ -490,20 +535,21 @@ def _queue_manual(db, picked, rows, buckets):
     return [{"url": u, "bucket": buckets[u][0], "value": value_score(by_url[u])} for u in picked]
 
 
-def manual_portfolio(db, results, gain=None, skip=()):
+def manual_portfolio(db, results, gain=None, skip=(), skip_urls=()):
     """One short list across every site, at most MANUAL_QUEUE_TOTAL in all and MANUAL_QUEUE_PER_SITE per site: each
     site's best page in turn (best first: today's picks, then a fixed problem, never seen, seen-not-crawled), so one
     site with many stale verdicts does not take every slot. Returns {site: [items]} for every site in results.
 
     Search Console takes about 10 manual requests a day per property, but the owner is one person: a list of 10 per
     site (220 a day over 22 sites) was never worked through (1,319 pages listed from 23 Oct to 27 Nov 2026, none
-    marked done). skip: sites left out, for example ones Google has demoted as a whole, where a request cannot help."""
+    marked done). skip: sites left out, for example ones Google has demoted as a whole, where a request cannot help.
+    skip_urls: pages the prune queue wants to noindex or redirect (asking Google to index them says the opposite)."""
     pool = []
     for site, res in results.items():
         if site in skip:
             continue
         for rank, (sticky, odds, worth, url) in enumerate(manual_candidates(db, site, res["rows"], res["buckets"],
-                                                                            res.get("owner"), gain)):
+                                                                            res.get("owner"), gain, skip_urls)):
             pool.append(((sticky, rank, odds, worth, site), url, site))
     pool.sort()
     per_site, out, total = Counter(), {site: [] for site in results}, 0
@@ -519,16 +565,36 @@ def manual_portfolio(db, results, gain=None, skip=()):
             for site, urls in out.items()}
 
 
-def manual_candidates(db, site, rows, buckets, owner=None, gain=None):
-    """Pages of one site where a manual request can help, best first, as (sticky, odds, worth, url); writes nothing."""
+def pruned_urls(db):
+    """Pages the prune queue has set to noindex or redirected (still applied)."""
+    try:
+        return {r[0] for r in db.execute("SELECT url FROM prune_ops WHERE status='applied'")}
+    except Exception:                                 # an older database without the table
+        return set()
+
+
+def crawled_after_listing(r, queued_at):
+    """Google crawled the page after it went on the request list (and the page has not changed since): the request,
+    made or not, has nothing left to do."""
+    lc, q, lm = parse_ts(_g(r, "last_crawl", None)), parse_ts(queued_at), parse_ts(_g(r, "lastmod", None))
+    return bool(lc and q and lc > q) and not (lm and lm > lc)
+
+
+def manual_candidates(db, site, rows, buckets, owner=None, gain=None, skip_urls=()):
+    """Pages of one site where a manual request can help, best first, as (sticky, odds, worth, url); writes nothing.
+    Left out: pages the prune queue wants gone (skip_urls, or a prune applied) and pages Google crawled after they
+    were listed (they retire from the list; listing_outcomes counts them)."""
     owner = owner or {}
     gain = gain or {}
+    skip_urls = set(skip_urls) | pruned_urls(db)
     by_url = {r["url"]: r for r in rows}
     eligible = []
     for u, (b, f) in buckets.items():
         r = by_url[u]
         if "THIN" in f or "SOFT_404" in f or "NEAR_DUPLICATE" in f or "IGNORED" in f or "TEMPLATE_ARTIFACT" in f:
             continue                                  # a request cannot help until the page itself is fixed
+        if u in skip_urls:
+            continue                                  # the prune queue wants it noindexed or redirected
         done = owner.get(u) and owner[u]["requested_at"]
         if done and (days_since(done) or 0) < config.MANUAL_REQUEUE_DAYS:
             continue                                  # the owner requested it in Search Console recently
@@ -539,6 +605,8 @@ def manual_candidates(db, site, rows, buckets, owner=None, gain=None):
         if not ok:
             continue
         q = db.execute("SELECT queued_at FROM manual_queue WHERE url=?", (u,)).fetchone()
+        if q and crawled_after_listing(r, q["queued_at"]):
+            continue                                  # retired: Google came by after it was listed
         age = days_since(q["queued_at"]) if q else None
         # Best odds first: a fixed problem, then never seen, then seen-not-crawled; a crawled page whose lastmod
         # moved goes last, because lastmod also moves on re-saves without real edits.
@@ -551,3 +619,16 @@ def manual_candidates(db, site, rows, buckets, owner=None, gain=None):
             eligible.append((1, odds, worth, u))
     eligible.sort()
     return eligible
+
+
+def listing_outcomes(db, days=30):
+    """What became of the pages put on the request list in the last `days` days: {"days", "listed",
+    "crawled_after_listing"}. A page Google crawled after it was listed retires from the list (manual_candidates),
+    whether or not the owner pressed the button: in Oct-Nov 2026 almost none were marked done."""
+    rows = db.execute("""SELECT m.queued_at, g.last_crawl FROM manual_queue m LEFT JOIN gsc g ON g.url=m.url
+                         WHERE julianday('now') - julianday(m.queued_at) < ?""", (days,)).fetchall()
+    crawled = 0
+    for r in rows:
+        lc, q = parse_ts(r["last_crawl"]), parse_ts(r["queued_at"])
+        crawled += bool(lc and q and lc > q)
+    return {"days": days, "listed": len(rows), "crawled_after_listing": crawled}

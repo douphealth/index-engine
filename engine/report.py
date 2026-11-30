@@ -62,6 +62,26 @@ def indexed_share(buckets):
     return buckets.get("INDEXED", 0) / known if known >= 20 else None
 
 
+CHANGE_DAYS = 28
+
+
+def indexed_change(db, site, now_indexed, today=None):
+    """How many more (or fewer) pages Google indexes than at the site's earliest snapshot of the last CHANGE_DAYS days,
+    e.g. '+925 indexed in 5 days'; '' when there is no earlier day to compare with. A share of the checked pages
+    misleads while the checked sample grows: tenderatlas.shop read '-26 pts' while it went from 0 to 925 indexed pages."""
+    today = today or dt.datetime.now(dt.timezone.utc).date()
+    since = (today - dt.timedelta(days=CHANGE_DAYS)).isoformat()
+    row = db.execute("SELECT run_at, data FROM snapshots WHERE site=? AND run_at >= ? ORDER BY run_at LIMIT 1",
+                     (site, since)).fetchone()
+    if not row:
+        return ""
+    days = (today - dt.date.fromisoformat(row["run_at"][:10])).days
+    if days < 1:
+        return ""
+    then = (json.loads(row["data"]).get("buckets") or {}).get("INDEXED", 0)
+    return f"{now_indexed - then:+,} indexed in {days} day{'' if days == 1 else 's'}"
+
+
 def _csv(path, rows, fields):
     with open(path, "w", newline="", encoding="utf-8-sig") as fh:
         w = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
@@ -103,11 +123,6 @@ def write(db, results):
     summary = []
     for site, res in results.items():
         c = res["counts"]
-        base = None
-        for snap in db.execute("SELECT data FROM snapshots WHERE site=? ORDER BY run_at", (site,)):
-            base = indexed_share(json.loads(snap["data"])["buckets"])
-            if base is not None:
-                break
         now_share = indexed_share(c)
         summary.append({"site": site, "urls": sum(c.values()), "conflicts": res["snapshot"]["conflicts"],
                         "excluded": res["snapshot"]["excluded"],
@@ -117,7 +132,7 @@ def write(db, results):
                         "not_inspected": c.get("NOT_INSPECTED", 0) + c.get("NOT_CHECKED", 0),
                         "bing_earners": res["snapshot"]["bing_earners"], "indexnow": res["meta"].get("indexnow", "not checked"),
                         "indexed_share": f"{now_share:.0%}" if now_share is not None else "",
-                        "share_change": f"{(now_share - base) * 100:+.0f} pts" if now_share is not None and base is not None else ""})
+                        "indexed_change": indexed_change(db, site, c.get("INDEXED", 0))})
     _csv(out / "summary.csv", summary, list(summary[0]) if summary else ["site"])
     (out / "report.html").write_text(render(results, summary, rows, plan, glinks), encoding="utf-8")
     return out / "report.html"
@@ -142,7 +157,7 @@ def render(results, summary, rows, plan, glinks=None):
         f"{_num(s['excluded'], 'muted')}{_num(s['indexed'], 'good')}{_num(s['crawled_not_indexed'])}{_num(s['discovered_not_indexed'])}"
         f"{_num(s['unknown'])}{_num(s['stale_or_other'])}{_num(s['not_inspected'], 'muted')}{_num(s['bing_earners'])}"
         f"<td>{e(str(s['indexnow']))}</td><td class=n>{e(s['indexed_share'] or '-')}"
-        f"{' <span class=sub>(' + e(s['share_change']) + ')</span>' if s['share_change'] else ''}</td></tr>" for s in summary)
+        f"{' <span class=sub>(' + e(s['indexed_change']) + ')</span>' if s['indexed_change'] else ''}</td></tr>" for s in summary)
 
     sections = []
     for site, res in results.items():
@@ -213,7 +228,7 @@ table.todo td:first-child{{max-width:340px;word-break:break-word}}ul.diag li{{ma
 </div>
 <div class=wrap><table><thead><tr><th>Site</th><th>URLs</th><th>In sitemap, blocked</th><th>Kept out</th><th>Indexed</th>
 <th>Crawled, not idx</th><th>Discovered</th><th>Unknown</th><th>Stale / other</th><th>No data yet</th><th>Bing earners</th><th>IndexNow</th>
-<th>Indexed share of checked (change)</th></tr></thead>
+<th>Indexed share of checked (change in indexed pages, {CHANGE_DAYS} days)</th></tr></thead>
 <tbody>{site_rows}</tbody></table></div>
 {''.join(sections)}
 <div class=note><b>How to read this.</b> Google's state per URL comes from the URL Inspection API (2,000 checks/day per property) or

@@ -41,6 +41,7 @@ KEEP_DAYS = 30                  # Cloudflare keeps 4 weeks and 3 days; a day is 
 ROW_LIMIT = 10000               # rows per query: a day of one zone has far fewer distinct paths and statuses
 ERROR_SHARE = 0.10              # this share of a day's Googlebot fetches answered 5xx or 429 is an alert...
 ERROR_MIN_HITS = 20             # ... when Googlebot fetched at least this many pages that day
+ERROR_URGENT_HITS = 100         # ... and urgent when it happened on this many fetches, or on two days in a row
 MISSING_SHARE = 0.15            # this share of a week's Googlebot fetches answered 404/410 is crawl spent on nothing...
 MISSING_MIN_HITS = 100          # ... worth a warning when the week had at least this many fetches
 
@@ -428,16 +429,27 @@ def after_changes(db, days=30):
     return {"kinds": out, "pages": sorted(pages_, key=lambda x: x["changed"], reverse=True)[:300]}
 
 
+def day_errors(db, site, day):
+    """(Googlebot fetches, of which answered 5xx or 429) on one day."""
+    r = db.execute("""SELECT SUM(hits), SUM(CASE WHEN status>=500 OR status=429 THEN hits ELSE 0 END)
+                      FROM crawl_hits WHERE site=? AND day=? AND bot='google'""", (site, day)).fetchone()
+    return r[0] or 0, r[1] or 0
+
+
+def _over(n, bad):
+    return n >= ERROR_MIN_HITS and bad / n >= ERROR_SHARE
+
+
 def raise_alerts(db, sites):
-    """High alert when a site answered at least ERROR_SHARE of Googlebot's fetches on the last read day with 5xx/429."""
+    """An alert when a site answered at least ERROR_SHARE of Googlebot's fetches on the last read day with 5xx/429.
+    It is urgent only when that happened on two days in a row, or on ERROR_URGENT_HITS fetches or more: one bad day of
+    a few dozen fetches is a blip (mysticaldigits.com, 28 Nov 2026: 5 of 27, and none the next day)."""
     from . import alerts
     for site in sites:
         last = db.execute("SELECT MAX(day) FROM crawl_days WHERE site=?", (site,)).fetchone()[0]
         if not last:
             continue
-        r = db.execute("""SELECT SUM(hits) AS n, SUM(CASE WHEN status>=500 OR status=429 THEN hits ELSE 0 END) AS bad
-                          FROM crawl_hits WHERE site=? AND day=? AND bot='google'""", (site, last)).fetchone()
-        n, bad = r["n"] or 0, r["bad"] or 0
+        n, bad = day_errors(db, site, last)
         week = (dt.date.fromisoformat(last) - dt.timedelta(days=6)).isoformat()
         w = db.execute("""SELECT SUM(hits) AS n, SUM(CASE WHEN status IN (404, 410) THEN hits ELSE 0 END) AS gone
                           FROM crawl_hits WHERE site=? AND day>=? AND bot='google'""", (site, week)).fetchone()
@@ -451,8 +463,11 @@ def raise_alerts(db, sites):
                        f"that do not exist (404/410), for example {', '.join(top)}. Google keeps re-checking addresses it once "
                        "knew, which is normal and does not hurt rankings; the Crawlers page sorts them by kind and names a "
                        "live page where one only moved, which is the part worth a 301.")
-        if n >= ERROR_MIN_HITS and bad / n >= ERROR_SHARE:
-            alerts.add(db, site, None, "googlebot_errors", "high",
+        if _over(n, bad):
+            before = (dt.date.fromisoformat(last) - dt.timedelta(days=1)).isoformat()
+            again = _over(*day_errors(db, site, before))
+            urgent = again or n >= ERROR_URGENT_HITS
+            alerts.add(db, site, None, "googlebot_errors", "high" if urgent else "warn",
                        f"Googlebot got a server error or 'too many requests' on {bad} of {n} fetches ({bad / n:.0%}) on "
-                       f"{last} (UTC), from Cloudflare's analytics. Google slows its crawling of a site that does this, "
-                       "and drops pages that keep failing.")
+                       f"{last} (UTC){', the second day in a row' if again else ''}, from Cloudflare's analytics. Google "
+                       "slows its crawling of a site that does this, and drops pages that keep failing.")

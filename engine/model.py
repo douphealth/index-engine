@@ -272,10 +272,73 @@ def simulate(raw, action):
 FALLBACK_RISE = {"add_links": 0.08, "differentiate": 0.06, "expand": 0.05, "fix_trust": 0.04}
 
 
-def score(db, request_rate=0.1, max_actions=80, per_site=12):
+ANCHORS = "__link_anchors__"        # site_meta row: the last natural-anchor search ({"at", "sites", "proposed"})
+ANCHOR_KEEP_DAYS = 7                # an older search says nothing about today's proposals
+
+
+def _applied_targets(db):
+    try:
+        return {r[0] for r in db.execute("SELECT DISTINCT target FROM link_ops WHERE status='applied'")}
+    except Exception:                   # an older database without the table
+        return set()
+
+
+def _anchor_found(db):
+    """Pages a natural anchor was ever found for: links.propose enrols each one in the link experiment (holdout.py)."""
+    try:
+        return {r[0] for r in db.execute("SELECT url FROM experiment WHERE kind='link'")}
+    except Exception:
+        return set()
+
+
+def _last_search(db):
+    """The last anchor search, as {"sites": set, "proposed": set}; empty when there was none lately."""
+    from . import store
+    last = store.get_meta(db, ANCHORS)
+    age = days_since(last.get("at"))
+    if age is None or age > ANCHOR_KEEP_DAYS:
+        return {}
+    return {"sites": set(last.get("sites") or ()), "proposed": set(last.get("proposed") or ())}
+
+
+def anchor_status(url, site, applied, search, found):
+    """'applied' (the engine linked it), 'proposed' (a link with a natural anchor waits for approval), 'no_anchor' (the
+    search read the site and no page's text names it), else 'unknown' (not searched, or an anchor exists but no link
+    was proposed this time: held back as the control group or past the day's cap)."""
+    if url in applied:
+        return "applied"
+    if site in search.get("sites", ()):
+        if url in search.get("proposed", ()):
+            return "proposed"
+        if url not in found:
+            return "no_anchor"
+    return "unknown"
+
+
+def mark_anchors(db, actions, proposals, scanned=None):
+    """Record this run's natural-anchor search and set anchor_status on the add_links actions from it. Call it right
+    after links.propose. scanned: the sites the search read (default: the sites that got a proposal)."""
+    from . import store
+    proposals = proposals or []
+    search = {"sites": set(scanned) if scanned is not None else {p["site"] for p in proposals},
+              "proposed": {p["target"] for p in proposals}}
+    store.set_meta(db, ANCHORS, at=now_iso(), sites=sorted(search["sites"]), proposed=sorted(search["proposed"]))
+    applied, found = _applied_targets(db), _anchor_found(db)
+    for a in actions:
+        if a["action"] == "add_links":
+            a["anchor_status"] = anchor_status(a["url"], a["site"], applied, search, found)
+    return actions
+
+
+def score(db, request_rate=0.1, max_actions=80, per_site=12, skip_urls=(), no_request_sites=()):
     """Train, write odds/why into triage, and return (model meta, best actions, {action: {url: gain}} for
     "request" and "add_links" on every candidate page,
-    potential {site: {action: {"n": pages, "pages": expected extra indexed pages}}} over ALL candidates, not just the best)."""
+    potential {site: {action: {"n": pages, "pages": expected extra indexed pages}}} over ALL candidates, not just the best).
+    skip_urls: pages that get no action at all (the prune queue wants them noindexed or redirected).
+    no_request_sites: sites where a manual request cannot help (Google demoted the site as a whole).
+    add_links actions carry anchor_status (anchor_status()) and sources (filled in by brain.analyze from link_gaps)."""
+    skip_urls, no_request_sites = set(skip_urls), set(no_request_sites)
+    applied, search, found = _applied_targets(db), _last_search(db), _anchor_found(db)
     recs = frame(db)
     m, meta = train(recs)
     usable = m is not None and meta.get("quality") in ("good", "fair")
@@ -288,7 +351,7 @@ def score(db, request_rate=0.1, max_actions=80, per_site=12):
     for r, x, p in zip(recs, X, P):
         why = explain(m, x) if m is not None else []
         db.execute("UPDATE triage SET odds=?, why=? WHERE url=?", (round(float(p), 4), json.dumps(why), r["url"]))
-        if r["bucket"] in POS or r["ignored"]:
+        if r["bucket"] in POS or r["ignored"] or r["url"] in skip_urls:
             continue
         weight = 1 + math.log1p(max(0.0, r["value"]))
         opts = []
@@ -307,14 +370,17 @@ def score(db, request_rate=0.1, max_actions=80, per_site=12):
         lm, lc = parse_ts(r["lastmod"]), parse_ts(r["last_crawl"])
         eligible_request = r["bucket"] in ("UNKNOWN_TO_GOOGLE", "DISCOVERED_NOT_INDEXED", "GOOGLE_STALE") or (
             r["bucket"] == "CRAWLED_NOT_INDEXED" and lm and lc and lm > lc)
-        if eligible_request and not ({"THIN", "NEAR_DUPLICATE", "SOFT_404"} & r["flags"]):
+        if eligible_request and r["site"] not in no_request_sites and not ({"THIN", "NEAR_DUPLICATE", "SOFT_404"} & r["flags"]):
             after = p + request_rate * (1 - p)
             request_gain[r["url"]] = weight * (after - p)
             opts.append(("request", after))
         for a, after in opts:
-            actions.append({"site": r["site"], "url": r["url"], "title": r["title"], "bucket": r["bucket"], "action": a,
-                            "label": ACTIONS[a], "p_now": round(float(p), 3), "p_after": round(after, 3),
-                            "gain": round(weight * (after - float(p)), 4)})
+            act = {"site": r["site"], "url": r["url"], "title": r["title"], "bucket": r["bucket"], "action": a,
+                   "label": ACTIONS[a], "p_now": round(float(p), 3), "p_after": round(after, 3),
+                   "gain": round(weight * (after - float(p)), 4)}
+            if a == "add_links":
+                act.update(anchor_status=anchor_status(r["url"], r["site"], applied, search, found), sources=[])
+            actions.append(act)
     db.commit()
     actions.sort(key=lambda a: -a["gain"])
     potential = defaultdict(lambda: defaultdict(lambda: {"n": 0, "pages": 0.0}))

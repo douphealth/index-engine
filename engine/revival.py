@@ -12,11 +12,13 @@ change by what is behind it, so effort goes where it can work:
 Everything is an association measured on the engines' own data. It does not say WHY a page lost clicks.
 """
 
+import re
+
 import requests
 
 from urllib.parse import urljoin, urlsplit
 
-from . import config, traffic
+from . import config, store, traffic
 from .triage import BLOCKERS
 from .util import bare_host, log, norm, now_iso
 
@@ -201,9 +203,44 @@ def _recent(db, site, kind, days):
     return db.execute("SELECT 1 FROM alerts WHERE site=? AND kind=? AND julianday('now') - julianday(at) < ?", (site, kind, days)).fetchone() is not None
 
 
+# Chronic Bing findings: (the number that measures it, how it is read back from an older alert's text, how much worse it
+# must get before it is news again). On 28 Oct and 28 Nov 2026 the same 18 findings were raised on 7 of the 8 WordPress
+# sites, unchanged; they stay on the Bing health card and are raised again only when they get clearly worse.
+CHRONIC = {
+    "index_bloat": ("ratio", re.compile(r"\((\d[\d,.]*) times as many\)"), lambda now, was: now >= 1.25 * was),
+    "robots_blocked": ("share", re.compile(r"^(\d[\d.]*)% of the URLs Bing tried"), lambda now, was: now - was >= 15),
+}
+
+
+def _chronic_news(db, site, f):
+    """Is this chronic Bing finding news: never raised before, or clearly worse than when it was last raised?
+    Without the numbers to compare (an older finding), it repeats monthly as it always did."""
+    key, rx, worse = CHRONIC[f["kind"]]
+    last = db.execute("SELECT message FROM alerts WHERE site=? AND kind=? ORDER BY id DESC LIMIT 1",
+                      (site, f"bing_{f['kind']}")).fetchone()
+    if last is None:
+        return True
+    was = ((store.get_meta(db, site).get("bing_alerted") or {}).get(f["kind"]) or {}).get(key)
+    if was is None:
+        m = rx.search(last["message"] or "")
+        was = float(m.group(1).replace(",", "")) if m else None
+    now = f.get(key)
+    if was is None or now is None:
+        return True
+    return worse(now, was)
+
+
+def _remember_chronic(db, site, f):
+    key = CHRONIC[f["kind"]][0]
+    seen = dict(store.get_meta(db, site).get("bing_alerted") or {})
+    seen[f["kind"]] = {key: f.get(key), "at": now_iso()}
+    store.set_meta(db, site, bing_alerted=seen)
+
+
 def raise_alerts(db, results, only=None):
     """Alerts for clear traffic changes (weekly at most) and Bing health findings (monthly at most: they are chronic
-    conditions, and repeating them weekly would bury the news)."""
+    conditions, and repeating them weekly would bury the news). Bing's index bloat and robots-blocked findings are
+    raised again only when they got clearly worse: the ratio up 25% or more, the blocked share up 15 points or more."""
     from . import alerts
     n = 0
     for site, res in results.items():
@@ -228,7 +265,12 @@ def raise_alerts(db, results, only=None):
                 if not _recent(db, site, "revival_duplicate_urls", 30):
                     n += alerts.add(db, site, None, "revival_duplicate_urls", f["severity"], f["message"])
                 continue
-            if not _recent(db, site, f"bing_{f['kind']}", 30):
-                n += alerts.add(db, site, None, f"bing_{f['kind']}", f["severity"], f["message"])
+            if _recent(db, site, f"bing_{f['kind']}", 30):
+                continue
+            if f["kind"] in CHRONIC:
+                if not _chronic_news(db, site, f):
+                    continue                   # unchanged: it stays on the Bing health card, not in the alerts
+                _remember_chronic(db, site, f)
+            n += alerts.add(db, site, None, f"bing_{f['kind']}", f["severity"], f["message"])
     db.commit()
     return n
