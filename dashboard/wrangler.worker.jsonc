@@ -1,9 +1,10 @@
 {
   // Production: the same app deployed as a Worker with static assets (the account is at its 100 Pages-project cap).
-  // functions/ is compiled into dist/worker by `wrangler pages functions build`; wrangler.jsonc stays for `pages dev`.
+  // functions/ is compiled into dist/worker by `wrangler pages functions build` (npm run build); worker-entry.js wraps
+  // it and adds the watchdog cron. wrangler.jsonc stays for `pages dev`.
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "index-engine-dashboard",
-  "main": "./dist/worker/index.js",
+  "main": "./worker-entry.js",
   "compatibility_date": "2026-10-01",
   "workers_dev": true,
   "assets": {
@@ -18,6 +19,13 @@
   "d1_databases": [
     { "binding": "DB", "database_name": "index-engine", "database_id": "d8b89b27-80b9-4224-a0b7-c84873ec7225", "migrations_dir": "./migrations" }
   ],
+  // The watchdog (lib/notify.js): PC silent, daily run missing or failed, urgent alerts, the evening digest, fixes
+  // that cleared on their own. Every 15 minutes; it reads a few rows per run.
+  "triggers": { "crons": ["*/15 * * * *"] },
+  // Where notification links (ntfy's Click) point.
+  "vars": { "DASHBOARD_URL": "https://index-engine-dashboard.papalexios.workers.dev" },
   "observability": { "enabled": true }
-  // Secrets (`wrangler secret put <NAME> --config wrangler.worker.jsonc`): DASHBOARD_PASSWORD, SESSION_SECRET, ENGINE_TOKEN
+  // Secrets (`wrangler secret put <NAME> --config wrangler.worker.jsonc`): DASHBOARD_PASSWORD, SESSION_SECRET, ENGINE_TOKEN.
+  // Phone notifications (optional): VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT (`npm run vapid` prints a fresh
+  // pair and the commands), and/or NTFY_URL (https://ntfy.sh/<long random topic>) with an optional NTFY_TOKEN.
 }

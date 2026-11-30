@@ -1,25 +1,31 @@
-// The engine on the owner's PC pulls settings, URL decisions, queued commands and link work; doubles as its heartbeat.
-import { handle, json, now, sweepStuckCommands } from "../../../lib/http.js";
+// The engine on the owner's PC pulls settings, URL decisions, queued commands and link/cleanup/prune work; doubles as
+// its heartbeat (busy: null; a locked tick posts /api/engine/heartbeat instead).
+import { engineIdentity, handle, json, now, sweepStuckCommands } from "../../../lib/http.js";
 
 // Sites whose own rules forbid unapproved changes (gearuptofit AGENTS.md): never auto-approved.
-const STRICT_SITES = ["gearuptofit.com"];
+export const STRICT_SITES = ["gearuptofit.com"];
+
+// Per-site windows for the autonomous work list: the most a site can get in one day (engine/cleanup.py MAX_PER_DAY,
+// engine/links.py's 10-a-day ceiling), so one big site never crowds the others out.
+const CLEANUPS_PER_SITE = 30;
+const LINKS_PER_SITE = 10;
+
+const list = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === "string") : []);
 
 export const onRequestGet = handle(async ({ request, env }) => {
-  const host = (request.headers.get("X-Engine-Host") || "").slice(0, 80);
-  const capabilities = (request.headers.get("X-Engine-Capabilities") || "").split(",").map(x => x.trim());
-  const version = /^[0-9a-f]{7,40}$/.test(request.headers.get("X-Engine-Version") || "") ? request.headers.get("X-Engine-Version") : null;
+  const { host, version, capabilities } = engineIdentity(request);
   const [, settings, urls, commands, links, cleanups, prunes] = await env.DB.batch([
     sweepStuckCommands(env),
-    env.DB.prepare("SELECT key, value FROM settings"),
+    env.DB.prepare("SELECT key, value FROM settings WHERE key <> 'engine_health'"),
     env.DB.prepare("SELECT url, site, ignored, requested_at FROM url_state WHERE ignored = 1 OR requested_at IS NOT NULL"),
     env.DB.prepare("SELECT * FROM commands WHERE status = 'pending' ORDER BY id"),
     env.DB.prepare("SELECT id, site, source, target, anchor, status FROM link_proposals WHERE status IN ('approved', 'undo') ORDER BY updated_at"),
-    // Cleanups are applied only after the owner's approval: no autopilot.
+    // Approved cleanups and undo requests; Autonomous mode adds proposed ones below.
     env.DB.prepare("SELECT id, site, url, sections, status FROM cleanup_proposals WHERE status IN ('approved', 'undo') ORDER BY updated_at"),
     // Prunes (noindex / 301): only ever after the owner's approval, never in Autonomous mode.
     env.DB.prepare("SELECT id, site, url, action, target, status FROM prune_proposals WHERE status IN ('approved', 'undo') ORDER BY updated_at"),
     env.DB.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('engine_last_seen', ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
-      .bind(JSON.stringify({ at: now(), host, version, capabilities: capabilities.filter(x => ["run", "doctor"].includes(x)) }), now()),
+      .bind(JSON.stringify({ at: now(), host, version, capabilities, busy: null }), now()),
   ]);
   const s = {};
   for (const r of settings.results) s[r.key] = JSON.parse(r.value);
@@ -29,22 +35,28 @@ export const onRequestGet = handle(async ({ request, env }) => {
   // Strict sites stay out of both unless the owner included them explicitly.
   s.autonomous = s.autonomous === true;
   s.link_autopilot = s.autonomous || s.link_autopilot !== false;
-  const excluded = s.autonomous && s.autonomous_strict_sites === true ? ["-"] : STRICT_SITES;
-  const notIn = `site NOT IN (${excluded.map(() => "?").join(",")})`;
+  const excluded = s.autonomous && s.autonomous_strict_sites === true ? [] : STRICT_SITES;
+  // Paused sites (and sites whose changes are paused) get no autonomous work at all.
+  const skip = JSON.stringify([...excluded, ...list(s.sites_disabled), ...list(s.writes_paused_sites)]);
   let work = links.results;
   if (s.link_autopilot) {
     const auto = await env.DB.prepare(
-      `SELECT id, site, source, target, anchor, status FROM link_proposals
-       WHERE status = 'proposed' AND ${notIn} ORDER BY gain DESC LIMIT 60`
-    ).bind(...excluded).all();
+      `SELECT id, site, source, target, anchor, status FROM (
+         SELECT id, site, source, target, anchor, status, ROW_NUMBER() OVER (PARTITION BY site ORDER BY gain DESC, score DESC) AS rn
+         FROM link_proposals WHERE status = 'proposed' AND site NOT IN (SELECT value FROM json_each(?)))
+       WHERE rn <= ? ORDER BY site, rn`
+    ).bind(skip, LINKS_PER_SITE).all();
     work = work.concat(auto.results);
   }
   let cleanupWork = cleanups.results;
   if (s.autonomous) {
+    // Owner-only cleanups (sources, disclaimers, safety notes...) are never applied without the owner's click.
     const auto = await env.DB.prepare(
-      `SELECT id, site, url, sections, status FROM cleanup_proposals
-       WHERE status = 'proposed' AND ${notIn} ORDER BY words DESC LIMIT 120`
-    ).bind(...excluded).all();
+      `SELECT id, site, url, sections, status FROM (
+         SELECT id, site, url, sections, status, ROW_NUMBER() OVER (PARTITION BY site ORDER BY words DESC) AS rn
+         FROM cleanup_proposals WHERE status = 'proposed' AND owner_only = 0 AND site NOT IN (SELECT value FROM json_each(?)))
+       WHERE rn <= ? ORDER BY site, rn`
+    ).bind(skip, CLEANUPS_PER_SITE).all();
     cleanupWork = cleanupWork.concat(auto.results);
   }
   return json({

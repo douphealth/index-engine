@@ -1,39 +1,21 @@
 "use strict";
 // The engine's state endpoint against the real D1 schema (all migrations, in order) on node:sqlite.
 const test = require("node:test"), assert = require("node:assert/strict");
-const fs = require("node:fs"), path = require("node:path");
-const { DatabaseSync } = require("node:sqlite");
+const { database, setting, call } = require("./d1-shim.cjs");
 
-function database() {
-  const sql = new DatabaseSync(":memory:");
-  const dir = path.join(__dirname, "..", "migrations");
-  for (const f of fs.readdirSync(dir).filter((f) => f.endsWith(".sql")).sort()) sql.exec(fs.readFileSync(path.join(dir, f), "utf8"));
-  const stmt = (query) => {
-    let params = [];
-    const s = {
-      bind(...args) { params = args; return s; },
-      async all() { return { results: sql.prepare(query).all(...params) }; },
-      async first() { return sql.prepare(query).get(...params) || null; },
-      async run() { const r = sql.prepare(query).run(...params); return { meta: { changes: Number(r.changes) } }; },
-      exec() { return /^\s*(SELECT|WITH)/i.test(query) ? { results: sql.prepare(query).all(...params) } : (sql.prepare(query).run(...params), { results: [] }); },
-    };
-    return s;
-  };
-  return { sql, DB: { prepare: stmt, async batch(list) { return list.map((s) => s.exec()); } } };
-}
-
-function proposal(db, id, site, status) {
+function proposal(db, id, site, status, gain = 1) {
   const t = new Date().toISOString();
   db.sql.prepare(`INSERT INTO link_proposals (id, site, source, target, anchor, status, created_at, updated_at, gain, why)
-                  VALUES (?, ?, ?, ?, 'anchor words', ?, ?, ?, 1, 'test')`)
-    .run(id, site, `https://${site}/source/`, `https://${site}/target-${id}/`, status, t, t);
+                  VALUES (?, ?, ?, ?, 'anchor words', ?, ?, ?, ?, 'test')`)
+    .run(id, site, `https://${site}/source/`, `https://${site}/target-${id}/`, status, t, t, gain);
 }
 
 async function state(db, headers = {}) {
   const { onRequestGet } = await import("../functions/api/engine/state.js");
-  const res = await onRequestGet({ env: db, request: new Request("https://example.test/api/engine/state", { headers }) });
-  return res.json();
+  return (await call(onRequestGet, db, new Request("https://example.test/api/engine/state", { headers }))).body;
 }
+
+const hex = (n) => n.toString(16).padStart(16, "0");
 
 test("link autopilot is on when never set: the engine gets proposed links, never for strict sites", async () => {
   const db = database();
@@ -50,7 +32,7 @@ test("link autopilot is on when never set: the engine gets proposed links, never
 test("the owner's off switch is honoured", async () => {
   const db = database();
   try {
-    db.sql.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('link_autopilot', 'false', 'now')").run();
+    setting(db, "link_autopilot", false);
     proposal(db, "a".repeat(16), "plantastichaven.com", "proposed");
     proposal(db, "d".repeat(16), "plantastichaven.com", "approved");
     const s = await state(db);
@@ -59,24 +41,37 @@ test("the owner's off switch is honoured", async () => {
   } finally { db.sql.close(); }
 });
 
-test("the heartbeat records a valid engine version and drops anything else", async () => {
+test("the heartbeat records a valid engine version and drops anything else; busy is null", async () => {
   const db = database();
   try {
-    await state(db, { "X-Engine-Version": "381ef37" });
+    await state(db, { "X-Engine-Version": "381ef37", "X-Engine-Host": "OWNER-PC", "X-Engine-Capabilities": "run,doctor,evil" });
     let seen = JSON.parse(db.sql.prepare("SELECT value FROM settings WHERE key='engine_last_seen'").get().value);
     assert.equal(seen.version, "381ef37");
+    assert.equal(seen.host, "OWNER-PC");
+    assert.deepEqual(seen.capabilities, ["run", "doctor"]);
+    assert.equal(seen.busy, null);
     await state(db, { "X-Engine-Version": "<script>" });
     seen = JSON.parse(db.sql.prepare("SELECT value FROM settings WHERE key='engine_last_seen'").get().value);
     assert.equal(seen.version, null);
   } finally { db.sql.close(); }
 });
 
-function cleanupRow(db, id, site, status, words = 100) {
+test("the engine does not get its own health report back in the settings", async () => {
+  const db = database();
+  try {
+    setting(db, "engine_health", { consecutive_errors: 0 });
+    setting(db, "submit_paused", true);
+    const s = await state(db);
+    assert.equal(s.settings.engine_health, undefined);
+    assert.equal(s.settings.submit_paused, true);
+  } finally { db.sql.close(); }
+});
+
+function cleanupRow(db, id, site, status, words = 100, ownerOnly = 0) {
   const t = new Date().toISOString();
-  db.sql.prepare(`INSERT INTO cleanup_proposals (id, site, url, title, sections, words, status, created_at, updated_at)
-                  VALUES (?, ?, ?, 't', '[]', ?, ?, ?, ?)`).run(id, site, `https://${site}/p-${id}/`, words, status, t, t);
+  db.sql.prepare(`INSERT INTO cleanup_proposals (id, site, url, title, sections, words, owner_only, status, created_at, updated_at)
+                  VALUES (?, ?, ?, 't', '[]', ?, ?, ?, ?, ?)`).run(id, site, `https://${site}/p-${id}/`, words, ownerOnly, status, t, t);
 }
-const setting = (db, k, v) => db.sql.prepare("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, 'now')").run(k, JSON.stringify(v));
 
 test("cleanups: only approved ones reach the engine until Autonomous mode is switched on", async () => {
   const db = database();
@@ -108,5 +103,63 @@ test("Autonomous mode implies the link autopilot and includes strict sites only 
     s = await state(db);
     assert.deepEqual(s.links.map((l) => l.id).sort(), ["a".repeat(16), "b".repeat(16)]);
     assert.deepEqual(s.cleanups.map((c) => c.id), ["2".repeat(16)]);
+  } finally { db.sql.close(); }
+});
+
+test("autonomous cleanups come in per-site windows: a big site cannot crowd out a small one", async () => {
+  const db = database();
+  try {
+    setting(db, "autonomous", true);
+    setting(db, "sites_disabled", ["paused.example"]);
+    let n = 0;
+    for (let i = 0; i < 99; i++) cleanupRow(db, hex(++n), "big.example", "proposed", 5000 + i);                // site A
+    for (let i = 0; i < 7; i++) cleanupRow(db, hex(++n), "small.example", "proposed", 10 + i);                // site B
+    for (let i = 0; i < 30; i++) cleanupRow(db, hex(++n), "owner.example", "proposed", 9000 + i, 1);          // site C: owner-only
+    for (let i = 0; i < 5; i++) cleanupRow(db, hex(++n), "paused.example", "proposed", 8000 + i);             // site D: paused
+    for (let i = 0; i < 4; i++) cleanupRow(db, hex(++n), "gearuptofit.com", "proposed", 7000 + i);
+    const s = await state(db);
+    const by = (site) => s.cleanups.filter((c) => c.site === site);
+    assert.equal(by("small.example").length, 7);
+    assert.equal(by("owner.example").length, 0);
+    assert.equal(by("paused.example").length, 0);
+    assert.equal(by("gearuptofit.com").length, 0);
+    assert.ok(by("big.example").length <= 30 && by("big.example").length > 0);
+    const words = (id) => db.sql.prepare("SELECT words FROM cleanup_proposals WHERE id = ?").get(id).words;
+    assert.equal(Math.min(...by("big.example").map((c) => words(c.id))), 5000 + 99 - 30, "the site's 30 biggest");
+    setting(db, "autonomous_strict_sites", true);
+    assert.equal((await state(db)).cleanups.filter((c) => c.site === "gearuptofit.com").length, 4);
+  } finally { db.sql.close(); }
+});
+
+test("an approved owner-only cleanup and undo requests still reach the engine", async () => {
+  const db = database();
+  try {
+    cleanupRow(db, "a".repeat(16), "owner.example", "approved", 100, 1);
+    cleanupRow(db, "b".repeat(16), "paused.example", "undo", 100);
+    setting(db, "sites_disabled", ["paused.example"]);
+    const s = await state(db);
+    assert.deepEqual(s.cleanups.map((c) => c.id).sort(), ["a".repeat(16), "b".repeat(16)]);
+  } finally { db.sql.close(); }
+});
+
+test("the link autopilot takes at most 10 per site, best gain first, and skips paused sites", async () => {
+  const db = database();
+  try {
+    setting(db, "sites_disabled", ["paused.example"]);
+    setting(db, "writes_paused_sites", ["hold.example"]);
+    let n = 0;
+    for (let i = 0; i < 25; i++) proposal(db, hex(++n), "big.example", "proposed", 100 + i);
+    for (let i = 0; i < 3; i++) proposal(db, hex(++n), "small.example", "proposed", 1 + i);
+    for (let i = 0; i < 3; i++) proposal(db, hex(++n), "paused.example", "proposed", 500 + i);
+    for (let i = 0; i < 3; i++) proposal(db, hex(++n), "hold.example", "proposed", 500 + i);
+    proposal(db, hex(++n), "paused.example", "approved");
+    const s = await state(db);
+    const by = (site) => s.links.filter((l) => l.site === site);
+    assert.equal(by("big.example").length, 10);
+    assert.equal(by("small.example").length, 3);
+    assert.equal(by("paused.example").length, 1, "only the approved one: the engine decides about paused sites");
+    assert.equal(by("hold.example").length, 0);
+    const gain = (id) => db.sql.prepare("SELECT gain FROM link_proposals WHERE id = ?").get(id).gain;
+    assert.equal(Math.min(...by("big.example").map((l) => gain(l.id))), 115);
   } finally { db.sql.close(); }
 });
