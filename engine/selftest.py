@@ -819,9 +819,9 @@ def main():
     now_local = dt.datetime.now().replace(hour=12, minute=0, second=0, microsecond=0)
     due = now_local.replace(hour=10, minute=30)
 
-    def sched(status, minutes_after_due):
+    def sched(status, minutes_after_due, pid=None):
         t = (due + dt.timedelta(minutes=minutes_after_due)).astimezone(dt.timezone.utc).isoformat()
-        db.execute("INSERT INTO local_runs(started_at, status, trigger) VALUES(?,?,'schedule')", (t, status))
+        db.execute("INSERT INTO local_runs(started_at, status, trigger, pid) VALUES(?,?,'schedule',?)", (t, status, pid))
 
     db.execute("DELETE FROM local_runs")
     ok = [ie.daily_due(db, "10:30", now_local.replace(hour=9)) is False, ie.daily_due(db, "10:30", now_local) is True]
@@ -832,24 +832,45 @@ def main():
     sched("failed", 50)
     ok.append(ie.daily_due(db, "10:30", now_local.replace(hour=14)) is False)      # 3 failures: give up for today
     db.execute("DELETE FROM local_runs")
-    sched("running", 10)                                                          # "running" since 10:40, still so at 22:00
-    ok.append(ie.daily_due(db, "10:30", now_local.replace(hour=22)) is True)       # started > 4 h ago: it died, run again
+    sched("running", 10, pid=2_000_000_000)                                       # "running" since 10:40, its process gone
+    db.commit()
+    real_log, ie.log = ie.log, lambda *a, **k: None
+    try:
+        with ie.RunLock():                                                        # holding the lock proves it is dead
+            reaped = ie.reap_dead_runs(db, None)
+    finally:
+        ie.log = real_log
+    ok.append(reaped == 1 and db.execute("SELECT status FROM local_runs").fetchone()[0] == "killed")
+    ok.append(ie.daily_due(db, "10:30", now_local.replace(hour=11)) is False)      # 20 minutes after it started: wait
+    ok.append(ie.daily_due(db, "10:30", now_local.replace(hour=11, minute=11)) is True)    # 31 minutes: run again
     db.execute("DELETE FROM local_runs")
-    sched("running", 10)
-    ok.append(ie.daily_due(db, "10:30", now_local.replace(hour=11)) is False)      # 20 minutes in: let it finish
+    sched("running", 10, pid=os.getpid())                                          # this process holds the lock: alive
+    db.commit()
+    with ie.RunLock():
+        ie.reap_dead_runs(db, None)
+        ok.append(db.execute("SELECT status FROM local_runs").fetchone()[0] == "running")
+        ok.append(ie.daily_due(db, "10:30", now_local.replace(hour=11)) is False)  # 20 minutes in: let it finish
     db.execute("DELETE FROM local_runs")
+    db.execute("DELETE FROM alerts WHERE kind='engine_run_killed'")
     sched("ok", 1)
     ok.append(ie.daily_due(db, "10:30", now_local) is False)
     db.execute("DELETE FROM local_runs")
     db.commit()
-    check(all(ok), f"the daily run is retried after a failure (30 min apart, 3 tries) and not repeated after success {ok}")
+    check(all(ok), "the daily run is retried after a failure (30 min apart, 3 tries), a run whose process died is closed "
+                   f"and retried 30 minutes after it started, a live one is left alone, and none after success {ok}")
 
-    # nothing writes to a WordPress site unless every switch allows it
+    # nothing writes to a WordPress site unless every switch allows it; undo is stopped only by a dry run or no access
     plain = ie.build_parser().parse_args(["run"])
-    blocked = [ie.writes_allowed(ie.build_parser().parse_args(["run", f]), {}) for f in
-               ("--dry-run", "--no-submit", "--no-links", "--no-creds", "--no-wp")]
-    check(ie.writes_allowed(plain, {}) and not any(blocked) and not ie.writes_allowed(plain, {"submit_paused": True}),
-          "link edits happen only when not paused, dry-run, measure-only, offline or without links")
+    parsed = {f: ie.build_parser().parse_args(["run", f]) for f in ("--dry-run", "--no-submit", "--no-links", "--no-creds", "--no-wp")}
+    paused_site = {"writes_paused_sites": ["a.example"]}
+    check(ie.changes_allowed(plain, {}) and not any(ie.changes_allowed(a, {}) for a in parsed.values())
+          and not ie.changes_allowed(plain, {"submit_paused": True})
+          and not ie.changes_allowed(plain, paused_site, "a.example") and ie.changes_allowed(plain, paused_site, "b.example")
+          and not ie.changes_allowed(plain, {"sites_disabled": ["a.example"]}, "a.example")
+          and ie.undo_allowed(plain) and ie.undo_allowed(parsed["--no-submit"]) and ie.undo_allowed(parsed["--no-links"])
+          and not any(ie.undo_allowed(parsed[f]) for f in ("--dry-run", "--no-creds", "--no-wp")),
+          "site changes happen only when not paused (everything or that site), dry-run, measure-only, offline or without "
+          "links; undo is stopped only by a dry run, no credentials or no WordPress")
 
     class NoDash:
         def link_result(self, *a, **k):

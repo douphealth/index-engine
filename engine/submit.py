@@ -23,6 +23,9 @@ from . import config, indexnow
 from .triage import value_score
 from .util import days_since, log, now_iso, parse_ts
 
+# A site gate runs without a console window when the engine itself has none (pythonw); 0 elsewhere, as POSIX requires.
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+
 
 def indexable_rows(db, site, include_taxonomy=False):
     rows = db.execute("""
@@ -103,7 +106,8 @@ def site_gate(site, items):
         listfile = fh.name
     try:
         out = subprocess.run([sys.executable, str(gate), "gate", "--file", listfile], cwd=str(Path(gate).parent.parent),
-                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3600).stdout
+                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3600,
+                             creationflags=NO_WINDOW).stdout
     except Exception as e:
         log(f"[submit] {site}: site gate failed to run ({type(e).__name__}) - submitting nothing")
         return []

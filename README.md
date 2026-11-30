@@ -6,7 +6,7 @@ Finds every URL your sites publish and works out why each one is or isn't indexe
 
 The dashboard is built as a Cloudflare Pages app (`dashboard/functions`, `dashboard/public`). In production it runs as a **Worker with static assets**, because the Cloudflare account is at its 100 Pages-project limit. It is the same code: `wrangler pages functions build` compiles `functions/` into one Worker (`dashboard/wrangler.worker.jsonc`), with `run_worker_first` so the password check runs before any file is served. If a Pages slot frees up, `npm run deploy:pages` deploys it to Pages unchanged.
 
-**Adding a website:** Settings → Websites → type the domain(s) → Add. No code change: the PC adds it to its site list on the next tick and the first full run discovers every URL. That run also gives the site Google and Bing access by itself when its DNS is on a Cloudflare account the engine has a DNS token for (see [Automatic onboarding](#automatic-onboarding-of-a-new-site)); otherwise add the service account to the Search Console property and the site to Bing Webmaster Tools by hand, and the dashboard's setup to-do says what the engine found missing. Link and cleanup work needs a WordPress login on the PC (`engine/wp.py`).
+**Adding a website:** Settings → Websites → type the domain(s) → Add. No code change: the PC adds it to its site list on the next tick and the first full run discovers every URL. That run also gives the site Google and Bing access by itself when its DNS is on a Cloudflare account the engine has a DNS token for (see [Automatic onboarding](#automatic-onboarding-of-a-new-site)); otherwise add the service account to the Search Console property and the site to Bing Webmaster Tools by hand, and the dashboard's setup to-do says what the engine found missing. Link, cleanup and prune work needs a WordPress login on the PC (`engine/wp.py`): a `credentials.txt` with an application password in the site's folder under `D:\Claude\SEO-Setup\`. Name the folder after the domain's first label (`09-newsite` or `09-newsite.com` for newsite.com) and the engine finds it by itself; a folder with another name goes in `wp_sites.json` next to `indexengine.py` (`{"newsite.com": "my-folder"}`; on this PC only, not in git). A login WordPress refuses raises an urgent `access_wordpress` alert with the exact steps.
 
 ## How it fits together
 
@@ -49,7 +49,7 @@ your PC (Windows task, every 10 min)                    Cloudflare: index-engine
   - **Inbound links.** Bing's `GetLinkCounts` is read weekly per site, so a page other sites link to is redirected, never just noindexed. Until it has been read, the page says so.
   - **Scaled-content signals (flag `TEMPLATE_ARTIFACT`).** From the stored WordPress content: runs of 3+ headings that differ only by a number and say more than "Week N" ("Use-case notes for … #1 … #7"), pipeline leftovers ("WordPress Media Library", "Image generation failed", "as an AI language model", "[insert …]"), and headings repeated on 25%+ of a site's posts that are not ordinary section names (FAQ, Conclusion, Key takeaways and similar are ignored). On 19 Nov 2026 live gearuptofit and affiliatemarketingforsuccess articles carried all three while Google showed only their home pages.
 - **Autonomous mode (since 25 Nov 2026; one switch on the Action Center and in Settings, off by default).** With it on, the PC applies proposed internal links and content cleanups without waiting for your click.
-  - **Limits:** the daily caps still apply (links and cleanups per site per day). Pause in Settings stops everything, Autonomous mode included.
+  - **Limits:** the daily caps still apply (links and cleanups per site per day). Pause in Settings stops every change, Autonomous mode included; so does pausing a site, or only its changes ('Pause changes on this site', `writes_paused_sites`, which keeps measuring and submitting it). Undo requests still run while paused: taking a change back only lowers the risk. A cleanup proposal whose section headings mark it as the owner's (`owner_only`) is never applied automatically.
   - **Brakes per site:** a canary (until one cleanup is confirmed gone from the live page, at most one autonomous cleanup a day) and a circuit breaker (two failed autonomous cleanups within 24 hours stop autonomous cleanups on that site for 24 hours and raise an urgent alert).
   - **gearuptofit** stays manual unless you tick "Include gearuptofit", because its AGENTS.md asks for your click on every change.
   - **Never automatic:** noindexing or redirecting pages (the prune queue waits for your approval on every row), merging or deleting pages, writing or rewriting text, Search Console's "Request indexing", and Google's Indexing API.
@@ -57,7 +57,7 @@ your PC (Windows task, every 10 min)                    Cloudflare: index-engine
 - **Cleanup queue: remove what Google's scaled-content systems judge (since 25 Nov 2026; `engine/cleanup.py`, Recovery page).** Recovery finds the scaffolding; this removes it, one approved post at a time.
   - **What is cut:** whole sections (a heading and everything up to the next heading of the same or a higher level). These are numbered template sections ("Use-case notes for … #1–#7"), pipeline leftovers ("Visual Examples From the WordPress Media Library") and boilerplate blocks whose text is near-identical (80%+ shingle overlap) on 5 or more posts of the site. A section with a repeated heading but its own content is kept. Nothing else on the post changes.
   - **What is never cut:** a section that cannot be removed cleanly (it would leave an HTML element or a Gutenberg block open), a last section over 300 words, any section over 1,500 words, or ordinary section names (FAQ, Conclusion, …).
-  - **How it is applied:** only after your approval on the Recovery page (no autopilot), at most `cleanups_per_site_per_day` posts per site a day (default 10, max 30; Settings). The post is re-read and the sections found again by heading, the raw content is backed up (`out/backups/cleanup/`), and WordPress must store the cut or the original is restored at once. The live page (cache bypassed) must then show each cut heading fewer times than before. When it does not yet (page cache, or a page built with Elementor that ignores the post body), it is re-checked every tick and the result says so after two days. gearuptofit gets its CHANGELOG-AGENTS.md entry and a site_guard check after the batch. Undo restores the backup unless the post was edited since.
+  - **How it is applied:** only after your approval on the Recovery page (no autopilot), at most `cleanups_per_site_per_day` posts per site a day (default 10, max 30; Settings). The post is re-read and the sections found again by heading, the raw content is backed up (`out/backups/cleanup/`), and WordPress must store the cut or the original is restored at once. The live page (cache bypassed) must then show each cut heading fewer times than before. When it does not yet (page cache, or a page built with Elementor that ignores the post body), it is re-checked every tick and the result says so after two days. gearuptofit gets its CHANGELOG-AGENTS.md entry and a site_guard check after the batch. Undo restores the backup unless the post was edited since. An undo that could not take the change back (no WordPress login, the post edited since, an error) shows as *Undo failed: still live* with *Retry undo*; a result the dashboard never received is reported again from this PC's record, never applied a second time.
 - **Prune queue: carry out the prune plan, one approved page at a time (since 28 Nov 2026; `engine/prune.py`, Prune queue page).** The prune plan decided which pages earn nothing; until now nothing acted on it.
   - **What is proposed:** only the clear-cut rows. *Noindex*: 0 clicks on both engines in 90 days, under 20 impressions, at least 120 days old, and Bing's inbound-link report has been read and shows no other site linking to it. *301*: the same, but other sites link to it, so it is redirected to the closest page Google shows and the links keep counting. A page the engine linked to, or already pruned, is never proposed. *Merge* and *review* rows stay in the plan for you.
   - **No autopilot.** Autonomous mode does not touch this queue: every row waits for your Approve on the Prune queue page (one at a time or "approve all shown"). At most `prunes_per_site_per_day` are applied per site a day (default 25, max 100; Settings).
@@ -116,7 +116,9 @@ your PC (Windows task, every 10 min)                    Cloudflare: index-engine
   - one link per source and target.
 
   Each proposal says why on the Links page, and the Growth page shows each page's links applied and waiting. With Autopilot on they are applied like the others.
-- **Fresh-content autopilot.** Every 10-minute tick checks each WordPress site for posts published or updated since the last look. New ones are audited, inspected, gated and submitted within minutes. Google and Bing are then told the sitemap and feed changed, but only after the engine has re-read them and seen the new post (or its new version) listed. A cached sitemap is never resubmitted with old content; the daily run picks it up instead.
+- **Fresh-content autopilot.** Every 10-minute tick checks each WordPress site for posts published or updated since the last look. A site without WordPress is checked through its sitemaps instead, at most once an hour, with a conditional request (`If-None-Match` / `If-Modified-Since`), so an unchanged sitemap costs one short answer. New ones are audited, inspected, gated and submitted within minutes. Google and Bing are then told the sitemap and feed changed, but only after the engine has re-read them and seen the new post (or its new version) listed. A cached sitemap is never resubmitted with old content; the daily run picks it up instead.
+  - **A site that does not answer waits alone.** Its page is fetched once more after a few seconds; if it still fails, that site is left out of this tick (its new posts wait for the next one, nothing of it is marked done), while every other site's posts go through. The run is recorded as ok with the note *fresh check skipped: <site>*. After an hour of failures in a row a `fresh_site_unreachable` warning says so.
+- **Failed Google inspections are tried again between runs.** An inspection that failed on the network or on Google's side (SSL, connection, timeout, HTTP 5xx or 429) is due again 30 minutes later, not the next day: every tick with nothing new retries up to 40 of them, 4 at a time, inside the day's quota. It only reads, so it also runs while changes are paused; the setting `google_retry` = false turns it off. The heartbeat says how many wait.
 - **Sitemaps and feeds for both engines** (`engine/sitemaps.py`).
   - Every sitemap root and the WordPress RSS feed (`/feed/`) are registered with Search Console and, since 5 Nov 2026, with Bing (`GetFeeds` / `SubmitFeed`). Google accepts an RSS or Atom feed as a sitemap. The XML sitemap is the full inventory; the feed carries recent changes.
   - A registered sitemap is resubmitted when URLs were **added or updated** since its last submission, at most once an hour. Before this, only a rise in the URL count triggered it, so publishing 3 posts and removing 3, or updating posts, told Google nothing.
@@ -130,7 +132,7 @@ your PC (Windows task, every 10 min)                    Cloudflare: index-engine
   - every requirement is installed;
   - the candidate passes the unit tests and the selftest on this PC, in a separate git worktree, with no credentials visible to it.
 
-  A commit that fails is never tried again. If two runs fail on the new code before any succeeds, the previous commit is restored. Each step raises a dashboard alert, and the dashboard shows the running version. Turn it off in Settings > Engine updates. `python indexengine.py update` checks now; `tick --no-update` skips it.
+  A commit that fails is never tried again. If the new code fails twice before any run succeeds, the previous commit is restored. Only the engine's own failures count: a run that ended with an error in its code (`error_class` 'engine', a run stopped at its deadline included) and a tick that stopped on a programming error (`TypeError`, `KeyError` and the like). A site that does not answer, a network or HTTP error, a killed process or a closed console window never count: their cause is outside the code, and rolling back would reject a good commit for good. Each step raises a dashboard alert (a blocked update is a warning), and the dashboard shows the running version. Turn it off in Settings > Engine updates. `python indexengine.py update` checks now; `tick --no-update` skips it.
 - **Regression alarms.** You get an alert when:
   - an indexable page turns noindex, 404s, redirects or loses its canonical;
   - content shrinks sharply;
@@ -158,7 +160,7 @@ your PC (Windows task, every 10 min)                    Cloudflare: index-engine
 python D:\Claude\SEO-Setup\index-engine\indexengine.py tick
 ```
 
-`tick` is what the scheduler runs every 10 minutes. It sends a heartbeat to the dashboard, runs any queued run, and otherwise runs the daily run once a day after the time set in the dashboard (default 10:30).
+`tick` is what the scheduler runs every 10 minutes. It closes any run whose process is gone, runs any queued run, and otherwise runs the daily run once a day after the time set in the dashboard (default 10:30), or a quick tick. Every tick, also a failing one or one that finds a run in progress, ends with a row in the `ticks` table, a line in `out/logs/ticks-YYYYMMDD.txt` and a heartbeat to the dashboard (see [Keeping the engine alive](#keeping-the-engine-alive)).
 
 | Command | What it does |
 |---|---|
@@ -171,7 +173,7 @@ python D:\Claude\SEO-Setup\index-engine\indexengine.py tick
 | `status` | One line per site from the last run |
 | `update` | Check `origin/main` now and adopt it if it passes the tests on this PC |
 | `onboard` | Give every site without Google or Bing access that access now (`--site`, `--dry-run` only checks, `--force` ignores the 6-hour retry wait). A normal `run` does this at its start; `--no-submit` and `--no-onboard` runs do not |
-| `selftest` | Offline end-to-end test: a fake site plus fake Google, Bing, IndexNow and a WebSub hub (129 checks); runs in GitHub Actions on every push |
+| `selftest` | Offline end-to-end test: a fake site plus fake Google, Bing, IndexNow and a WebSub hub (132 checks); runs in GitHub Actions on every push |
 
 ## The dashboard (`dashboard/`)
 
@@ -198,12 +200,19 @@ checks that the menu reaches every page the app can draw.
 | Site | Diagnosis, filterable URL table (by state, flag or search), why each page isn't indexed and what to do. Per URL you can open the page, inspect it in Search Console, **ignore** it (never submitted, off the work lists) or add a note. Also lists the internal links to add |
 | Requests | Today's "Request indexing" list with direct Search Console links: one list for all sites, 10 pages by default (Settings), each site's best page in turn. Sites Google has demoted as a whole and pages waiting for a scaffolding cleanup are left out. Mark each one **done**; it stays off the list for 14 days |
 | Fixes | Open fixes with the exact command or wp-admin step. Mark them done or skipped |
-| Runs | Queue, history with totals, and the last run's log |
-| Settings | Enable or disable sites, **pause everything that changes something** (submissions, links, cleanups, prunes), daily run time, request-list size, prunes per site per day, the control group's size, and an inspection cap |
+| Runs | Queue, history with totals, and each run's own log (`log:<run id>`; the plain `log` is the last full run's, never a fresh tick's) |
+| Connections | The connection check (`python indexengine.py doctor`, and automatically after every daily run): Google, Bing, IndexNow, the WordPress login (a real read-only `users/me` call), the Cloudflare cache-purge, analytics and DNS tokens per site, each site's onboarding state, and a *PC* row (last boot, unexpected shutdowns in 7 days, the scheduled task's program and logon type; it replaces the old `windows_scheduler` row). Every row that is not fine carries the exact fix. The online checks run side by side and stop after 45 seconds |
+| Settings | Enable or disable sites, **pause everything that changes something** (submissions, links, cleanups, prunes), pause changes on one site, daily run time, request-list size, prunes per site per day, the control group's size, an inspection cap, retrying failed Google inspections (`google_retry`), *Run without a console window* (`run_hidden`) and phone notifications |
 
 **Run now** (top right) queues a run for one site or all sites. It can be set to measure only, re-fetch every page, or dry-run.
 
 **Stack:** a static app (no framework, no build step) with Pages-style Functions; D1 for state, KV for results. Signing in uses a password and a signed HttpOnly cookie, with login rate limiting; the engine uses its own bearer token.
+
+**What the engine uploads (`engine/dashboard.py`, `engine/publish.py`).**
+- **The heartbeat**, `POST /api/engine/heartbeat`, at the end of every tick and every 5 minutes while a run works: whether a run is in progress (which, since when, at which stage), the last tick's outcome, how many ticks failed in a row, the last good full run, runs in 7 days (ok, failed, killed, interrupted), Google inspections waiting for a retry, the self-update state, and the PC (time zone, last boot, unexpected shutdowns, database size, free disk, the task's program and logon type; the PowerShell part is read at most hourly). It waits at most 20 seconds and is tried once more after 2, so a slow dashboard never holds a tick up.
+- **Site tables are sent only when they changed.** Each `site:<site>` table is hashed without its upload time; an identical one is skipped (the hashes are kept in `site_meta` `__dashboard_hashes__`, forgotten when the dashboard URL changes) and still re-sent once a day. Each table also goes up in parts (`site:<site>:prune`, `:opportunities`, `:crawl`, `:revival`), so a page loads only what it shows. The summary says when each site's stored table was made (`sites[].table_at`), when the last full run uploaded (`full_run_at`, which a fresh tick does not move), and each site's setup gaps (`sites[].setup`: cache purge, IndexNow key, WordPress login, Google or Bing access, each with its fix).
+- **A failed upload is said, not hidden.** A run whose upload missed a site table, the summary or the log is closed ok with the note *upload incomplete: <keys>* and an `upload_incomplete` warning; the next run sends everything again.
+- Settings pulled from a dashboard on this PC (a local preview) are kept under `__dashboard_local__`, so a preview never replaces the live settings the engine honours when offline.
 
 Pushing to `main` deploys through `.github/workflows/deploy-dashboard.yml`, which applies D1 migrations, builds and deploys, then smoke-tests the auth wall. The workflow uses repo secrets `CLOUDFLARE_API_TOKEN` (a token limited to Pages, D1, KV and Workers Scripts on one account) and `CLOUDFLARE_ACCOUNT_ID`.
 
@@ -251,6 +260,7 @@ The first run fetches every page (about 4,000 URLs across the 10 sites on 23 Oct
    - Any page with a Search impression in the last 14 days counts as indexed, so it costs no quota.
    - Everything else goes through the **URL Inspection API**: 2,000 per property per day, never-checked and highest-value URLs first.
    - Each URL is re-checked only when its state is stale (7–45 days, depending on the state) or the page changed.
+   - An inspection that failed on the network or on Google's side is tried again within the run, then by the idle ticks 30 minutes later; one Google refused (HTTP 400/404) waits a day.
 5. **Bing** (needs the Bing key). It pulls page traffic, so pages that earn Bing clicks are protected, and checks crawl status for submitted URLs.
 6. **Submit.**
    - **IndexNow** where the site hosts a key file. One call reaches Bing, Yandex, Seznam, Naver and Yep.
@@ -282,7 +292,8 @@ The first run fetches every page (about 4,000 URLs across the 10 sites on 23 Oct
 | `urls.csv` | Every URL with bucket, flags, reason, action and value score |
 | `summary.csv` | Per-site counts, plus the change in indexed pages since the first run |
 | `index_engine.db` | All state (SQLite). Delete it to start over |
-| `logs/` | One log per run. Secrets are scrubbed |
+| `logs/` | `run-*.txt` and `fresh-*.txt`: one log per run or fresh tick (an idle tick keeps none). `ticks-YYYYMMDD.txt`: one line per tick (outcome, duration, fresh-check failures per site, Bing checks or throttle, Google retries, and any error with the lines that report it). `console-YYYYMMDD.txt`: what Python printed when there is no console window, and every crash or hang trace. Kept 60 days. Secrets are scrubbed |
+| `backups/db/auto-YYYYMMDD.db` | The weekly automatic copy of the database; the newest 2 are kept |
 
 ## Reading the buckets
 
@@ -358,7 +369,7 @@ The app verifies the file is live before using it.
 ## Run it every day (Windows Task Scheduler)
 
 The task **"Index Engine"** is already registered. It runs `indexengine.py tick` every 10 minutes with:
-- `C:\Python312\python.exe` and the working directory set to this folder
+- `C:\Python312\python.exe` (or `pythonw.exe` with *Run without a console window* on, see below) and the working directory set to this folder
 - a catch-up start if the PC was off
 - permission to run on battery
 - a 2-hour limit
@@ -370,13 +381,13 @@ A second task, **"Index Engine (wake)"** (added 27 Nov 2026), runs the same `tic
 
 **What it guarantees when things go wrong**
 - **Pause and paused sites are honoured even offline.** The engine keeps the last settings the dashboard gave it. If the dashboard cannot be reached, a paused engine stays paused and a disabled site stays untouched, instead of the settings silently lapsing.
-- **A paused site is never touched.** Not by a scheduled run, a queued run (the dashboard marks it "skipped: paused in Settings", not "done"), a link edit or the fresh-content check. With everything paused, approved links and undo wait too, and the Links page says so.
-- **One run at a time, and a crash cannot block the next.** The lock is taken atomically. A lock left by a crashed or killed run (its process is gone) is taken over at once; a busy lock is not a failure.
-- **A failed daily run is retried** (30 minutes apart, at most 3 times a day) instead of costing the day. A run stuck "running" for more than 4 hours counts as dead.
+- **A paused site is never touched.** Not by a scheduled run, a queued run (the dashboard marks it "skipped: paused in Settings", not "done"), a link edit or the fresh-content check. With everything paused, or a site or its changes paused, approved links, cleanups and prunes wait; undo requests still run, because taking a change back only lowers the risk. A dry run, a run without credentials and a run without WordPress stop undo too.
+- **One run at a time, and a crash cannot block the next.** The lock is taken atomically and records the process and when it started. A lock left by a crashed or killed run (its process is gone), a lock written before the PC last started, or one whose process number now belongs to another program, is taken over at once; a busy lock is not a failure.
+- **A dead run is closed within one tick, and the daily run is tried again 30 minutes later** (see [Keeping the engine alive](#keeping-the-engine-alive)). A failed daily run is retried 30 minutes apart, at most 3 times a day; a run stopped from outside (killed, its window closed, a power cut) up to 4 times more.
 - **A crashed quick tick loses nothing.** It is recorded as failed, the lock is released, and the new-post watermark has not moved, so the next tick picks the same posts up again.
-- **A run the PC never finished does not block the queue.** The dashboard closes a run that has been "running" for 3 hours as failed, so you can queue another.
+- **A run the PC never finished does not block the queue.** The next tick closes it on the dashboard as failed, with its last log line and its partial log; the dashboard also closes a run that has been "running" for 3 hours.
 - **Evidence is never overwritten by an error.** A failed Google inspection keeps the last real verdict and leaves no history row; a Bing lookup is only recorded after Bing answered for that URL.
-- **Bing's lookup limit is shared fairly.** `GetUrlInfo` is throttled per account, so the sites take turns, calls are paced, and the first throttle ends the check until the next run.
+- **Bing's lookup limit is shared fairly.** `GetUrlInfo` is throttled per account, so the sites take turns, calls are paced, and the first throttle ends the check until the next run. When the idle ticks checked any URL in the last hour, the daily run leaves the crawl checks to them instead of running into the same throttle.
 
 To check it:
 
@@ -385,3 +396,58 @@ schtasks /Query /TN "Index Engine" /V /FO LIST
 ```
 
 Google's inspection quota resets at midnight Pacific time, which is 10:00 in Greece for most of the year (09:00 for a week or two around the DST changes). A 10:30 run starts with a full day of quota. A daily run covers a 2,000-page site in 1–2 days, then keeps every page's state current.
+
+## Keeping the engine alive
+
+The engine runs only on this PC (the credentials never leave it), so it works while the PC is on and the task starts it. Until 30 Nov 2026 a daily run whose process died stayed "running", blocked the retry for 4 hours and left no reason (9 such deaths in November; on 17 Nov three in a row cost the whole day). This is what the engine now does by itself, and the one-time steps that make the PC itself more dependable.
+
+**What the engine does by itself**
+- **Dead runs are closed within one tick (the run reaper).** Each run records its process, its dashboard run, the stage it is in and its log file (`local_runs`). Holding the run lock proves that no other engine process exists, so at the start of every tick and every run, a row still "running" for another process is dead. It is closed as *killed* (*interrupted* when its console window was closed, *failed: timed out during <stage>* when the deadline stopped it), its dashboard run is closed with the last log line, its partial log is uploaded as that run's log, and an `engine_run_killed` alert says so: urgent when it is the second dead or failed daily run of the day. Rows older than a day are closed quietly.
+- **The daily run is tried again 30 minutes later**, not 4 hours: up to 4 times a day for runs stopped from outside, apart from the 3 tries for runs that failed on an error.
+- **No run stays "running" while Python can still act.** Ctrl+C or an exit marks it *interrupted*; any other error marks it *failed*, with the traceback in its log and whether the cause was outside the code (`error_class` 'external': a network or HTTP error, a site that does not answer) or the engine's own ('engine'). Only the second kind can roll a self-update back.
+- **A hung run stops itself.** Every 20 minutes of a run, every thread's stack goes into its log. At 105 minutes, under the task's 2-hour limit, the engine logs every stack once more, closes the run as failed (*timed out during <stage>*), releases the lock and exits with code 3, so the next tick can retry instead of Windows killing it without a word.
+- **Crash logs.** `out/logs/console-YYYYMMDD.txt` receives a hard crash (faulthandler), every uncaught exception and, under `pythonw.exe`, everything the engine prints. Closing the console window is noted there and in the run log (`console window closed (CTRL_CLOSE_EVENT)`) and marks the run interrupted. The console's QuickEdit mode is switched off while the engine runs, so a click into its window can no longer freeze it.
+- **Every tick leaves a trace.** A row in the `ticks` table (outcome `idle`, `fresh`, `run`, `dashboard`, `doctor`, `locked`, `updated` or `error`, its duration and error; kept 30 days) and a line in `out/logs/ticks-YYYYMMDD.txt`. An error in one step of a quick tick (applying links, cleanups or prunes, the fresh check, the Bing or Google retries) is logged there and counted, and the rest of the tick goes on.
+- **The heartbeat.** Every tick, the failing ones and those that find a run in progress included, ends with `POST /api/engine/heartbeat`, and a run sends one every 5 minutes while it works (its content is listed under *What the engine uploads* in [The dashboard](#the-dashboard-dashboard)). The dashboard can then show "daily run in progress: Google inspection, 12 min" instead of an engine that went quiet, and its watchdog can tell you when the heartbeats stop.
+- **The connection check after every daily run.** `doctor` runs read-only and uploads its report, so the Connections page is never older than a day.
+- **Weekly maintenance, at the end of the daily run.** `PRAGMA quick_check` first: a damaged database raises the urgent `database_damaged` alert and is not backed up (the last good copy stays). Otherwise the database is copied to `out/backups/db/auto-YYYYMMDD.db` (the newest 2 are kept), logs older than 60 days and `ticks` rows older than 30 days are deleted, snapshots older than 90 days are thinned to one per site and day, and SQLite tunes itself (`PRAGMA optimize`). The undo backups (`out/backups/links`, `out/backups/cleanup`) and the hand-made `before-pr*` copies are never touched.
+
+**Run without a console window (`run_hidden`, Settings > *Run without a console window*; off by default).** The task runs `python.exe`, which opens a console window on every tick; closing that window or clicking into it can stop or freeze a run. With the setting on, the next tick first checks that `pythonw.exe` (next to `python.exe`) starts and writes a test file within 20 seconds, then points the task "Index Engine" at `pythonw.exe` with the same arguments and folder. Nothing here needs administrator rights. The wake task stays on `python.exe` as the fallback: when it finds that no tick has run under `pythonw.exe` for 3 hours, it switches the main task back to `python.exe` and raises the urgent `engine_task_reverted` alert. To try again, turn the setting off and on. Turning it off switches the task back. To see what the task runs:
+
+```
+powershell -NoProfile -Command "(Get-ScheduledTask 'Index Engine').Actions | Format-List Execute, Arguments, WorkingDirectory"
+```
+
+**Optional, once, as administrator: run while nobody is signed in.** Both tasks run only while you are signed in. After a power cut or a Windows restart nothing runs until someone signs in (on 29-30 Nov 2026 that cost 10.8 hours). Registering them with an S4U logon makes them run whether or not anyone is signed in, without storing a password. In PowerShell opened with *Run as administrator*, signed in as the PC's owner:
+
+```powershell
+$p = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType S4U -RunLevel Limited
+'Index Engine', 'Index Engine (wake)' | ForEach-Object { Set-ScheduledTask -TaskName $_ -Principal $p }
+(Get-ScheduledTask 'Index Engine').Principal.LogonType      # S4U
+```
+
+Caveat: an S4U task cannot use your saved network credentials. The engine itself needs only local files and outbound HTTPS, but the self-update's `git fetch` may need them. Test it: within the next hour `out\update_state.json` must show `"last_result": "current"` (or `"updated"`) with a `checked_at` after the change, and the dashboard's update state must not say *error*. If it says *error*, switch back with the same two lines and `-LogonType Interactive`, or update by hand with `git pull` from then on. An S4U task never shows a window, so `run_hidden` then makes no difference.
+
+**Once, on the PC: come back after a power cut.** Software cannot switch a PC on. In the BIOS/UEFI set *Restore on AC power loss* (also called *AC Back* or *After Power Failure*) to *Power On*, and consider a small UPS. With the S4U tasks above, the engine then resumes within 10 minutes of the PC starting, without anyone signing in.
+
+**Once, as administrator: keep Task Scheduler's history.** It is off by default, so Windows keeps no record of when a task started, ended or was stopped at its 2-hour limit. Turn it on (in an elevated Command Prompt or PowerShell):
+
+```
+wevtutil sl Microsoft-Windows-TaskScheduler/Operational /e:true
+```
+
+The task's *History* tab in Task Scheduler then lists every start and exit code.
+
+**Phone notifications (the dashboard's watchdog).** The PC cannot report its own absence, so the dashboard Worker checks every 15 minutes and tells your phone when the engine has been silent for 40 minutes, the daily run is missing or failed, or a new urgent alert came in, plus one daily digest of what waits for you. Its secrets belong to the dashboard Worker, not to the engine. Set up one channel, once:
+
+- **Web Push** (no third-party service). Create the key pair and store it as Worker secrets:
+
+  ```
+  cd dashboard
+  npm run vapid
+  ```
+
+  It prints a new key pair and the exact `npx wrangler secret put VAPID_PRIVATE_KEY --config wrangler.worker.jsonc` commands (also for `VAPID_PUBLIC_KEY` and `VAPID_SUBJECT`); run them.
+- **Or ntfy:** `npx wrangler secret put NTFY_URL --config wrangler.worker.jsonc` with the URL of your topic (for example `https://ntfy.sh/<a long random name>`), and subscribe to that topic in the ntfy app.
+
+Then open the dashboard on the phone and tap **Notify me on this phone**, then **Test**. On an iPhone, first add the dashboard to the home screen (Share > *Add to Home Screen*) and open it from there: iOS sends web notifications only to home-screen apps. Settings sets quiet hours, the digest time and which notifications you get.

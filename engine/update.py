@@ -8,8 +8,11 @@ Every gate must hold, or nothing changes:
   * any new requirement in requirements.txt is already installed (a new dependency needs the owner);
   * the candidate passes `python -m unittest discover -s tests` and `python indexengine.py selftest`, run from a
     separate git worktree so the running copy is untouched while it is tested.
-A commit that fails verification is remembered and never tried again. After an update, if two runs fail with the
-new code before any succeeds, the previous commit is restored and the new one rejected.
+A commit that fails verification is remembered and never tried again. After an update, if the new code fails twice
+before any run succeeds, the previous commit is restored and the new one rejected. Only the engine's own failures count:
+a run that failed with error_class 'engine' (a deadline timeout included) and a tick that stopped on a programming
+error. A site that does not answer, a network error, a killed process or a closed console window never count: their
+cause is outside the code, and rolling back would reject a good commit for good.
 
 The owner can turn it off in the dashboard (Settings > Engine updates). It never touches credentials, data or the
 sites; it only changes this folder's code, and only to a commit already on the repository's main branch.
@@ -18,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -29,6 +33,13 @@ CHECK_EVERY_MIN = 60
 VERIFY_TIMEOUT_S = 900
 ROLLBACK_AFTER_FAILURES = 2
 WINDOWS_GIT = (r"C:\Program Files\Git\cmd\git.exe", r"C:\Program Files (x86)\Git\cmd\git.exe")
+# No console window for git or the test run when the engine itself has none (pythonw); 0 elsewhere, as POSIX requires.
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+# Exception types that mean the code itself is wrong. A tick that stopped on one of them counts towards a rollback; a
+# network, HTTP or site error does not.
+ENGINE_ERRORS = ("AttributeError", "TypeError", "NameError", "KeyError", "IndexError", "ValueError", "ImportError",
+                 "ModuleNotFoundError", "SyntaxError", "UnboundLocalError", "ZeroDivisionError", "AssertionError",
+                 "NotImplementedError", "RecursionError", "OperationalError", "IntegrityError", "ProgrammingError")
 
 
 def git_exe():
@@ -49,7 +60,7 @@ class Updater:
     # ---------------------------------------------------------------- plumbing
     def git(self, *args, timeout=120, check=True):
         r = subprocess.run([self.git_path, *args], cwd=str(self.repo), capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=timeout)
+                           encoding="utf-8", errors="replace", timeout=timeout, creationflags=NO_WINDOW)
         if check and r.returncode != 0:
             raise RuntimeError(f"git {args[0]} failed: {(r.stderr or r.stdout).strip()[:200]}")
         return r
@@ -113,7 +124,7 @@ class Updater:
             for cmd in ([sys.executable, "-m", "unittest", "discover", "-s", "tests"], [sys.executable, "indexengine.py", "selftest"]):
                 try:
                     r = subprocess.run(cmd, cwd=str(work), env=env, capture_output=True, text=True, encoding="utf-8",
-                                       errors="replace", timeout=VERIFY_TIMEOUT_S)
+                                       errors="replace", timeout=VERIFY_TIMEOUT_S, creationflags=NO_WINDOW)
                 except subprocess.TimeoutExpired:
                     return False, f"{' '.join(cmd[1:])} timed out after {VERIFY_TIMEOUT_S} s"
                 out.append((r.stdout + r.stderr)[-600:])
@@ -176,18 +187,19 @@ class Updater:
             return self._done(state, "error")
 
     def watch(self, db):
-        """After an update: confirm it on the first successful run, or roll back after repeated failures."""
+        """After an update: confirm it on the first successful run, or roll back after repeated engine failures."""
         state = self.load()
         if not state.get("updated_at") or state.get("confirmed"):
             return None
         since = parse_ts(state["updated_at"])
-        runs = [r for r in db.execute("SELECT started_at, status FROM local_runs")
+        runs = [r for r in db.execute("SELECT started_at, status, error_class FROM local_runs")
                 if (parse_ts(r["started_at"]) or since) > since and r["status"] in ("ok", "failed")]
         if any(r["status"] == "ok" for r in runs):
             state["confirmed"] = True
             self.save(state)
             return "confirmed"
-        if sum(r["status"] == "failed" for r in runs) < ROLLBACK_AFTER_FAILURES:
+        failures = sum(r["status"] == "failed" and r["error_class"] == "engine" for r in runs) + engine_tick_errors(db, since)
+        if failures < ROLLBACK_AFTER_FAILURES:
             return None
         bad, good = state.get("updated_to"), state.get("updated_from")
         try:
@@ -202,10 +214,11 @@ class Updater:
         state.setdefault("rejected", []).append(bad)
         state.update(confirmed=True, rolled_back_at=now_iso())
         self.save(state)
-        log(f"[update] {ROLLBACK_AFTER_FAILURES} runs failed on {bad[:7]} and none succeeded: rolled back to {good[:7]}")
+        log(f"[update] {failures} runs or ticks failed on {bad[:7]} and none succeeded: rolled back to {good[:7]}")
         alerts.add(db, "", None, "engine_rolled_back", "high",
-                   f"The engine went back to {good[:7]}: {ROLLBACK_AFTER_FAILURES} runs failed on {bad[:7]} and none "
-                   "succeeded. That version will not be used again; the next commit on main is tested as usual.")
+                   f"The engine went back to {good[:7]}: {failures} runs or ticks failed on {bad[:7]} with an error in the "
+                   "engine's own code, and none succeeded. That version will not be used again; the next commit on main "
+                   "is tested as usual.")
         db.commit()
         return "rolled_back"
 
@@ -213,7 +226,7 @@ class Updater:
         if state.get("blocked") != why:
             log(f"[update] not updating: {why}")
             if db is not None:
-                alerts.add(db, "", None, "engine_update_blocked", "info", f"The engine cannot update itself: {why}.")
+                alerts.add(db, "", None, "engine_update_blocked", "warn", f"The engine cannot update itself: {why}.")
         state["blocked"] = why
         return self._done(state, "blocked")
 
@@ -221,6 +234,15 @@ class Updater:
         state["last_result"] = result
         self.save(state)
         return result
+
+
+def engine_tick_errors(db, since):
+    """Ticks after `since` that stopped on an error in the engine's own code (the error text starts with its type)."""
+    try:
+        rows = db.execute("SELECT at, error FROM ticks WHERE outcome='error' AND error IS NOT NULL").fetchall()
+    except sqlite3.OperationalError:                   # a database from before the ticks table
+        return 0
+    return sum(1 for r in rows if (parse_ts(r["at"]) or since) > since and str(r["error"]).startswith(ENGINE_ERRORS))
 
 
 _VERSION = None

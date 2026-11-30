@@ -40,6 +40,11 @@ class SelfUpdateTest(unittest.TestCase):
         self.db = sqlite3.connect(":memory:")
         self.db.row_factory = sqlite3.Row
         self.db.executescript(store.SCHEMA)
+        for migration in store.MIGRATIONS:          # local_runs.error_class and the ticks table
+            try:
+                self.db.execute(migration)
+            except sqlite3.OperationalError:
+                pass
         env = patch.dict(os.environ)                 # these tests also run inside a candidate's verification,
         env.start()                                  # where the no-nesting guard is set
         os.environ.pop("INDEX_ENGINE_NO_UPDATE", None)
@@ -96,6 +101,8 @@ class SelfUpdateTest(unittest.TestCase):
         self.assertEqual(self.updater().check(self.db), "blocked")
         self.assertEqual((self.pc / "code.py").read_text(), "edited on the PC\n")
         self.assertIn("engine_update_blocked", self.kinds())
+        severity = self.db.execute("SELECT severity FROM alerts WHERE kind='engine_update_blocked'").fetchone()[0]
+        self.assertEqual(severity, "warn", "a blocked update needs the owner, so it is not just information")
 
     def test_diverged_history_is_never_forced(self):
         git(self.pc, "config", "user.email", "t@example.test")
@@ -123,9 +130,59 @@ class SelfUpdateTest(unittest.TestCase):
         with patch.dict(os.environ, {"INDEX_ENGINE_NO_UPDATE": "1"}):
             self.assertEqual(self.updater().check(self.db), "skipped")
 
-    def run_row(self, status):
-        self.db.execute("INSERT INTO local_runs(started_at, status, trigger) VALUES(?,?, 'schedule')",
-                        ("2099-01-01T00:00:00+00:00", status))
+    def run_row(self, status, error_class="engine", trigger="schedule"):
+        self.db.execute("INSERT INTO local_runs(started_at, status, trigger, error_class) VALUES(?,?,?,?)",
+                        ("2099-01-01T00:00:00+00:00", status, trigger, error_class if status == "failed" else None))
+
+    def tick_row(self, error):
+        self.db.execute("INSERT INTO ticks(at, outcome, ms, error) VALUES(?, 'error', 10, ?)",
+                        ("2099-01-01T00:00:00+00:00", error))
+
+    def updated(self):
+        old, new = self.head(), self.publish()
+        u = self.updater()
+        self.assertEqual(u.check(self.db), "updated")
+        return u, old, new
+
+    def test_failures_from_outside_the_code_never_roll_back(self):
+        u, old, new = self.updated()
+        self.run_row("failed", "external", trigger="fresh")
+        self.run_row("failed", "external", trigger="fresh")
+        self.assertIsNone(u.watch(self.db))
+        self.run_row("killed")
+        self.run_row("killed")
+        self.run_row("interrupted")
+        self.tick_row("ConnectionError: connection reset")
+        self.tick_row("HTTPStatusError: GET /api/engine/state -> HTTP 503")
+        self.assertIsNone(u.watch(self.db))
+        self.assertEqual(self.head(), new)
+
+    def test_two_engine_failures_roll_back(self):
+        u, old, new = self.updated()
+        self.run_row("failed", "engine")
+        self.assertIsNone(u.watch(self.db))
+        self.run_row("failed", "engine")
+        self.assertEqual(u.watch(self.db), "rolled_back")
+        self.assertEqual(self.head(), old)
+
+    def test_ticks_that_stop_on_a_code_error_count_too(self):
+        u, old, new = self.updated()
+        self.run_row("failed", "engine", trigger="fresh")
+        self.tick_row("AttributeError: 'NoneType' object has no attribute 'get' (in tick)")
+        self.assertEqual(u.watch(self.db), "rolled_back")
+        self.assertEqual(self.head(), old)
+
+    def test_one_engine_failure_then_a_success_confirms(self):
+        u, old, new = self.updated()
+        self.run_row("failed", "engine")
+        self.run_row("ok")
+        self.assertEqual(u.watch(self.db), "confirmed")
+        self.assertEqual(self.head(), new)
+
+    def test_a_database_without_the_ticks_table_is_read_as_no_tick_errors(self):
+        db = sqlite3.connect(":memory:")
+        db.row_factory = sqlite3.Row
+        self.assertEqual(update.engine_tick_errors(db, update.parse_ts("2000-01-01")), 0)
 
     def test_rolls_back_after_repeated_failures_and_rejects_that_commit(self):
         old = self.head()

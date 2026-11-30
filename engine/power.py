@@ -1,21 +1,36 @@
 # -*- coding: utf-8 -*-
 """The PC's part in running unattended (Windows only; a no-op elsewhere).
 
-keep_awake     While a run holds the run lock, Windows is told the system is needed, so a PC woken by the
-               "Index Engine (wake)" task is not put back to sleep after Windows' ~2-minute unattended timeout.
-sync_wake_task The wake task fires one minute after the dashboard's daily run time. When the owner changes that time,
-               the task is moved with it; nothing is done when the task does not exist (the owner never set it up).
+keep_awake       While a run holds the run lock, Windows is told the system is needed, so a PC woken by the
+                 "Index Engine (wake)" task is not put back to sleep after Windows' ~2-minute unattended timeout.
+sync_wake_task   The wake task fires one minute after the dashboard's daily run time. When the owner changes that time,
+                 the task is moved with it; nothing is done when the task does not exist (the owner never set it up).
+sync_task_action With the dashboard setting run_hidden on, the "Index Engine" task starts pythonw.exe instead of
+                 python.exe, so there is no console window a click can freeze or close. pythonw is tried first (a canary
+                 must write a file within 20 s); turning the setting off switches the task back. The wake task stays on
+                 python.exe as the fallback.
+note_tick        Records each tick and which Python ran it. When a tick runs under python.exe (the wake task) while the
+                 main task is meant to use pythonw and no pythonw tick has run for 3 hours, the main task is switched back
+                 to python.exe and an urgent alert says so.
+Nothing here needs administrator rights: the tasks belong to the signed-in owner.
 """
+import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
-from . import config, store
-from .util import log
+from . import alerts, config, store
+from .util import days_since, log, now_iso
 
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
+MAIN_TASK = "Index Engine"
 WAKE_TASK = "Index Engine (wake)"
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+CANARY_S = 20                       # pythonw must write its marker within this long before the task is switched
+REVERT_AFTER_H = 3                  # no pythonw tick for this long while the task should use it: switch back
+RETRY_AFTER_H = 1                   # a failed switch to pythonw (canary or Set-ScheduledTask) is tried again this often
 
 
 def keep_awake(on):
@@ -46,6 +61,11 @@ def _is_engine_db(db):
         return False
 
 
+def _powershell(runner, script, timeout=60):
+    return runner(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True,
+                  timeout=timeout, creationflags=NO_WINDOW)
+
+
 def sync_wake_task(db, daily, runner=subprocess.run, platform=None, live=None):
     """Moves the wake task to one minute after `daily` when that changed. Returns the new time, or None.
     Only the engine's own database counts (live): the self-test runs a tick on this PC against a temporary one."""
@@ -63,8 +83,7 @@ def sync_wake_task(db, daily, runner=subprocess.run, platform=None, live=None):
           f"if ($t) {{ Set-ScheduledTask -TaskName '{WAKE_TASK}' -Trigger (New-ScheduledTaskTrigger -Daily -At '{want}') "
           f"| Out-Null; 'moved' }} else {{ 'absent' }}")
     try:
-        r = runner(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True, text=True,
-                   timeout=60)
+        r = _powershell(runner, ps)
     except Exception as e:
         log(f"[power] could not check the wake task: {type(e).__name__}")
         return None
@@ -77,3 +96,135 @@ def sync_wake_task(db, daily, runner=subprocess.run, platform=None, live=None):
         log(f"[power] wake task '{WAKE_TASK}' set to {want}, one minute after the daily run time")
         return want
     return None
+
+
+# ---------------------------------------------------------------- the main task's python.exe / pythonw.exe
+
+def launcher(exe=None):
+    """'pythonw' when this process is pythonw.exe (no console), else 'python'."""
+    return "pythonw" if Path(exe or sys.executable).name.lower() == "pythonw.exe" else "python"
+
+
+def interpreters(exe=None):
+    """(python.exe, pythonw.exe or None) next to the running interpreter."""
+    here = Path(exe or sys.executable)
+    python, pythonw = here.with_name("python.exe"), here.with_name("pythonw.exe")
+    return python, (pythonw if pythonw.exists() else None)
+
+
+def canary(pythonw, runner=subprocess.run, wait_s=None):
+    """True when pythonw.exe starts and writes a marker file within wait_s (CANARY_S) seconds."""
+    wait_s = CANARY_S if wait_s is None else wait_s
+    marker = config.OUT / f"pythonw-canary-{os.getpid()}.txt"
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.unlink(missing_ok=True)
+        runner([str(pythonw), "-c", f"open({str(marker)!r}, 'w', encoding='utf-8').write('ok')"], capture_output=True,
+               text=True, timeout=wait_s, creationflags=NO_WINDOW)
+        deadline = time.monotonic() + wait_s
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.2)
+        return marker.exists() and marker.read_text(encoding="utf-8").strip() == "ok"
+    except Exception as e:
+        log(f"[power] pythonw.exe did not start: {type(e).__name__}: {str(e)[:120]}")
+        return False
+    finally:
+        try:
+            marker.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def set_task_action(runner, exe, task=MAIN_TASK):
+    """Point the task's first action at `exe`, keeping its arguments and working directory. True when done."""
+    q = str(exe).replace("'", "''")
+    ps = (f"$t = Get-ScheduledTask -TaskName '{task}' -ErrorAction SilentlyContinue; "
+          "if (-not $t) { 'absent' } else { $a = $t.Actions[0]; "
+          f"$p = @{{Execute='{q}'}}; if ($a.Arguments) {{ $p.Argument = $a.Arguments }}; "
+          "if ($a.WorkingDirectory) { $p.WorkingDirectory = $a.WorkingDirectory }; "
+          f"Set-ScheduledTask -TaskName '{task}' -Action (New-ScheduledTaskAction @p) | Out-Null; 'set' }}")
+    try:
+        r = _powershell(runner, ps)
+    except Exception as e:
+        log(f"[power] could not change the task '{task}': {type(e).__name__}")
+        return False
+    out = (r.stdout or "").strip()
+    if r.returncode != 0 or out != "set":
+        log(f"[power] could not point the task '{task}' at {Path(exe).name}: {(r.stderr or out)[:160]}")
+        return False
+    return True
+
+
+def sync_task_action(db, enabled, runner=subprocess.run, platform=None, live=None, exe=None):
+    """Keep the main task's action in step with the run_hidden setting. Returns the action set now, or None.
+    Idempotent through meta __engine__.task_action; only an action this function set is ever switched back."""
+    if live is None:
+        live = _is_engine_db(db)
+    if (platform or sys.platform) != "win32" or not live:
+        return None
+    meta = store.get_meta(db, "__engine__")
+    current = meta.get("task_action")
+    python, pythonw = interpreters(exe)
+    if not enabled:
+        if meta.get("task_reverted_at") or meta.get("task_action_failed_at"):
+            store.set_meta(db, "__engine__", task_reverted_at=None, task_action_failed_at=None)   # off and on: retry now
+        if current != "pythonw.exe":
+            return None
+        if not set_task_action(runner, python):
+            return None
+        store.set_meta(db, "__engine__", task_action="python.exe", task_action_at=now_iso())
+        log(f"[power] the task '{MAIN_TASK}' runs python.exe again (run_hidden is off)")
+        return "python.exe"
+    if current == "pythonw.exe" or meta.get("task_reverted_at"):
+        return None                                  # done, or switched back by note_tick until the owner retries
+    if not pythonw:
+        if meta.get("task_action_missing") != str(python.parent):
+            log(f"[power] run_hidden is on, but there is no pythonw.exe in {python.parent}; the task keeps python.exe")
+            store.set_meta(db, "__engine__", task_action_missing=str(python.parent))
+        return None
+    tried = days_since(meta.get("task_action_failed_at"))
+    if tried is not None and tried * 24 < RETRY_AFTER_H:
+        return None                                  # the last try failed: once an hour, not on every tick
+    if not canary(pythonw, runner):
+        log("[power] pythonw.exe failed its start test; the task keeps python.exe and it is tried again in an hour")
+        store.set_meta(db, "__engine__", task_action_failed_at=now_iso())
+        return None
+    if not set_task_action(runner, pythonw):
+        store.set_meta(db, "__engine__", task_action_failed_at=now_iso())
+        return None
+    store.set_meta(db, "__engine__", task_action="pythonw.exe", task_action_at=now_iso(), task_action_missing=None,
+                   task_action_failed_at=None)
+    log(f"[power] the task '{MAIN_TASK}' now runs pythonw.exe: no console window (the wake task keeps python.exe)")
+    return "pythonw.exe"
+
+
+def note_tick(db, run_hidden, runner=subprocess.run, platform=None, live=None, exe=None):
+    """Record this tick (meta __engine__ last_tick_at, last_launcher, last_pythonw_tick_at) and switch the main task
+    back to python.exe when hidden ticks have stopped. Returns 'reverted' when it did, else None."""
+    me = launcher(exe)
+    now = now_iso()
+    store.set_meta(db, "__engine__", last_tick_at=now, last_launcher=me,
+                   **({"last_pythonw_tick_at": now} if me == "pythonw" else {}))
+    if live is None:
+        live = _is_engine_db(db)
+    if (platform or sys.platform) != "win32" or not live or me != "python" or not run_hidden:
+        return None
+    meta = store.get_meta(db, "__engine__")
+    if meta.get("task_action") != "pythonw.exe":
+        return None
+    since = meta.get("last_pythonw_tick_at") or meta.get("task_action_at")
+    age_h = (days_since(since) or 0) * 24 if since else REVERT_AFTER_H
+    if age_h < REVERT_AFTER_H:
+        return None
+    python, _ = interpreters(exe)
+    if not set_task_action(runner, python):
+        return None
+    store.set_meta(db, "__engine__", task_action="python.exe", task_action_at=now, task_reverted_at=now)
+    last = f"since {str(since)[:16].replace('T', ' ')} UTC" if since else "since it was switched"
+    log(f"[power] no hidden (pythonw) tick has run {last}: the task '{MAIN_TASK}' runs python.exe again")
+    alerts.add(db, "", None, "engine_task_reverted", "high",
+               f"The scheduled task '{MAIN_TASK}' was switched back to python.exe: no tick ran under pythonw.exe (no "
+               f"console window) {last}, and only the wake task still started the engine. A console window shows again "
+               "on every tick. To try the hidden mode again, turn 'Run without a console window' off and on in Settings.")
+    db.commit()
+    return "reverted"

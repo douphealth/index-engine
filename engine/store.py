@@ -147,6 +147,21 @@ MIGRATIONS = [
     "ALTER TABLE gsc ADD COLUMN result_link TEXT",
     "ALTER TABLE alerts ADD COLUMN data TEXT",                       # grouped alerts (alerts.add_to_group): the pages so far
     "ALTER TABLE cleanup_ops ADD COLUMN auto INT DEFAULT 0",        # applied in Autonomous mode (no owner click)            # Search Console's own link to this URL's inspection report      # NULL = google (rows written before Bing was added)
+    # The run lifecycle (indexengine.RunRecord, reap_dead_runs): which process ran it, its dashboard run, the stage it
+    # was in, why it ended, whether that was the engine's own fault ('engine') or the world's ('external'), and its log.
+    "ALTER TABLE local_runs ADD COLUMN pid INT",
+    "ALTER TABLE local_runs ADD COLUMN dash_run_id INT",
+    "ALTER TABLE local_runs ADD COLUMN stage TEXT",
+    "ALTER TABLE local_runs ADD COLUMN error TEXT",
+    "ALTER TABLE local_runs ADD COLUMN error_class TEXT",
+    "ALTER TABLE local_runs ADD COLUMN log_path TEXT",
+    # Alerts that cleared by themselves (engine/alerts.py), and whether the dashboard was told.
+    "ALTER TABLE alerts ADD COLUMN resolved_at TEXT",
+    "ALTER TABLE alerts ADD COLUMN resolved_reason TEXT",
+    "ALTER TABLE alerts ADD COLUMN resolved_pushed INT DEFAULT 0",
+    # One row per scheduler tick (idle|fresh|run|dashboard|doctor|locked|updated|error), kept 30 days.
+    "CREATE TABLE IF NOT EXISTS ticks(at TEXT, outcome TEXT, ms INT, error TEXT)",
+    "CREATE INDEX IF NOT EXISTS ticks_at ON ticks(at)",
 ]
 
 
