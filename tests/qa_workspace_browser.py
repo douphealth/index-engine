@@ -226,7 +226,9 @@ def main():
         checks.append('375px: 44px buttons inside the screen')
 
         switches['unauthorized'] = True
-        page.evaluate('refresh()')
+        # Started, not awaited: the 401 sends the page to /login, and a navigation while evaluate() still waits for
+        # refresh()'s promise destroys its context ('Execution context was destroyed'), failing CI on a correct redirect.
+        page.evaluate('setTimeout(() => refresh(), 0)')
         # Polled, not wait_for_url: two calls answering 401 at once each start the same redirect, and the first one
         # aborted made wait_for_url fail now and then (net::ERR_ABORTED) on the unchanged code as well.
         expect(page).to_have_url(re.compile(r'/login'))
