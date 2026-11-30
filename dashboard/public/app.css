@@ -324,6 +324,15 @@ a.kpi-tile:hover { text-decoration: none; background: color-mix(in srgb, var(--a
 .sec-head .spacer { min-width: 4px; }
 .needs { display: grid; gap: var(--space-2); }
 .needs > .btn { justify-self: start; }
+/* "Worth a look": folded under the inbox, and calmer than it. */
+.look { margin-top: 8px; }
+.look > summary { min-height: 28px; cursor: pointer; list-style: none; margin: 0; }
+.look > summary::-webkit-details-marker { display: none; }
+.look > summary::after { content: ""; width: 7px; height: 7px; border-right: 1.6px solid var(--muted); border-bottom: 1.6px solid var(--muted);
+  transform: rotate(45deg) translate(-2px, -1px); transition: transform var(--ease); }
+.look[open] > summary::after { transform: rotate(-135deg) translate(-2px, -1px); }
+.look-list { display: grid; gap: var(--space-2); margin-top: var(--space-2); }
+.qcard-list li > .chip { flex: none; margin: 0; }
 .nudge { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 12px; border-radius: var(--radius-ctl); font-size: 13.5px;
   background: color-mix(in srgb, var(--accent) 7%, var(--card)); border: 1px dashed color-mix(in srgb, var(--accent) 32%, var(--line)); }
 .nudge > span { flex: 1 1 200px; min-width: 0; }
@@ -557,7 +566,7 @@ main:focus { outline: none; }
 @media (pointer: coarse) {
   .btn, .seg button, .status-chip, #jump-btn-top { min-height: var(--tap); }
   #jump-btn-top { min-width: var(--tap); }
-  details.why > summary, .how > summary { min-height: var(--tap); }
+  details.why > summary, .how > summary, .look > summary { min-height: var(--tap); }
   kbd { display: none; }
 }
 

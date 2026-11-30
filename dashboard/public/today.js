@@ -312,10 +312,16 @@ const TodayUI = (() => {
       }), c.items.length > 3 && !v.requestsAll
         ? h("li", {}, h("button", { class: "btn small", type: "button", onclick: () => { v.requestsAll = true; render(); } }, `Show all ${c.items.length}`)) : null);
     }
+    // Setup: one line per action (one token change for 8 sites is one line), the optional ones marked.
+    const steps = c.kind === "setup" && Array.isArray(c.actions) && c.actions.length ? c.actions : null;
+    if (steps) {
+      extra = h("ul", { class: "qcard-list" }, ...steps.map((a) => h("li", { "data-action": a.key }, h("span", { title: a.title, text: a.title }),
+        a.needed ? null : h("span", { class: "chip s-none", text: a.optional ? "optional" : "in progress" }))));
+    }
     return h("article", { class: `qcard s-${c.severity}`, "data-key": c.key },
       h("div", { class: "qcard-top" }, h("span", { class: "qcard-icon", "aria-hidden": "true" }, todayIcon(c.kind)),
         h("div", { class: "qcard-body" }, h("div", { class: "qcard-head" }, h("span", { text: c.title })),
-          h("div", { class: "qcard-why clamp", title: c.why, text: c.why }), extra)),
+          steps ? null : h("div", { class: "qcard-why clamp", title: c.why, text: c.why }), extra)),
       h("div", { class: "qcard-actions" }, primary, secondary));
   }
   const decodeTitle = (t) => (typeof decodeEntities === "function" ? decodeEntities(t || "") : String(t || ""));
@@ -338,9 +344,21 @@ const TodayUI = (() => {
           paused ? "Resume" : "Pause all changes")));
   }
 
+  /** "Worth a look": routine page changes the engine noticed (IndexGuide.isInfoAlert), folded, never counted. */
+  function todayLook(cards) {
+    const v = S.view.__today;
+    return h("details", { class: "look", "data-section": "look", open: v.lookOpen || null, ontoggle: (e) => { v.lookOpen = e.currentTarget.open; } },
+      h("summary", { class: "sec-head" }, h("h2", { text: "Worth a look" }), h("span", { class: "chip s-none", text: String(cards.length) }),
+        h("span", { class: "muted small", text: "no decision needed" })),
+      h("div", { class: "look-list" },
+        h("p", { class: "small muted", style: { margin: 0 }, text: "Pages with little search traffic that left Google, stopped being indexable or now redirect. " +
+          "Often planned, and Google often takes such pages back by itself. Acknowledge them on Alerts once seen." }),
+        ...cards.map(todayCard)));
+  }
+
   function todayNeeds(cards) {
     const v = S.view.__today;
-    const need = cards.filter((c) => !c.optional), optional = cards.filter((c) => c.optional);
+    const need = cards.filter((c) => !c.optional), optional = cards.filter((c) => c.optional && !c.look), look = cards.filter((c) => c.look);
     const shown = v.all ? need : need.slice(0, 5);
     return h("section", { class: "needs", "aria-labelledby": "needs-h" },
       h("div", { class: "sec-head" }, h("h2", { id: "needs-h", text: "Needs you" }),
@@ -350,7 +368,8 @@ const TodayUI = (() => {
           h("div", { class: "es-t", text: "Nothing needs you." }), h("div", { class: "small", text: "The engine keeps going." })),
       need.length > 5 && !v.all ? h("button", { class: "btn", type: "button", onclick: () => { v.all = true; render(); } }, `Show all ${need.length}`) : null,
       todayNudge(),
-      optional.length ? [h("div", { class: "sec-head", style: { marginTop: "8px" } }, h("h2", { text: "When you have a minute" })), ...optional.map(todayCard)] : null);
+      optional.length ? [h("div", { class: "sec-head", style: { marginTop: "8px" } }, h("h2", { text: "When you have a minute" })), ...optional.map(todayCard)] : null,
+      look.length ? todayLook(look) : null);
   }
 
   /** One line offering phone notifications, until this phone is subscribed (or the owner says not now). */

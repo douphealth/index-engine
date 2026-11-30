@@ -675,3 +675,106 @@ test("UI-4: Today's request card, the Approvals hub and #/requests never offer a
   assert.match(text(), new RegExp(`Requests ${n}`));
   if (card) assert.equal(card.count, n);
 });
+
+/* ------------------------------------------------------------------ 30 Nov night: what needs the owner, and the setup */
+const nightData = (summary, state) => { const n = fixtures.night(); summary.sites = n.summary.sites; state.alerts = n.state.alerts; };
+
+test("Today on the 30 Nov night: routine page changes are folded under 'Worth a look', and every count says the same", async () => {
+  await reload(nightData);
+  await A.poll();
+  await go("#/");
+  const cards = G.needsYou(S.summary, S.st, null, Date.now());
+  const need = cards.filter((c) => !c.optional).length;
+  const look = app().querySelector('details[data-section="look"]');
+  assert.ok(look, "a 'Worth a look' section");
+  assert.equal(look.open, false, "folded until opened");
+  assert.match(look.querySelector("summary").textContent, /^Worth a look10no decision needed$/);
+  const lookCards = look.querySelectorAll("article");
+  assert.equal(lookCards.length, 10);
+  assert.ok(lookCards.every((a) => /Pages (left Google|became blocked|now redirect) on /.test(a.textContent) && a.className.includes("s-info")));
+  const needs = document.getElementById("needs-h").parentNode;
+  assert.equal(needs.querySelector(".chip").textContent, String(need), "the Needs you count");
+  assert.equal(document.getElementById("b-today").textContent, String(need), "the tab bar's Today badge");
+  assert.equal(app().querySelector(".verdict-text").textContent, `${need} things need you.`);
+  assert.equal(document.getElementById("status-chip").textContent, `${need} need you`, "the header chip");
+  const section = needs.parentNode;
+  assert.ok(!section.children.filter((c) => c.tagName === "ARTICLE").some((a) => /Pages (left Google|became blocked|now redirect)/.test(a.textContent)));
+  assert.match(text(), /When you have a minute[\s\S]*Worth a look/, "after the optional cards");
+  // Opening it stays open when the page is drawn again.
+  look.open = true;
+  await look.dispatch("toggle");
+  await go("#/");
+  assert.equal(app().querySelector('details[data-section="look"]').open, true);
+  // Activity > Alerts still holds all 12 open alerts.
+  assert.equal(document.getElementById("b-alerts").textContent, "12");
+});
+
+test("Today's Setup card on the 30 Nov night: 2 one-time actions, one line each, IndexNow marked optional", async () => {
+  await reload(nightData);
+  await go("#/");
+  await button("Show all").click(); await settle();
+  const card = app().querySelector('article[data-key="setup"]');
+  assert.ok(card);
+  assert.match(card.querySelector(".qcard-head").textContent, /^Setup: 2 one-time actions$/);
+  const lines = card.querySelectorAll("li[data-action]");
+  assert.deepEqual(lines.map((l) => l.getAttribute("data-action")), ["wp_login", "cache_purge", "indexnow_key"]);
+  assert.deepEqual(lines.map((l) => l.textContent), ["WordPress application password for outdoormisting.com",
+    "Add Cache Purge to the Cloudflare token (8 sites)", "IndexNow key file on 6 sitesoptional"]);
+  assert.equal(card.querySelector("a.btn.primary").getAttribute("href"), "#/connections");
+});
+
+test("Connections on the 30 Nov night: 15 setup gaps are 3 actions, each with its sites and one fix", async () => {
+  await reload(nightData);
+  await go("#/connections");
+  const setup = app().querySelector("#setup");
+  assert.equal(setup.querySelector("h2").textContent, "Setup checklist: 2 actions, 1 optional");
+  assert.deepEqual(setup.querySelectorAll("[data-setup]").map((b) => [b.getAttribute("data-setup"), b.getAttribute("data-needed")]),
+    [["wp_login", "true"], ["cache_purge", "true"], ["indexnow_key", "false"]]);
+  const cache = setup.querySelector('[data-setup="cache_purge"]').textContent;
+  assert.match(cache, /Add Cache Purge to the Cloudflare token \(8 sites\)8 sites/);
+  assert.match(cache, /One change covers all 8 sites\./);
+  assert.match(cache, /How: Add Zone > Cache Purge to the Index Engine Cloudflare token/);
+  assert.equal((cache.match(/How:/g) || []).length, 1, "one fix text for the action");
+  assert.equal((cache.match(/Cloudflare refused/g) || []).length, 1, "the reason once, not once per site");
+  assert.match(cache, /Missing on: .*gearuptofit\.com.*plantastichaven\.com/);
+  const indexnow = setup.querySelector('[data-setup="indexnow_key"]').textContent;
+  assert.match(indexnow, /optional/);
+  assert.match(indexnow, /Bing already gets every URL through its own API/);
+  assert.match(indexnow, /Yandex, Seznam and Naver/);
+  assert.match(indexnow, /imagealchemy\.app: missing \(https:\/\/imagealchemy\.app\/<key>\.txt\)/);
+  assert.ok(!/only within its daily allowance/.test(indexnow));
+  assert.match(setup.querySelector('[data-setup="wp_login"]').textContent, /outdoormisting\.com\\credentials\.txt/);
+});
+
+test("Settings: 'Run without a console window' is on when never set, and a save never writes that default", async () => {
+  await reload();
+  await go("#/settings");
+  const hidden = () => app().querySelector('input[name="run_hidden"]');
+  assert.equal(hidden().checked, true, "on when the owner never set it");
+  assert.match(text(), /closing that window, or clicking into it, stopped runs before/);
+  assert.match(text(), /switches the task back to a console window by itself/);
+  app().querySelector('input[name="links_per_site_per_day"]').value = "3";
+  let before = posts("/api/settings").length;
+  await button("Save settings").click(); await settle();
+  assert.deepEqual(posts("/api/settings").slice(before).map((c) => c.body), [{ links_per_site_per_day: 3, _expected: { links_per_site_per_day: null } }]);
+  await go("#/settings");
+  hidden().checked = false;
+  before = posts("/api/settings").length;
+  await button("Save settings").click(); await settle();
+  assert.deepEqual(posts("/api/settings").slice(before).map((c) => c.body), [{ run_hidden: false, _expected: { run_hidden: null } }]);
+  await reload((summary, state) => { state.settings.run_hidden = { value: false, updated_at: "2026-11-30T20:00:00Z" }; });
+  await go("#/settings");
+  assert.equal(hidden().checked, false, "the owner's off switch is shown as off");
+});
+
+test("Alerts on the 30 Nov night: the routine page changes say 'Worth a look' and come after the warnings", async () => {
+  await reload(nightData);
+  await go("#/alerts");
+  assert.equal(app().querySelector("[data-count]").getAttribute("data-count"), "12");
+  const cards = app().querySelectorAll("article[data-kind]");
+  const kinds = cards.map((a) => a.getAttribute("data-kind"));
+  assert.deepEqual(kinds.slice(0, 2).sort(), ["engine_run_killed", "googlebot_missing"]);
+  assert.deepEqual(kinds.slice(2), ["pages_dropped", "pages_blocked", "pages_redirected"]);
+  for (const a of cards.slice(2)) assert.equal(a.querySelector(".qcard-head .chip").textContent, "Worth a look");
+  for (const a of cards.slice(0, 2)) assert.equal(a.querySelector(".qcard-head .chip").textContent, "Warning");
+});

@@ -36,6 +36,13 @@
     "engine_rolled_back", "engine_run_killed", "inspection_errors", "fresh_site_unreachable", "upload_incomplete",
     "engine_offline", "engine_task_reverted", "engine_update_blocked", "database_damaged", "autonomous_blocked_no_login"]);
   const isEventKind = (k) => EVENT_KINDS.has(k) || /^access_/.test(k || "");
+  // Routine changes on pages with little search traffic, which engine/alerts.py rates warn and groups per site and kind:
+  // pages that left Google, stopped being indexable or now redirect. They ask for no decision, so Today shows them under
+  // "Worth a look" and never counts them as needing the owner. The same kinds rated high (a page that earns clicks) stay
+  // urgent. On 30 Nov 2026 such groups were about a third of the cards under "Needs you". Text that shrank is not among them:
+  // the engine groups it whatever the page earns, and a page that lost its text can be a broken page.
+  const INFO_KINDS = new Set(["pages_dropped", "pages_blocked", "pages_redirected", "dropped_from_google", "became_blocked"]);
+  const isInfoAlert = (a) => Boolean(a) && a.severity === "warn" && INFO_KINDS.has(a.kind);
 
   /* ---------------------------------------------------------------- small helpers */
   const array = (v) => (Array.isArray(v) ? v : []);
@@ -482,8 +489,9 @@
         const text = ALERT_TEXT[g.kind] || ((m, s) => `${s ? `${s}: ` : ""}${g.kind.replace(/_/g, " ")}`);
         const [cta, href] = ALERT_GO[g.kind] || ["See alerts", (s) => (s ? siteHref("alerts", s) : "#/alerts")];
         const high = g.severity === "high";
+        const info = !high && g.alerts.every(isInfoAlert);       // routine page changes: after the technical work
         add({ key: `alert:${g.site}:${g.kind}${!high && highs.length ? ":warn" : ""}`, kind: "alert", alertKind: g.kind, tier: high ? 0 : 2,
-          rank: high ? (ALERT_RANK[g.kind] ?? 5) : 5, site: g.site || null, cta, href: href(g.site), ids: g.ids, count: n, severity: g.severity,
+          rank: high ? (ALERT_RANK[g.kind] ?? 5) : info ? 6 : 5, info, site: g.site || null, cta, href: href(g.site), ids: g.ids, count: n, severity: g.severity,
           title: text(n, g.site || "your sites"), why: `${g.alerts[0].message || ""}${n > 1 ? ` (and ${n - 1} more like it)` : ""}` });
       }
     }
@@ -655,10 +663,11 @@
   const CARD_KIND = { engine: "engine", paused: "engine", collapse: "site", down: "site", bots: "site", traffic: "site", alert: "alert" };
 
   /** The Today inbox: grouped cards [{key, kind, severity, title, why, count, cta: {label, action|href}, secondary, site,
-      optional, ...}] in this order: PC and engine problems, site collapses and outages, high alerts by site and kind,
-      undo that failed, prunes per site, cleanups that wait for the owner, the strict site, links waiting, today's
-      Request-indexing list, warnings by site and kind, open fixes, setup steps, fixes that look resolved.
-      Optional cards (the request list, fixes that look resolved) never count as "needs you". */
+      optional, look, ...}] in this order: PC and engine problems, site collapses and outages, high alerts by site and
+      kind, undo that failed, prunes per site, cleanups that wait for the owner, the strict site, links waiting, today's
+      Request-indexing list, warnings by site and kind, open fixes, setup actions, fixes that look resolved.
+      Optional cards never count as "needs you": the request list, fixes that look resolved, setup that is optional or
+      in progress, and (look: true, shown under "Worth a look") warnings about routine page changes (isInfoAlert). */
   function needsYou(summary, state, activity, now) {
     now = nowOf(now);
     const c = context(summary, state, now);
@@ -725,7 +734,8 @@
         cta: { label: "Open the list", href: "#/requests" }, items: req.items });
     }
     for (const p of list.filter((x) => x.tier === 2 && x.kind === "alert")) {
-      card({ key: p.key, kind: "alert", severity: "warn", title: p.title, why: p.why, site: p.site, count: p.count, ids: p.ids, alertKind: p.alertKind,
+      card({ key: p.key, kind: "alert", severity: p.info ? "info" : "warn", optional: p.info, look: p.info, title: p.title, why: p.why, site: p.site,
+        count: p.count, ids: p.ids, alertKind: p.alertKind,
         cta: { label: p.cta, href: p.href }, secondary: { label: "Review", href: p.site ? siteHref("alerts", p.site) : "#/alerts" } });
     }
     const passing = (f) => Boolean(f.verified_note) || num(f.check_passes) > 0;
@@ -737,11 +747,17 @@
         why: openFixes.length === 1 ? String(openFixes[0].detail || "").slice(0, 160) : openFixes.slice(0, 3).map((f) => f.title).join(" · "),
         cta: { label: "Open fixes", href: "#/fixes" } });
     }
-    const steps = setupSteps(c);
-    if (steps.length) {
-      card({ key: "setup", kind: "setup", severity: "warn", count: steps.length, title: `Setup: ${plural(steps.length, "one-time step")}`,
-        why: steps.slice(0, 3).map((s) => s.text).join(" · ") + (steps.length > 3 ? ` · and ${fmt(steps.length - 3)} more` : ""),
-        cta: { label: "Open checklist", href: "#/connections" }, steps });
+    // One card for the one-time setup, counted in actions: one token change that fixes 8 sites is one thing to do.
+    const actions = setupActions(c);
+    const todo = actions.filter((a) => a.needed), extra = actions.filter((a) => !a.needed);
+    if (actions.length) {
+      const side = extra.map((a) => `${a.optional ? "optional" : "in progress"}: ${a.title}`);
+      card({ key: "setup", kind: "setup", severity: todo.length ? "warn" : "info", optional: !todo.length, actions,
+        count: todo.length || extra.length,
+        title: todo.length ? `Setup: ${plural(todo.length, "one-time action")}`
+          : extra.length === 1 ? `${extra[0].optional ? "Optional setup" : "Setup in progress"}: ${extra[0].short}` : `Optional setup: ${plural(extra.length, "action")}`,
+        why: [...todo.map((a) => a.title), ...side].join(" · "),
+        cta: { label: "Open checklist", href: "#/connections" } });
     }
     for (const f of fixes.filter(passing)) {
       card({ key: `resolved:${f.id}`, kind: "resolved", severity: "info", optional: true, title: `Looks resolved: ${f.title}`, id: f.id, site: f.site,
@@ -751,23 +767,66 @@
     return cards;
   }
 
-  /** One-time setup steps: the engine's own checklist (summary.sites[].setup) where it is published, else the sites
-      missing from Search Console or Bing Webmaster Tools. */
-  function setupSteps(c) {
-    const out = [];
-    const LABEL = { cache_purge: "Cache purge", indexnow_key: "IndexNow key file", wp_login: "WordPress login", gsc_access: "Search Console access", bing_access: "Bing access" };
+  /* ---------------------------------------------------------------- one-time setup, by the action that fixes it */
+  // Each setup gap the engine reports (summary.sites[].setup rows {kind, status, detail, fix, path?}, from
+  // engine/publish.py setup_gaps) belongs to the action that fixes it, and one action can cover many sites: adding
+  // Zone > Cache Purge to the one Index Engine Cloudflare token fixes every site's cache purge. fix is the text used
+  // when the engine's rows carry none or differ from site to site (each WordPress login names its own folder).
+  // An optional action changes nothing the engine needs and never counts as needing the owner.
+  const SETUP = {
+    gsc_access: { order: 0, label: "Search Console access", title: (w) => `Search Console access for ${w}`,
+      fix: "Add the engine's service account as a user of each site's Search Console property (Settings > Users and permissions), or let onboarding verify the domain (it needs the DNS token)." },
+    bing_access: { order: 1, label: "Bing access", title: (w) => `Bing Webmaster Tools access for ${w}`,
+      fix: "Add and verify each site in Bing Webmaster Tools under the account the engine's key belongs to (onboarding does it when the DNS token covers the zone)." },
+    wp_login: { order: 2, label: "WordPress login", title: (w) => `WordPress application password for ${w}`,
+      fix: "In each site's wp-admin go to Users > Profile > Application Passwords, create one, and save it with the user name in that site's credentials.txt on the PC." },
+    cache_purge: { order: 3, label: "Cache purge", one: true, title: (w) => `Add Cache Purge to the Cloudflare token (${w})`,
+      fix: "Add Zone > Cache Purge to the Index Engine Cloudflare token, with every listed site's zone among its zone resources." },
+    indexnow_key: { order: 5, label: "IndexNow key file", optional: true, title: (w) => `IndexNow key file on ${w}`,
+      note: "Optional: Bing already gets every URL through its own API (within its daily allowance, the rest on the next days). A key file adds Yandex, Seznam and Naver.",
+      fix: "Upload <key>.txt, holding only the key, to each site's root; or turn IndexNow on in Rank Math or the official IndexNow plugin." },
+  };
+  const SETUP_STATUS = { failed: "failed", error: "failed", login_failed: "failed", waiting: "in progress" };
+  const trimmed = (v) => (typeof v === "string" ? v.trim() : "");
+
+  /** The open setup, one entry per action: [{key, kind, label, title, short, fix, note, detail, count, sites: [{site,
+      status, detail, path}], optional, waiting, needed}], what needs the owner first. From the engine's own checklist
+      (summary.sites[].setup) where it is published, else from the sites missing a Search Console property or a Bing
+      site. A row may name its action (action) and whether it is optional (optional); an unknown kind is its own action.
+      An action whose every site is 'waiting' is in progress (onboarding does it) and, like an optional one, not needed. */
+  function setupActions(c) {
+    const groups = new Map();
+    const push = (site, r) => {
+      const kind = trimmed(r.kind) || "other";
+      const key = trimmed(r.action) || kind;
+      if (!groups.has(key)) groups.set(key, { key, kind, rows: [] });
+      groups.get(key).rows.push({ site, status: SETUP_STATUS[r.status] || "missing", detail: trimmed(r.detail), fix: trimmed(r.fix), path: trimmed(r.path),
+        optional: typeof r.optional === "boolean" ? r.optional : null });
+    };
     for (const s of c.live) {
       if (Array.isArray(s.setup)) {
-        for (const r of s.setup) {
-          if (!r || r.status === "ok" || r.status === "done") continue;
-          out.push({ site: s.site, kind: r.kind, fix: r.fix || r.detail || "", text: `${LABEL[r.kind] || String(r.kind || "").replace(/_/g, " ")} ${r.status === "failed" ? "failed" : "missing"} on ${s.site}` });
-        }
+        for (const r of s.setup) if (r && typeof r === "object" && r.status !== "ok" && r.status !== "done") push(s.site, r);
         continue;
       }
-      if (!s.gsc_property) out.push({ site: s.site, kind: "gsc_access", text: `Add ${s.site} to Search Console` });
-      if (!s.bing_site) out.push({ site: s.site, kind: "bing_access", text: `Add ${s.site} to Bing Webmaster Tools` });
+      if (!s.gsc_property) push(s.site, { kind: "gsc_access", status: "missing", detail: "Not in the last report's Search Console properties" });
+      if (!s.bing_site) push(s.site, { kind: "bing_access", status: "missing", detail: "Not in the last report's Bing sites" });
     }
-    return out;
+    return [...groups.values()].map(({ key, kind, rows }) => {
+      const def = SETUP[kind] || {};
+      const label = def.label || `${kind.charAt(0).toUpperCase()}${kind.slice(1).replace(/_/g, " ")}`;
+      const n = new Set(rows.map((r) => r.site)).size;
+      const where = n === 1 ? rows[0].site : plural(n, "site");
+      const same = (k) => (rows.every((r) => r[k] && r[k] === rows[0][k]) ? rows[0][k] : "");
+      const optional = rows.every((r) => (r.optional === null ? def.optional === true : r.optional));
+      const waiting = !optional && rows.every((r) => r.status === "in progress");
+      return { key, kind, label, count: n, sites: rows.map(({ site, status, detail, path }) => ({ site, status, detail, path })),
+        title: (def.title || ((w) => `${label} for ${w}`))(where), short: `${label} on ${where}`,
+        fix: same("fix") || def.fix || (rows.find((r) => r.fix) || {}).fix || "Check connections now, on Connections, gives the exact fix.",
+        detail: same("detail"), optional, waiting, needed: !optional && !waiting, order: def.order ?? 4,
+        note: optional ? def.note || "Optional: the engine works without it." : waiting ? "The engine started this itself and finishes it on a later run."
+          : def.one && n > 1 ? `One change covers all ${n} sites.` : "" };
+    }).sort((a, b) => Number(b.needed) - Number(a.needed) || a.order - b.order || b.count - a.count || a.key.localeCompare(b.key))
+      .map(({ order, ...a }) => a);
   }
 
   /* ---------------------------------------------------------------- sites, worst first */
@@ -966,8 +1025,9 @@
   const publicApi = Object.freeze({
     BROKEN_SET, EXCLUDED_SET, KNOWN, NOT_INDEXED, STRICT_SITES, TIER,
     derive, engineStatus, dailyRunStatus, dataFreshness, openAlerts, groupAlerts, portfolioTotals, blockers,
-    priorities, needsYou, siteHealth, verdict, badges, pruneEvidence, ownerOnly,
+    priorities, needsYou, siteHealth, verdict, badges, pruneEvidence, ownerOnly, isInfoAlert,
     openRequests: (summary, state, now) => openRequests(context(summary, state, now)),
+    setupActions: (summary, state, now) => setupActions(context(summary, state, now)),
     fmt, plural, dur, clock: (iso, state, now) => clock(iso, tzOffset(state, nowOf(now))),
   });
   root.IndexGuide = publicApi;
