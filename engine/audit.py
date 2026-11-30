@@ -11,7 +11,7 @@ import hashlib
 import json
 import re
 import time
-from collections import Counter, defaultdict, deque
+from collections import defaultdict, deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
@@ -359,10 +359,13 @@ def due_rows(db, sites, force=False, max_per_site=None, held=None):
     its last fetch failed, its sitemap lastmod moved, it is older than AUDIT_MAX_AGE_DAYS, or the sitemap lists it
     although it answered 4xx at least AUDIT_RECHECK_BROKEN_DAYS ago (a listed page that is "not found" is a
     contradiction, and usually a passing fault of the site: it is not left standing for a week).
-    One run takes at most AUDIT_MAX_PER_SITE from a site: never-fetched pages first, then the longest unchecked.
-    When both wait, a third of the run (AUDIT_RECHECK_SHARE) is kept for the re-reads: a site that publishes more new
-    pages each day than one run takes would otherwise never have a stale or wrongly recorded page read again.
-    `held`, when given, receives {site: pages left for later runs}."""
+    One run takes at most AUDIT_MAX_PER_SITE from a site: never-fetched pages first (priority 0), then pages whose
+    last answer was a failure (priority 0.5: a listed 404, a 5xx, a 429 or no answer), then the longest unchecked (1).
+    A failed answer is often a passing fault of the site, and until it is read again it shows as a current block:
+    tenderatlas.shop's 1,296 404/503 answers of 25-26 Nov 2026 waited behind newer re-reads for days.
+    When new pages and re-reads both wait, a third of the run (AUDIT_RECHECK_SHARE) is kept for the re-reads: a site
+    that publishes more new pages each day than one run takes would otherwise never have a stale or wrongly recorded
+    page read again. `held`, when given, receives {site: pages left for later runs}."""
     rows = db.execute(f"""SELECT u.url, u.site, u.lastmod, u.in_sitemap, a.checked_at, a.lastmod_at_check, a.error, a.status
                           FROM urls u LEFT JOIN audits a ON a.url=u.url
                           WHERE (u.in_sitemap=1 OR u.in_wp=1) AND u.site IN ({','.join('?' * len(sites))})""",
@@ -376,7 +379,8 @@ def due_rows(db, sites, force=False, max_per_site=None, held=None):
         broken_listed = (r["in_sitemap"] and status is not None and 400 <= status < 500 and status != 429
                          and age is not None and age >= config.AUDIT_RECHECK_BROKEN_DAYS)
         if force or retry_error or broken_listed or age is None or age > config.AUDIT_MAX_AGE_DAYS or changed:
-            per_site[r["site"]].append((0 if age is None else 1, r["checked_at"] or "", r["url"], r["site"], r["lastmod"]))
+            prio = 0 if age is None else 0.5 if (retry_error or broken_listed) else 1
+            per_site[r["site"]].append((prio, r["checked_at"] or "", r["url"], r["site"], r["lastmod"]))
     out = {}
     for site, items in per_site.items():
         items.sort()
@@ -407,26 +411,17 @@ def _why_blocked(rec):
     return "blocked by robots.txt"
 
 
-def _path(url):
-    p = urlsplit(url)
-    return (p.path or "/") + (f"?{p.query}" if p.query else "")
-
-
-def _group_message(lead, tail, reasons=True):
-    def render(items, n):
-        whys = Counter(i["detail"] for i in items)
-        why = (" (" + ", ".join(f"{c} {w}" for w, c in whys.most_common(3)) + (", other reasons" if len(whys) > 3 else "") + ")"
-               if reasons else "")
-        shown = ", ".join(_path(i["url"]) for i in items[:3])
-        more = f" and {n - 3} more" if n > 3 else ""
-        return f"{n} page{'s' if n != 1 else ''} {lead}{why}: {shown}{more}. {tail}"
-    return render
-
+_path = alerts.path_of
+_group_message = alerts.group_message
 
 BLOCKED_GROUP = _group_message(
-    "that earned no clicks and were not in Google's index stopped being indexable",
+    f"with little search traffic (under {alerts.STAKES_CLICKS} clicks) stopped being indexable",
     "Usually a deliberate cleanup. If not, check the theme or SEO plugin settings; the Site page lists every page.")
 UNBLOCKED_GROUP = _group_message("became indexable again", "They go out with the next submission.", reasons=False)
+REDIRECTED_GROUP = _group_message(
+    "now redirect to another live page on the same site",
+    "That is how pages are merged: the target keeps their links and search value. Nothing to do if it was planned.",
+    details=True)
 SITEWIDE_SHARE = 0.2        # a group reaching this share of a site's indexable pages (and at least 20) is raised to high
 
 
@@ -442,13 +437,21 @@ def _engine_cleaned(db, url, days=14):
                       (url, days)).fetchone() is not None
 
 
-def _engine_pruned(db, url, days=14):
-    """True when the prune queue set this page to noindex or redirect recently (owner-approved): no alert for it."""
+def _engine_pruned(db, url):
+    """True when the prune queue set this page to noindex or redirect (owner-approved, still applied): no alert for it."""
     try:
-        return db.execute("SELECT 1 FROM prune_ops WHERE url=? AND status='applied' AND julianday('now') - julianday(applied_at) < ?",
-                          (url, days)).fetchone() is not None
+        return db.execute("SELECT 1 FROM prune_ops WHERE url=? AND status='applied'", (url,)).fetchone() is not None
     except Exception:                                   # an older database without the table
         return False
+
+
+def _consolidated(rec):
+    """True when the page now redirects to another live, indexable page of the same site: a merge, not a loss. A
+    redirect to the home page is not one (it is how a broken page is often hidden)."""
+    final = rec.get("final_url") or ""
+    return (bool(rec["hops"]) and rec["status"] == 200 and not rec["noindex"] and rec["canonical_state"] != "other"
+            and bool(rec["robots_google"]) and same_site(final, urlsplit(rec["url"]).netloc)
+            and not same_page(final, rec["url"]) and _path(final) != "/")
 
 
 def regressions(db, rec):
@@ -463,26 +466,32 @@ def regressions(db, rec):
     if was and not now and _engine_pruned(db, rec["url"]):
         return                                          # the owner approved this noindex/redirect in the prune queue
     if was and not now:
-        p = db.execute("SELECT COALESCE(bing_clicks,0)+COALESCE(gsc_clicks,0) AS c FROM perf WHERE url=?", (rec["url"],)).fetchone()
-        g = db.execute("SELECT coverage FROM gsc WHERE url=?", (rec["url"],)).fetchone()
-        valuable = (p and p["c"]) or (g and "indexed" in (g["coverage"] or "").lower() and "not" not in (g["coverage"] or "").lower())
-        if valuable:
-            alerts.add(db, site, rec["url"], "became_blocked", "high",
-                       f"Was indexable, now {_why_blocked(rec)}. It earns clicks or is indexed.")
-        else:
-            why = _why_blocked(rec)
-            why = why if not why.startswith(("redirecting to", "canonical pointing to")) else why.split(" to ")[0]
-            alerts.add_to_group(db, site, "pages_blocked", "warn", rec["url"], why, BLOCKED_GROUP)
-            n = alerts.group_size(db, site, "pages_blocked")
-            if n >= 20 and n >= SITEWIDE_SHARE * (_site_indexable(db, site) + n):
-                # So many at once looks site-wide (a theme or plugin switch), not a page-by-page cleanup.
-                db.execute("UPDATE alerts SET severity='high' WHERE site=? AND kind='pages_blocked' AND url IS NULL AND pushed=0",
-                           (site,))
+        _became_blocked(db, site, rec)
     elif now and not was:
         alerts.add_to_group(db, site, "pages_unblocked", "good", rec["url"], "indexable", UNBLOCKED_GROUP)
     if now and (prev["words"] or 0) >= 300 and (rec["words"] or 0) < 0.4 * prev["words"] and not _engine_cleaned(db, rec["url"]):
-        alerts.add(db, site, rec["url"], "content_shrank", "warn",
-                   f"Main content dropped from {prev['words']} to {rec['words']} words. Check for a broken template or a bad save.")
+        alerts.add_to_group(db, site, "content_shrank", "warn", rec["url"], f"{prev['words']:,} to {rec['words'] or 0:,} words",
+                            alerts.SHRANK_GROUP, extra={"was": prev["words"]})
+
+
+def _became_blocked(db, site, rec):
+    """A page that stopped being indexable: its own urgent alert when it earns real traffic, else one line in the site's
+    group. A merge into another live page is grouped apart and never urgent."""
+    if _consolidated(rec):
+        alerts.add_to_group(db, site, "pages_redirected", "warn", rec["url"], f"to {_path(rec['final_url'])}", REDIRECTED_GROUP)
+        return
+    if alerts.page_stakes(db, rec["url"]) == "high":
+        alerts.add(db, site, rec["url"], "became_blocked", "high",
+                   f"Was indexable, now {_why_blocked(rec)}. {alerts.click_note(db, rec['url'])}")
+        return
+    why = _why_blocked(rec)
+    why = why if not why.startswith(("redirecting to", "canonical pointing to")) else why.split(" to ")[0]
+    alerts.add_to_group(db, site, "pages_blocked", "warn", rec["url"], why, BLOCKED_GROUP)
+    n = alerts.group_size(db, site, "pages_blocked")
+    if n >= 20 and n >= SITEWIDE_SHARE * (_site_indexable(db, site) + n):
+        # So many at once looks site-wide (a theme or plugin switch), not a page-by-page cleanup.
+        db.execute("UPDATE alerts SET severity='high' WHERE site=? AND kind='pages_blocked' AND url IS NULL AND pushed=0"
+                   + alerts.open_only(db), (site,))
 
 
 def save(db, rec, lastmod):

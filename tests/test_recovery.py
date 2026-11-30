@@ -1,10 +1,11 @@
 """Recovery: collapse detection, the prune plan's decisions and the scaled-content (template) scan."""
 import datetime as dt
+import json
 import sqlite3
 import unittest
 import zlib
 
-from engine import recovery as rc, store
+from engine import recovery as rc, report, store, triage
 
 
 def new_db():
@@ -183,6 +184,52 @@ class TemplateScanTests(unittest.TestCase):
         db = new_db()
         self.corpus(db, U("years"), "<h2>Best shoes 2026</h2><h2>Shoes 2025 vs 2026</h2><h3>Top 3 picks</h3>")
         self.assertEqual(rc.template_scan(db, S)["pages"], {})
+
+
+class NumbersThatReadRight(unittest.TestCase):
+    """Copy and numbers the owner reads: 'shows the site 1 times a day', a '-26 pts' change on a site that went from 0 to
+    925 indexed pages, and pages counted as indexed although a later inspection said otherwise."""
+
+    def test_the_headline_says_once_a_day(self):
+        self.assertEqual([rc.times_a_day(x) for x in (0.2, 1.3, 2, 14.6, 1500)],
+                         ["less than once a day", "once a day", "2 times a day", "15 times a day", "1,500 times a day"])
+        db = new_db()
+        for day, i, c in series([(300, 400), (100, 1)]):
+            db.execute("INSERT INTO traffic_daily(site, day, src, clicks, impr) VALUES(?,?,?,?,?)", (S, day, "google", c, i))
+        head = rc.visibility(db, S)["headline"]
+        self.assertIn("Google now shows the site once a day against its usual 400", head)
+        self.assertNotIn("1 times", head)
+
+    def test_the_report_counts_the_change_in_indexed_pages(self):
+        db = new_db()
+        today = dt.date(2026, 11, 30)
+        db.execute("INSERT INTO snapshots VALUES(?,?,?)", ("2026-10-01T08:00:00+00:00", S, json.dumps({"buckets": {"INDEXED": 400}})))
+        db.execute("INSERT INTO snapshots VALUES(?,?,?)", ("2026-11-25T08:00:00+00:00", S,
+                                                           json.dumps({"buckets": {"INDEXED": 0, "UNKNOWN_TO_GOOGLE": 30}})))
+        db.execute("INSERT INTO snapshots VALUES(?,?,?)", ("2026-11-30T08:00:00+00:00", S, json.dumps({"buckets": {"INDEXED": 925}})))
+        self.assertEqual(report.indexed_change(db, S, 925, today=today), "+925 indexed in 5 days")
+        self.assertEqual(report.indexed_change(db, S, 900, today=dt.date(2026, 11, 26)), "+900 indexed in 1 day")
+        self.assertEqual(report.indexed_change(db, "other.example", 3, today=today), "")
+        db.execute("DELETE FROM snapshots WHERE run_at < '2026-11-30'")
+        self.assertEqual(report.indexed_change(db, S, 925, today=today), "", "only today's snapshot: nothing to compare")
+
+    def test_a_later_not_indexed_verdict_beats_older_impressions(self):
+        base = {"url": U("p"), "bing_clicks": 0, "status": 200, "words": 900, "kind": "post", "ms": 100, "title": "P",
+                "submitted_at": None, "bing_crawled": None, "bing_checked": None, "checked_at": "2026-11-20", "hops": 0,
+                "ctype": "text/html", "noindex": 0, "robots_google": 1, "robots_bing": 1, "canonical_state": "self",
+                "in_wp": 1, "in_sitemap": 1, "coverage": "Crawled - currently not indexed", "verdict": "NEUTRAL",
+                "recent": 4, "last_crawl": "2026-11-07T19:55:58Z", "lastmod": None, "gerr": None, "aerr": None}
+
+        def bucket(**kw):
+            return triage.classify(dict(base, **kw), {}, 0.5, None, None)[0]
+        self.assertEqual(bucket(inspected_at="2026-11-29T08:00:00+00:00", impr_end="2026-11-28"), "CRAWLED_NOT_INDEXED",
+                         "inspected after its last possible impression")
+        self.assertEqual(bucket(inspected_at="2026-11-28T08:00:00+00:00", impr_end="2026-11-28"), "INDEXED",
+                         "same day: the impressions may be newer")
+        self.assertEqual(bucket(inspected_at="2026-11-22T08:00:00+00:00", impr_end="2026-11-28"), "INDEXED")
+        self.assertEqual(bucket(inspected_at="2026-11-29T08:00:00+00:00"), "INDEXED", "no page trend: impressions decide as before")
+        self.assertEqual(bucket(inspected_at="2026-11-29T08:00:00+00:00", impr_end="2026-11-28", coverage="Submitted and indexed"),
+                         "INDEXED")
 
 
 if __name__ == "__main__":

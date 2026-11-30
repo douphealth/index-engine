@@ -190,13 +190,13 @@ def bing_health(db, site):
     server = x5 + tmo + dns
     findings = []
     if in_index >= 1000 and ratio and ratio >= 5:
-        findings.append({"kind": "index_bloat", "severity": "warn",
+        findings.append({"kind": "index_bloat", "severity": "warn", "ratio": ratio,
                          "message": f"Bing reports {in_index:,} pages in its index for a site with {known:,} URLs the engine can find ({ratio:.0f} times as many)"
                                     + (f", up {growth:.0f}% in 30 days" if growth and growth >= 15 else "")
                                     + ". That often means duplicate, parameter or archive URLs are indexed, which can dilute crawling. "
                                       "Check Bing Webmaster Tools: Index Explorer, then robots.txt, canonical tags and URL-parameter settings."})
     if robots >= 300 and robots / max(1, crawled + robots) >= 0.25:
-        findings.append({"kind": "robots_blocked", "severity": "warn",
+        findings.append({"kind": "robots_blocked", "severity": "warn", "share": round(robots / (crawled + robots) * 100, 1),
                          "message": f"{robots / (crawled + robots) * 100:.0f}% of the URLs Bing tried last week ({robots:,}) were blocked by robots.txt. "
                                     "Bing keeps finding URLs your robots.txt disallows: find out which (often search or parameter URLs) and stop linking to them."})
     if server >= 20 and crawled and server / crawled >= 0.01:

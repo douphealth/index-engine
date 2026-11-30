@@ -61,27 +61,29 @@ class GroupedAlerts(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertIsNone(rows[0]["url"])
         self.assertEqual(rows[0]["severity"], "warn")
-        self.assertTrue(rows[0]["message"].startswith("12 pages that earned no clicks and were not in Google's index "
-                                                      "stopped being indexable (12 noindex (meta)): /p0/, /p1/, /p2/ and 9 more."),
+        self.assertTrue(rows[0]["message"].startswith("12 pages with little search traffic (under 10 clicks) stopped being "
+                                                      "indexable (12 noindex (meta)): /p0/, /p1/, /p2/ and 9 more."),
                         rows[0]["message"])
         self.assertEqual(json.loads(rows[0]["data"])["n"], 12)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM alerts WHERE kind='became_blocked'").fetchone()[0], 0)
 
-    def test_a_page_with_clicks_or_in_googles_index_keeps_its_own_high_alert(self):
-        earner = indexable_page(self.db, "/earns/", clicks=4)
+    def test_only_a_page_with_real_traffic_keeps_its_own_high_alert(self):
+        # Changed 30 Nov 2026: one click, or a place in Google's index, no longer makes a page urgent (page_stakes).
+        earner = indexable_page(self.db, "/earns/", clicks=25)
+        few = indexable_page(self.db, "/few/", clicks=4)
         indexed = indexable_page(self.db, "/indexed/", coverage="Submitted and indexed")
-        crawled = indexable_page(self.db, "/crawled/", coverage="Crawled - currently not indexed")
-        for u in (earner, indexed, crawled):
+        for u in (earner, few, indexed):
             audit.regressions(self.db, fetched(u, noindex=1))
         own = {r["url"]: r["severity"] for r in self.db.execute("SELECT url, severity FROM alerts WHERE kind='became_blocked'")}
-        self.assertEqual(own, {earner: "high", indexed: "high"})
-        self.assertEqual(json.loads(group(self.db)[0]["data"])["n"], 1, "a crawled-not-indexed page earns nothing: grouped")
+        self.assertEqual(own, {earner: "high"})
+        self.assertIn("25 Bing clicks", self.db.execute("SELECT message FROM alerts WHERE kind='became_blocked'").fetchone()[0])
+        self.assertEqual(json.loads(group(self.db)[0]["data"])["n"], 2, "a few clicks or an index entry alone: grouped")
 
     def test_reasons_are_counted_and_urls_left_out_of_reasons(self):
         a, b, c = (indexable_page(self.db, p) for p in ("/a/", "/b/", "/c/"))
         audit.regressions(self.db, fetched(a, noindex=1))
         audit.regressions(self.db, fetched(b, status=404))
-        audit.regressions(self.db, fetched(c, hops=1, final=f"{BASE}/elsewhere/"))
+        audit.regressions(self.db, fetched(c, hops=1, final="https://elsewhere.test/page/"))   # off-site: not a merge
         msg = group(self.db)[0]["message"]
         self.assertIn("(1 noindex (meta), 1 HTTP 404, 1 redirecting)", msg)
         self.assertNotIn("elsewhere", msg)
@@ -141,8 +143,8 @@ class GroupedAlerts(unittest.TestCase):
                         (SITE, cleaned, util.now_iso()))
         audit.regressions(self.db, fetched(cleaned, words=1500))
         audit.regressions(self.db, fetched(other, words=1500))
-        shrank = [r["url"] for r in self.db.execute("SELECT url FROM alerts WHERE kind='content_shrank'")]
-        self.assertEqual(shrank, [other])
+        shrank = [i["url"] for r in group(self.db, "content_shrank") for i in json.loads(r["data"])["items"]]
+        self.assertEqual(shrank, [other])                   # grouped per site since 30 Nov 2026
 
     def test_an_undone_or_old_cleanup_does_not_hide_a_shrink(self):
         u = indexable_page(self.db, "/u/", words=4000)

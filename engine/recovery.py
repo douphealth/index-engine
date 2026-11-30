@@ -154,6 +154,12 @@ def visibility(db, site, meta=None, counts=None):
     return out
 
 
+def times_a_day(n):
+    """'once a day', 'N times a day' or 'less than once a day' for an average per day."""
+    k = round(n or 0)
+    return "less than once a day" if k < 1 else "once a day" if k == 1 else f"{k:,} times a day"
+
+
 def _advice(site, v, counts):
     g, b = v["google"], v["bing"]
     bits, steps = [], []
@@ -162,8 +168,8 @@ def _advice(site, v, counts):
             step = e.get("step")
             when = (f"; the biggest step down began around {step['day']} ({step['before']:.0f} to {step['after']:.0f} impressions/day)"
                     if step else "; a gradual slide, no single step")
-            bits.append(f"{ENGINE[src]} now shows the site {e['recent_impr_per_day']:.0f} times a day against its usual "
-                        f"{e['ref_impr_per_day']:.0f} ({e['ratio']:.0%} of normal){when}")
+            bits.append(f"{ENGINE[src]} now shows the site {times_a_day(e['recent_impr_per_day'])} against its usual "
+                        f"{e['ref_impr_per_day']:,.0f} ({e['ratio']:.0%} of normal){when}")
     br = v["breadth"]
     if g["state"] in ("collapsed", "severe_drop") and br["pages_90d"]:
         bits.append(f"pages Google showed at all: {br['pages_14d']} in the last 14 days against {br['pages_90d']} in 90 days")
