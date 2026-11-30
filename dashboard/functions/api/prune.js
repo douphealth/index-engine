@@ -1,23 +1,20 @@
 // Owner decisions on prune proposals (noindex / 301). The engine on the PC applies approved ones and undoes on request.
-import { handle, HttpError, json, now, readJson } from "../../lib/http.js";
+import { handle, HttpError, json, readJson, transition } from "../../lib/http.js";
 
-const TRANSITIONS = {           // action: [allowed from-statuses, to-status]
+// action: [allowed from-statuses, to-status]. Never approve, reject or reopen from undo_failed: the change is live.
+const TRANSITIONS = {
   approve: [["proposed", "failed", "rejected"], "approved"],
   reject: [["proposed", "approved"], "rejected"],
   cancel: [["approved"], "proposed"],
-  undo: [["applied"], "undo"],
+  undo: [["applied", "undo_failed"], "undo"],    // undo_failed: the change is still live, so only a retried undo
   reopen: [["rejected", "failed", "undone"], "proposed"],
 };
 
 export const onRequestPost = handle(async ({ request, env }) => {
-  const { id, ids, action } = await readJson(request);
+  const { id, ids, action } = (await readJson(request)) || {};
+  if (!Object.hasOwn(TRANSITIONS, action)) throw new HttpError(400, "unknown action");
   const tr = TRANSITIONS[action];
-  if (!tr) throw new HttpError(400, "unknown action");
   const list = (Array.isArray(ids) ? ids : [id]).map(String).slice(0, 200);
   const [from, to] = tr;
-  const ph = from.map(() => "?").join(",");
-  const stmts = list.map((x) => env.DB.prepare(
-    `UPDATE prune_proposals SET status = ?, updated_at = ? WHERE id = ? AND status IN (${ph})`).bind(to, now(), x, ...from));
-  const res = stmts.length ? await env.DB.batch(stmts) : [];
-  return json({ ok: true, changed: res.reduce((a, r) => a + (r.meta.changes || 0), 0), status: to });
+  return json({ ok: true, changed: await transition(env, "prune_proposals", list, from, to), status: to });
 });
