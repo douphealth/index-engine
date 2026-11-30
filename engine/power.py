@@ -8,7 +8,9 @@ sync_wake_task   The wake task fires one minute after the dashboard's daily run 
 sync_task_action With the dashboard setting run_hidden on, the "Index Engine" task starts pythonw.exe instead of
                  python.exe, so there is no console window a click can freeze or close. pythonw is tried first (a canary
                  must write a file within 20 s); turning the setting off switches the task back. The wake task stays on
-                 python.exe as the fallback.
+                 python.exe as the fallback. Since 30 Nov 2026 run_hidden is on unless the owner turned it off
+                 (hidden_wanted): nine daily runs in November died within about two minutes, with no traceback, in
+                 the visible console window while the PC was on.
 note_tick        Records each tick and which Python ran it. When a tick runs under python.exe (the wake task) while the
                  main task is meant to use pythonw and no pythonw tick has run for 3 hours, nor within 15 minutes of that
                  tick (after a night asleep both tasks start together), the main task is switched back to python.exe and
@@ -104,6 +106,12 @@ def sync_wake_task(db, daily, runner=subprocess.run, platform=None, live=None):
 
 
 # ---------------------------------------------------------------- the main task's python.exe / pythonw.exe
+
+def hidden_wanted(settings):
+    """The dashboard setting run_hidden: on unless the owner turned it off. A key the owner never set (absent, or
+    null) counts as on; only an explicit false keeps the console window."""
+    return (settings or {}).get("run_hidden") is not False
+
 
 def launcher(exe=None):
     """'pythonw' when this process is pythonw.exe (no console), else 'python'."""

@@ -352,6 +352,38 @@ class SiteAlerts(unittest.TestCase):
         still = {r["kind"] for r in self.db.execute("SELECT kind FROM alerts WHERE resolved_at IS NULL")}
         self.assertEqual(still, {"engine_task_reverted", "some_new_kind"}, "never closed by themselves")
 
+    def killed_case(self):
+        """30 Nov 2026 (UTC): the daily run of 08:30 died after two log lines; its retry ran 12:30-12:50 and finished
+        ok; the new reaper found the dead row at 20:20 and raised alert 394 then."""
+        day = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        at = lambda h, m: (day + dt.timedelta(hours=h, minutes=m)).isoformat()      # noqa: E731
+        self.db.execute("INSERT INTO local_runs(started_at, finished_at, status, trigger) VALUES(?,?,?,?)",
+                        (at(8, 30), at(20, 20), "killed", "schedule"))
+        self.db.execute("INSERT INTO alerts(at, site, url, kind, severity, message) VALUES(?, '', NULL, 'engine_run_killed', "
+                        "'warn', 'The daily run started 30 Nov 10:30 stopped before finishing')", (at(20, 20),))
+        return at
+
+    def test_a_killed_run_alert_closes_once_a_later_run_finished_ok_even_before_the_alert(self):
+        at = self.killed_case()
+        self.db.execute("INSERT INTO local_runs(started_at, finished_at, status, trigger) VALUES(?,?, 'ok', 'fresh')",
+                        (at(9, 0), at(9, 2)))
+        self.assertEqual(alerts.resolve_cleared(self.db), 0, "a fresh tick is not a full run")
+        self.db.execute("INSERT INTO local_runs(started_at, finished_at, status, trigger) VALUES(?,?, 'ok', 'schedule')",
+                        (at(12, 30), at(12, 50)))
+        self.assertEqual(alerts.resolve_cleared(self.db), 1)
+        (reason,) = [r[0] for r in self.db.execute("SELECT resolved_reason FROM alerts WHERE kind='engine_run_killed'")]
+        self.assertEqual(reason, f"The daily run started {at(12, 30)[:16].replace('T', ' ')} UTC, after the run of "
+                                 f"{at(8, 30)[:16].replace('T', ' ')} UTC that stopped, finished normally.")
+
+    def test_a_run_that_started_before_the_killed_one_does_not_close_it(self):
+        at = self.killed_case()
+        self.db.execute("INSERT INTO local_runs(started_at, finished_at, status, trigger) VALUES(?,?, 'ok', 'manual')",
+                        (at(8, 0), at(8, 25)))
+        self.assertEqual(alerts.resolve_cleared(self.db), 0)
+        self.db.execute("INSERT INTO local_runs(started_at, finished_at, status, trigger) VALUES(?,?, 'ok', 'dashboard')",
+                        (at(9, 0), at(9, 20)))
+        self.assertEqual(alerts.resolve_cleared(self.db), 1)
+
     def test_a_problem_that_comes_back_after_clearing_is_news_again(self):
         alerts.add(self.db, SITE, None, "site_unavailable", "high", "down")
         self.assertFalse(alerts.add(self.db, SITE, None, "site_unavailable", "high", "down"), "once a week while open")

@@ -318,6 +318,25 @@ class GoogleRetry(TickSandbox):
         retry.assert_called_once()
 
 
+class HiddenByDefault(TickSandbox):
+    """Since 30 Nov 2026 run_hidden is on unless the owner turned it off: nine daily runs in November died within about
+    two minutes in the task's visible console window (closed, or frozen by a click) while the PC was on."""
+
+    def test_run_hidden_is_on_unless_the_owner_turned_it_off(self):
+        for settings, want in (({}, True), ({"run_hidden": None}, True), ({"run_hidden": True}, True),
+                               ({"run_hidden": False}, False)):
+            with self.subTest(settings=settings):
+                self.dash._state["settings"] = settings
+                with patch.object(ie.power, "sync_task_action") as sync, patch.object(ie.power, "note_tick") as note:
+                    self.tick()
+                self.assertEqual((sync.call_args[0][1], note.call_args[0][1]), (want, want))
+
+    def test_without_the_dashboard_and_no_cached_settings_it_is_on(self):
+        with patch.object(ie.power, "sync_task_action") as sync, patch.object(ie.power, "note_tick"):
+            self.tick("--no-dashboard")
+        self.assertIs(sync.call_args[0][1], True)
+
+
 class BingTrickleNote(TickSandbox):
     def test_the_tick_line_says_when_bing_throttled(self):
         class Throttling:
@@ -338,6 +357,35 @@ class BingTrickleNote(TickSandbox):
                 patch.object(ie.queries, "pull_bing", return_value=0):
             self.tick()
         self.assertIn("Bing: 0 crawl checks, throttled", self.ticks_log())
+
+    def test_a_used_up_daily_allowance_pauses_the_checks_and_the_tick_line_says_until_when(self):
+        """30 Nov 2026: four idle ticks in a row asked GetUrlInfo and were refused at once (ThrottleUser)."""
+        site = config.SITES[0]
+
+        class Throttling:
+            calls = 0
+
+            def url_info(self, site_url, url):
+                Throttling.calls += 1
+                raise RuntimeError('GetUrlInfo HTTP 400: {"ErrorCode":4,"Message":"ERROR!!! ThrottleUser"}')
+
+        store.set_meta(self.db, site, bing_site=f"https://{site}/")
+        at = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=3)).isoformat(timespec="seconds")
+        self.db.execute("INSERT INTO urls(url, site, kind, in_sitemap) VALUES(?,?,'post',1)", (f"https://{site}/a/", site))
+        self.db.execute("INSERT INTO submissions(url, channel, submitted_at, http_status) VALUES(?, 'bing', ?, 200)",
+                        (f"https://{site}/a/", at))
+        self.db.commit()
+        with patch.object(ie, "load_credentials", return_value=(None, ["k"])), \
+                patch.object(ie.bing, "working_client", return_value=Throttling()), \
+                patch.object(ie.bing, "PAUSE_S", 0), patch.object(ie.queries, "pull_bing", return_value=0):
+            self.tick()
+            self.tick()
+        self.assertEqual(Throttling.calls, 1, "the second tick does not ask Bing")
+        lines = [line for line in self.ticks_log().splitlines() if " idle " in line]
+        self.assertEqual(len(lines), 2)
+        for line in lines:
+            self.assertIn("Bing: crawl checks paused until ", line)
+            self.assertIn("(00:00 UTC)", line)
 
 
 if __name__ == "__main__":

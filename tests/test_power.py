@@ -162,10 +162,19 @@ class TaskAction(unittest.TestCase):
         self.assertIsNone(self.sync(False, r))
         self.assertEqual(len(r.ps), 2)
 
-    def test_off_by_default_never_touches_a_task_it_did_not_change(self):
+    def test_turned_off_it_never_touches_a_task_it_did_not_change(self):
         r = TaskRunner()
         self.assertIsNone(self.sync(False, r))
         self.assertEqual(r.ps, [])
+
+    def test_on_unless_the_owner_turned_it_off(self):
+        """Since 30 Nov 2026: a key the owner never set means on; only an explicit false keeps the console window."""
+        for settings, want in (({}, True), (None, True), ({"run_hidden": None}, True), ({"run_hidden": True}, True),
+                               ({"run_hidden": False}, False)):
+            self.assertIs(power.hidden_wanted(settings), want, settings)
+        r = TaskRunner()
+        self.assertEqual(self.sync(power.hidden_wanted({}), r), "pythonw.exe", "the canary still decides")
+        self.assertEqual(len(r.canaries), 1)
 
     def test_a_failed_canary_leaves_the_task_unchanged(self):
         r = TaskRunner(canary_ok=False)

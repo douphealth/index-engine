@@ -141,6 +141,23 @@ class AuditLeavesTheSite(unittest.TestCase):
         # Everything not read, the held page included, is still due.
         self.assertEqual(len(audit.due_rows(self.db, [SITE])[SITE]), 31)
 
+    def test_the_sites_retry_after_is_kept_for_its_failed_pages(self):
+        """Since 30 Nov 2026: meta audit_back_at holds the site's failed pages (5xx, 429, no answer) back until the time
+        the site asked for, while its other due pages stay due."""
+        away, _ = self.run_audit({SITE: [200, ("hold", 3600)]})
+        self.assertEqual(away, {SITE: 3600})
+        back = dt.datetime.fromisoformat(store.get_meta(self.db, SITE)["audit_back_at"]) - dt.datetime.now(dt.timezone.utc)
+        self.assertTrue(dt.timedelta(minutes=59) < back <= dt.timedelta(hours=1), back)
+        down = f"https://{SITE}/down/"                                    # failed three hours ago
+        self.db.execute("INSERT INTO urls(url, site, in_sitemap, in_wp) VALUES (?,?,1,0)", (down, SITE))
+        old = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=3)).isoformat(timespec="seconds")
+        self.db.execute("INSERT INTO audits(url, checked_at, status) VALUES (?,?,503)", (down, old))
+        due = [u for _, u, _, _ in audit.due_rows(self.db, [SITE])[SITE]]
+        self.assertEqual(due, [f"https://{SITE}/p001/"])                  # the held page was never stored: still new
+        store.set_meta(self.db, SITE, audit_back_at=old)                  # the time the site asked for has passed
+        due = [u for _, u, _, _ in audit.due_rows(self.db, [SITE])[SITE]]
+        self.assertEqual(due, [down, f"https://{SITE}/p001/"])
+
     def test_a_page_known_as_good_keeps_its_record(self):
         url = f"https://{SITE}/p000/"
         self.db.execute("INSERT INTO audits(url, checked_at, status, title) VALUES (?,?,?,?)",

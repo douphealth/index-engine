@@ -126,6 +126,42 @@ class Reaper(Sandbox):
         self.assertFalse(ie.daily_due(self.db, hhmm, start + dt.timedelta(minutes=20)))
         self.assertTrue(ie.daily_due(self.db, hhmm, start + dt.timedelta(minutes=31)))
 
+    def test_a_dead_run_after_which_a_full_run_finished_ok_is_closed_without_an_alert(self):
+        """30 Nov 2026: the 08:30 UTC daily run died after two log lines, its 12:30 retry finished ok at 12:50, and the
+        reaper (new that evening) found the dead row at 20:20 and raised 'A daily run stopped before finishing'."""
+        now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+        dead = self.row((now - dt.timedelta(hours=12)).isoformat(), dash_run_id=31)
+        self.db.execute("INSERT INTO local_runs(started_at, finished_at, status, trigger) VALUES(?,?, 'ok', 'fresh')",
+                        ((now - dt.timedelta(hours=11)).isoformat(), (now - dt.timedelta(hours=11)).isoformat()))
+        self.db.commit()
+        with ie.RunLock():
+            self.assertEqual(ie.reap_dead_runs(self.db, FakeDash()), 1)
+        self.assertEqual(self.status(dead)["status"], "killed")
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM alerts").fetchone()[0], 1, "a fresh tick is not a full run")
+        self.db.execute("DELETE FROM alerts")
+        for trigger in ("schedule", "dashboard", "manual"):
+            with self.subTest(trigger=trigger):
+                dead = self.row((now - dt.timedelta(hours=12)).isoformat(), dash_run_id=32)
+                ok = self.db.execute("INSERT INTO local_runs(started_at, finished_at, status, trigger) VALUES(?,?, 'ok', ?)",
+                                     ((now - dt.timedelta(hours=8)).isoformat(), (now - dt.timedelta(hours=7)).isoformat(),
+                                      trigger)).lastrowid
+                self.db.commit()
+                dash = FakeDash()
+                with ie.RunLock():
+                    self.assertEqual(ie.reap_dead_runs(self.db, dash), 1)
+                self.assertEqual(self.status(dead)["status"], "killed")
+                self.assertEqual([c[1] for c in dash.named("run_finish")], [32], "its dashboard run is still closed")
+                self.assertEqual(self.db.execute("SELECT COUNT(*) FROM alerts").fetchone()[0], 0)
+                self.db.execute("DELETE FROM local_runs WHERE rowid=?", (ok,))
+        # A full run that finished ok but started BEFORE the dead one says nothing about it.
+        dead = self.row((now - dt.timedelta(hours=2)).isoformat(), dash_run_id=33)
+        self.db.execute("INSERT INTO local_runs(started_at, finished_at, status, trigger) VALUES(?,?, 'ok', 'schedule')",
+                        ((now - dt.timedelta(hours=3)).isoformat(), (now - dt.timedelta(hours=2, minutes=40)).isoformat()))
+        self.db.commit()
+        with ie.RunLock():
+            ie.reap_dead_runs(self.db, FakeDash())
+        self.assertEqual([r["kind"] for r in self.db.execute("SELECT kind FROM alerts")], ["engine_run_killed"])
+
     def test_a_live_run_holding_the_lock_is_left_alone(self):
         start = day_window()
         rid = self.row(start.astimezone(dt.timezone.utc).isoformat(), pid=os.getpid())

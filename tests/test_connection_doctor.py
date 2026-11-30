@@ -93,6 +93,27 @@ class DoctorTests(unittest.TestCase):
             zones.assert_not_called()
             self.assertFalse(any("private_key" in str(item) for item in result["sites"]))
 
+    def test_no_dashboard_reports_a_configured_token_as_not_checked(self):
+        """30 Nov 2026: 'doctor --no-dashboard' said the Worker URL and engine token were missing while every tick
+        uploaded fine: the check had simply not been given the dashboard."""
+        from contextlib import ExitStack
+        import io
+        engine_meta = {"__engine__": {"last_upload_ok_at": "2026-11-30T21:16:30+00:00"}}
+        for configured, status in ((object(), "configured"), (None, "missing")):
+            with self.subTest(configured=bool(configured)), ExitStack() as stack:
+                offline_patches(stack, engine_meta, self.folder)
+                stack.enter_context(patch("engine.doctor.Dashboard.from_config", return_value=configured))
+                stack.enter_context(patch("engine.doctor.pc_info", return_value=doctor.item("ok", "fine")))
+                stack.enter_context(patch("sys.stdout", io.StringIO()))
+                report = doctor.run(online=True, publish=False)
+                token = report["sources"]["dashboard_engine_token"]
+                self.assertEqual(token["status"], status)
+                self.assertFalse(report["uploaded"])
+                if configured:
+                    self.assertIn("not checked", token["detail"])
+                    self.assertIn("last complete upload reached it 2026-11-30 21:16 UTC", token["detail"])
+                    self.assertNotIn("fix", token)
+
     def test_property_matching_requires_verified_permission(self):
         self.assertIsNone(doctor.matched_property("example.com", [
             {"siteUrl": "sc-domain:example.com", "permissionLevel": "siteUnverifiedUser"}]))
@@ -291,6 +312,22 @@ class PCTests(unittest.TestCase):
         row = doctor.pc_info(runner=self.runner_for(self.SAMPLE, calls), platform="linux")
         self.assertEqual(row["status"], "unverified")
         self.assertEqual(calls, [])
+
+    def test_the_fix_says_why_the_task_still_starts_python(self):
+        """Since 30 Nov 2026 run_hidden is on unless turned off, so 'turn it on' is only the fix when it was turned off."""
+        cases = (({}, "on unless it is turned off"),
+                 ({"__dashboard__": {"settings": {"run_hidden": False}}}, "is turned off in the dashboard Settings"),
+                 ({"__engine__": {"task_reverted_at": "2026-11-30T21:00:00+00:00"}}, "switched the task back to python.exe on 2026-11-30 21:00 UTC"),
+                 ({"__engine__": {"task_action_missing": "C:\\Python312"}}, "no pythonw.exe next to the engine's python.exe (C:\\Python312)"),
+                 ({"__engine__": {"task_action_failed_at": "2026-11-30T21:00:00+00:00"}}, "failed its start test at 2026-11-30 21:00"))
+        for metas, words in cases:
+            with self.subTest(metas=metas):
+                row = doctor.pc_info(runner=self.runner_for(self.SAMPLE), platform="win32", metas=metas)
+                self.assertIn(words, row["fix"])
+                self.assertIn("run_hidden", row["fix"])
+        sample = dict(self.SAMPLE, task_execute="C:\\Python312\\pythonw.exe")
+        row = doctor.pc_info(runner=self.runner_for(sample), platform="win32", metas={})
+        self.assertNotIn("run_hidden", row["fix"], "a hidden task needs no such advice")
 
     def test_a_broken_answer_is_unverified(self):
         def boom(cmd, **kw):

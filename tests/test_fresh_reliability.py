@@ -1,5 +1,6 @@
 import sqlite3
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from engine import audit, fresh, store
@@ -117,6 +118,9 @@ class FreshReliabilityTests(unittest.TestCase):
             self.assertEqual(fetches[bad], 2, "the failing page waits its Retry-After (one try, done twice)")
             meta = store.get_meta(self.db, SITE)
             self.assertFalse(meta.get("fresh_failures"))
+            # The daily audit's failed re-reads of the site also wait for that Retry-After (meta audit_back_at).
+            back = datetime.fromisoformat(meta["audit_back_at"]) - datetime.now(timezone.utc)
+            self.assertTrue(timedelta(minutes=50) < back <= timedelta(hours=1), back)
             self.assertEqual(self.db.execute("SELECT COUNT(*) FROM alerts WHERE kind='fresh_site_unreachable'").fetchone()[0], 0)
             self.assertEqual([x[0] for x in meta["fresh_retry"]], [bad])
             self.assertIsNone(meta.get("fresh_sitemap_pending"), "the sitemap state moved on for what was processed")
@@ -158,14 +162,18 @@ class FreshReliabilityTests(unittest.TestCase):
         self.assertEqual(store.get_meta(self.db, self.site)['fresh_watermark'], self.changed)
 
     def test_failed_daily_audits_remain_due_even_when_fresh(self):
+        # Since 30 Nov 2026 a failed answer is read again after an hour (config.AUDIT_RECHECK_FAILED_MINUTES), not at
+        # once: a site that just failed gets time to recover.
+        two_hours_ago = (datetime.now(timezone.utc) - timedelta(hours=2)).replace(microsecond=0).isoformat()
         for error, status, expected in [('Timeout', None, True), ('bot challenge', 403, True),
                                         (None, 503, True), (None, 429, True),
                                         (None, 404, False), (None, 200, False)]:
-            with self.subTest(error=error, status=status):
-                self.db.execute('UPDATE audits SET error=?, status=?, checked_at=?, lastmod_at_check=? WHERE url=?',
-                                (error, status, now_iso(), self.old, self.url))
-                self.db.execute('UPDATE urls SET lastmod=? WHERE url=?', (self.old, self.url))
-                self.assertEqual(bool(audit.due_rows(self.db, [self.site]).get(self.site)), expected)
+            for checked, due in ((two_hours_ago, expected), (now_iso(), False)):
+                with self.subTest(error=error, status=status, checked=checked):
+                    self.db.execute('UPDATE audits SET error=?, status=?, checked_at=?, lastmod_at_check=? WHERE url=?',
+                                    (error, status, checked, self.old, self.url))
+                    self.db.execute('UPDATE urls SET lastmod=? WHERE url=?', (self.old, self.url))
+                    self.assertEqual(bool(audit.due_rows(self.db, [self.site]).get(self.site)), due)
 
 
 if __name__ == '__main__':

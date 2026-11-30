@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 import requests
 
 from . import alerts, config, store
-from .util import days_since, get, log, norm, now_iso, same_page, same_site
+from .util import days_since, get, log, norm, now_iso, parse_ts, same_page, same_site
 
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 BOILER = {"nav", "header", "footer", "aside", "form", "script", "style", "noscript", "svg", "template", "iframe", "select"}
@@ -354,32 +354,58 @@ def fetch_page(url, rp):
     return rec
 
 
+FAILED, NEW, AGAIN = 0, 1, 2       # due_rows priorities: a failed answer read again, a never-fetched page, any other re-read
+
+
+def note_come_back(db, site, seconds):
+    """Remember that the site answered "come back in `seconds`" (a Retry-After of RETRY_HOLD or more): due_rows does
+    not read its failed pages again before then (meta audit_back_at)."""
+    when = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=max(0, int(seconds or 0)))
+    store.set_meta(db, site, audit_back_at=when.replace(microsecond=0).isoformat())
+
+
+def _failed_answer(status, error):
+    """True when the stored answer was not the page's own: no answer, a 429, a 5xx, or a fetch error (a firewall
+    challenge, a parse failure). Such a page is read again after AUDIT_RECHECK_FAILED_MINUTES."""
+    return bool(error) or status is None or status == 429 or status >= 500
+
+
 def due_rows(db, sites, force=False, max_per_site=None, held=None):
     """{site: [(priority, url, site, lastmod)]}: the pages to fetch this run. A page is due when it was never fetched,
-    its last fetch failed, its sitemap lastmod moved, it is older than AUDIT_MAX_AGE_DAYS, or the sitemap lists it
-    although it answered 4xx at least AUDIT_RECHECK_BROKEN_DAYS ago (a listed page that is "not found" is a
-    contradiction, and usually a passing fault of the site: it is not left standing for a week).
-    One run takes at most AUDIT_MAX_PER_SITE from a site: never-fetched pages first (priority 0), then pages whose
-    last answer was a failure (priority 0.5: a listed 404, a 5xx, a 429 or no answer), then the longest unchecked (1).
-    A failed answer is often a passing fault of the site, and until it is read again it shows as a current block:
-    tenderatlas.shop's 1,296 404/503 answers of 25-26 Nov 2026 waited behind newer re-reads for days.
-    When new pages and re-reads both wait, a third of the run (AUDIT_RECHECK_SHARE) is kept for the re-reads: a site
-    that publishes more new pages each day than one run takes would otherwise never have a stale or wrongly recorded
-    page read again. `held`, when given, receives {site: pages left for later runs}."""
+    its last fetch failed at least AUDIT_RECHECK_FAILED_MINUTES ago (no answer, 429, 5xx or a fetch error; never before
+    the site's stored Retry-After, meta audit_back_at), the sitemap lists it although it answered 4xx at least
+    AUDIT_RECHECK_BROKEN_DAYS ago (a listed page that is "not found" is a contradiction, and usually a passing fault of
+    the site: it is not left standing for a week), its sitemap lastmod moved, or it is older than AUDIT_MAX_AGE_DAYS.
+    A page whose server-side failure is still within that wait is not read again yet, whatever else makes it due.
+
+    Since 30 Nov 2026 a capped run (AUDIT_MAX_PER_SITE, or the site's AUDIT_SITE_MAX) takes those failed pages FIRST
+    (priority FAILED, oldest first), then never-fetched pages (NEW), then the longest unchecked (AGAIN). Until a failed
+    answer is read again it shows as a current block: tenderatlas.shop's 1,296 404/503 answers of 25-26 Nov 2026 stayed
+    "broken" on Today for five days while 2,500 newer pages of the site were read without one failure.
+    Of what the failed pages leave, a third (AUDIT_RECHECK_SHARE) is kept for the re-reads when new pages would fill
+    it: a site that publishes more new pages each day than one run takes would otherwise never have a stale page read
+    again. `held`, when given, receives {site: pages left for later runs}."""
     rows = db.execute(f"""SELECT u.url, u.site, u.lastmod, u.in_sitemap, a.checked_at, a.lastmod_at_check, a.error, a.status
                           FROM urls u LEFT JOIN audits a ON a.url=u.url
                           WHERE (u.in_sitemap=1 OR u.in_wp=1) AND u.site IN ({','.join('?' * len(sites))})""",
                       list(sites)).fetchall()
+    now = dt.datetime.now(dt.timezone.utc)
+    back_at = {s: parse_ts(store.get_meta(db, s).get("audit_back_at")) for s in sites}
     per_site = defaultdict(list)
     for r in rows:
         age = days_since(r["checked_at"])
         changed = r["lastmod"] and r["lastmod"] != r["lastmod_at_check"]
         status = r["status"]
-        retry_error = r["error"] or status == 429 or (status is not None and status >= 500)
-        broken_listed = (r["in_sitemap"] and status is not None and 400 <= status < 500 and status != 429
-                         and age is not None and age >= config.AUDIT_RECHECK_BROKEN_DAYS)
-        if force or retry_error or broken_listed or age is None or age > config.AUDIT_MAX_AGE_DAYS or changed:
-            prio = 0 if age is None else 0.5 if (retry_error or broken_listed) else 1
+        failed = age is not None and _failed_answer(status, r["error"])
+        if failed:
+            back = back_at.get(r["site"])
+            waited = age * 1440 >= config.AUDIT_RECHECK_FAILED_MINUTES and not (back and back > now)
+            if not (waited or force):
+                continue                                    # too soon: the site gets its time to recover
+        broken_listed = (r["in_sitemap"] and not failed and age is not None and status is not None
+                         and 400 <= status < 500 and age >= config.AUDIT_RECHECK_BROKEN_DAYS)
+        if force or failed or broken_listed or age is None or age > config.AUDIT_MAX_AGE_DAYS or changed:
+            prio = FAILED if (failed or broken_listed) else NEW if age is None else AGAIN
             per_site[r["site"]].append((prio, r["checked_at"] or "", r["url"], r["site"], r["lastmod"]))
     out = {}
     for site, items in per_site.items():
@@ -388,9 +414,11 @@ def due_rows(db, sites, force=False, max_per_site=None, held=None):
         if cap and len(items) > cap:
             if held is not None:
                 held[site] = len(items) - cap
-            new, again = [x for x in items if x[0] == 0], [x for x in items if x[0] != 0]
-            n_again = min(len(again), max(int(cap * config.AUDIT_RECHECK_SHARE), cap - len(new)))
-            items = new[:cap - n_again] + again[:n_again]
+            fail, new, again = ([x for x in items if x[0] == p] for p in (FAILED, NEW, AGAIN))
+            fail = fail[:cap]
+            room = cap - len(fail)
+            n_again = min(len(again), max(int(room * config.AUDIT_RECHECK_SHARE), room - len(new)))
+            items = fail + new[:room - n_again] + again[:n_again]
         out[site] = [(p, url, s, lastmod) for p, _, url, s, lastmod in items]
     return out
 
@@ -617,6 +645,7 @@ def run(db, sites, force=False, max_per_site=None):
                     total -= 1
                     if site not in away:
                         away[site] = rec["hold"]
+                        note_come_back(db, site, rec["hold"])
                         left = len(queues.pop(site, ()))
                         total -= left
                         mins = max(1, round(rec["hold"] / 60))

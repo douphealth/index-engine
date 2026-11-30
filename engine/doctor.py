@@ -68,8 +68,38 @@ FIX = {
 }
 PC_POWER_FIX = ("After a power cut the PC stays off until someone switches it on: in the BIOS/UEFI set 'Restore on AC "
                 "power loss' (also called 'AC Back' or 'After Power Failure') to 'Power On', and consider a small UPS.")
-PC_HIDDEN_FIX = ("In the dashboard Settings turn on 'Run without a console window' (run_hidden), so a click on the "
-                 "console cannot stop the engine.")
+# The task still starts python.exe, in a console window: closing it ends the engine, a click into it freezes it (nine
+# daily runs died that way in November 2026). Since 30 Nov 2026 run_hidden is on unless the owner turned it off, and
+# the next tick moves the task to pythonw.exe; pc_item says why that has not happened when the database knows.
+PC_HIDDEN_FIX = ("'Run without a console window' (run_hidden) is on unless it is turned off in the dashboard Settings: "
+                 "with it on, the next tick tests pythonw.exe and moves the task to it, so no console window can be "
+                 "closed or clicked to stop or freeze the engine. Until then, leave the console window alone.")
+PC_HIDDEN_OFF_FIX = ("'Run without a console window' (run_hidden) is turned off in the dashboard Settings: turn it on, "
+                     "so closing or clicking into the console window cannot stop or freeze the engine.")
+PC_HIDDEN_REVERTED_FIX = ("The engine switched the task back to python.exe on {at} because no tick ran under pythonw.exe "
+                          "afterwards. To try the hidden mode (run_hidden) again, turn 'Run without a console window' "
+                          "off and on in the dashboard Settings.")
+PC_HIDDEN_NO_PYTHONW_FIX = ("There is no pythonw.exe next to the engine's python.exe ({where}), so run_hidden cannot "
+                            "take effect: repair or reinstall Python from python.org, which installs both.")
+PC_HIDDEN_CANARY_FIX = ("pythonw.exe failed its start test at {at} (UTC), so the task keeps python.exe; the engine tries "
+                        "again every hour while run_hidden is on.")
+
+
+def hidden_fix(metas=None):
+    """Why the task still starts python.exe, from what the engine's database knows (meta __dashboard__ settings and
+    __engine__ task_*), with what to do about it."""
+    metas = metas or {}
+    eng = metas.get("__engine__") or {}
+    settings = (metas.get("__dashboard__") or {}).get("settings") or {}
+    if settings.get("run_hidden") is False:
+        return PC_HIDDEN_OFF_FIX
+    if eng.get("task_reverted_at"):
+        return PC_HIDDEN_REVERTED_FIX.format(at=str(eng["task_reverted_at"])[:16].replace("T", " ") + " UTC")
+    if eng.get("task_action_missing"):
+        return PC_HIDDEN_NO_PYTHONW_FIX.format(where=eng["task_action_missing"])
+    if eng.get("task_action_failed_at"):
+        return PC_HIDDEN_CANARY_FIX.format(at=str(eng["task_action_failed_at"])[:16].replace("T", " "))
+    return PC_HIDDEN_FIX
 PC_S4U_FIX = ("Optional, so the engine also runs while nobody is signed in: in an elevated PowerShell run "
               "$p = New-ScheduledTaskPrincipal -UserId \"$env:USERDOMAIN\\$env:USERNAME\" -LogonType S4U -RunLevel "
               "Limited; 'Index Engine','Index Engine (wake)' | % { Set-ScheduledTask -TaskName $_ -Principal $p } "
@@ -256,9 +286,10 @@ def _task_logon(logon):
     return logon if logon in ("Interactive", "S4U", "Password") else "unknown"
 
 
-def pc_info(runner=subprocess.run, platform=None):
+def pc_info(runner=subprocess.run, platform=None, metas=None):
     """Last boot, unexpected shutdowns (EventLog 6008) in 7 days, and the scheduled task's action and logon type.
-    Read-only: Get-CimInstance, Get-WinEvent and Get-ScheduledTask. Off Windows it is 'unverified'."""
+    Read-only: Get-CimInstance, Get-WinEvent and Get-ScheduledTask. Off Windows it is 'unverified'. metas: read_meta(),
+    for why the task still starts python.exe."""
     if (platform or sys.platform) != "win32":
         return item("unverified", "The PC checks run on Windows only", None)
     try:
@@ -269,10 +300,10 @@ def pc_info(runner=subprocess.run, platform=None):
             raise ValueError("no answer")
     except Exception as e:
         return item("unverified", f"Windows did not answer the PC check ({type(e).__name__})", PC_POWER_FIX)
-    return pc_item(data)
+    return pc_item(data, metas)
 
 
-def pc_item(data):
+def pc_item(data, metas=None):
     boot, shutdowns = data.get("boot_at"), data.get("unexpected_shutdowns_7d")
     action, logon = _task_action(data.get("task_execute")), _task_logon(data.get("task_logon"))
     facts = {"boot_at": boot, "unexpected_shutdowns_7d": shutdowns if isinstance(shutdowns, int) else None,
@@ -286,7 +317,7 @@ def pc_item(data):
                     "Register the task as described in README 'Run it every day'. " + PC_POWER_FIX, **facts)
     said.append(f"the task runs {action}" + (", logged on only while you are signed in" if logon == "Interactive"
                                              else f", logon {logon}"))
-    fixes = [PC_POWER_FIX] + [PC_HIDDEN_FIX] * (action != "pythonw.exe") + [PC_S4U_FIX] * (logon == "Interactive")
+    fixes = [PC_POWER_FIX] + [hidden_fix(metas)] * (action != "pythonw.exe") + [PC_S4U_FIX] * (logon == "Interactive")
     fine = not shutdowns and action == "pythonw.exe" and logon in ("S4U", "Password")
     return item("ok" if fine else "attention", "; ".join(said), " ".join(fixes), **facts)
 
@@ -346,7 +377,7 @@ def _jobs(online, dash, sa, keys, metas, check_indexnow, check_pc):
         jobs["cf_analytics"] = lambda: cloudflare_zones("analytics")
         jobs["cf_dns"] = lambda: cloudflare_zones("dns")
     if check_pc:
-        jobs["pc"] = pc_info
+        jobs["pc"] = lambda: pc_info(metas=metas)
     for site in config.SITES:
         jobs[("wordpress", site)] = lambda s=site: wordpress_check(s, metas.get(s), online)
         if online and check_indexnow:
@@ -354,8 +385,10 @@ def _jobs(online, dash, sa, keys, metas, check_indexnow, check_pc):
     return jobs
 
 
-def collect(online=True, dash=None, check_indexnow=True, check_pc=True):
-    """Collect evidence with read-only operations; return only categorical status, site names and fix steps."""
+def collect(online=True, dash=None, check_indexnow=True, check_pc=True, dash_configured=False):
+    """Collect evidence with read-only operations; return only categorical status, site names and fix steps.
+    dash_configured: a dashboard URL and token exist although `dash` is None because this check must not contact it
+    (doctor --no-dashboard or --no-creds): the token is then reported as not checked, not as missing."""
     started = time.monotonic()
     report = {"version": 2, "checked_at": now_iso(), "mode": "online" if online else "offline",
               "sources": {}, "sites": [], "privacy": "No credential values or remote response bodies."}
@@ -370,7 +403,8 @@ def collect(online=True, dash=None, check_indexnow=True, check_pc=True):
                                      else "Local credential file missing from the configured path", FIX["credential_file"])
     source["google"], gsc = _google_item(sa, online, got("google"))
     source["bing"], bing_entries = _bing_item(keys, online, got("bing"))
-    source["dashboard_engine_token"] = _dashboard_item(dash, online, got("dashboard"))
+    source["dashboard_engine_token"] = _dashboard_item(dash, online, got("dashboard"), dash_configured,
+                                                       metas.get("__engine__"))
     source["cloudflare_cache_purge"] = _cache_purge_item(metas)
     cf = {}
     for kind in ("analytics", "dns"):
@@ -417,8 +451,14 @@ def _bing_item(keys, online, result):
     return item("error", "Bing rejected every available key or its API was unreachable", FIX["bing"]), None
 
 
-def _dashboard_item(dash, online, result):
+def _dashboard_item(dash, online, result, configured=False, engine_meta=None):
     state, value = result
+    if not dash and configured:
+        # Since 30 Nov 2026: doctor --no-dashboard said "missing" here although every tick uploaded fine.
+        last = (engine_meta or {}).get("last_upload_ok_at")
+        seen = f"; the engine's last complete upload reached it {str(last)[:16].replace('T', ' ')} UTC" if last else ""
+        return item("configured", "Worker URL and engine token configured; not checked, the dashboard was not contacted "
+                                  "in this check" + seen, FIX["unverified"])
     if not dash:
         return item("missing", "Local Worker URL and engine token are not configured", FIX["dashboard_engine_token"])
     if not online:
@@ -499,8 +539,9 @@ def print_report(report):
 
 
 def run(online=True, publish=True):
-    dash = Dashboard.from_config() if publish else None
-    report = collect(online=online, dash=dash)
+    configured = Dashboard.from_config()                        # reads the local file only
+    dash = configured if publish else None
+    report = collect(online=online, dash=dash, dash_configured=configured is not None)
     uploaded = False
     if dash:
         try:

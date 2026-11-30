@@ -12,7 +12,7 @@ import time
 import requests
 
 from . import config, store
-from .util import days_since, err_text, fetched, log, norm, now_iso, retrying, retrying_write
+from .util import days_since, err_text, fetched, log, norm, now_iso, parse_ts, retrying, retrying_write
 
 BASE = "https://ssl.bing.com/webmaster/api.svc/json/"
 # GetUrlInfo is never tried again: its limit is per account, and a ThrottleUser answer must end the check at once.
@@ -292,6 +292,27 @@ def store_page_trend(db, site, daily):
 PAUSE_S = 0.4               # between GetUrlInfo calls: Bing throttles the whole account when they come too fast
 MAX_TOTAL = 300             # per run, across all sites
 SITE_FAIL_LIMIT = 3         # consecutive non-throttle errors before a site's queue is dropped for this run
+PAUSED_KEY = "bing_url_info_paused"     # meta __engine__: {"at", "until", "why"} after a ThrottleUser on a first lookup
+
+
+def next_bing_day(now=None):
+    """00:00 UTC after `now`: where the engine takes Bing's daily allowances to start again (submit._bing_sent_today
+    counts the URL Submission allowance from the same moment)."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    return (now + dt.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def url_info_paused(db, now=None):
+    """The stored pause ({"at", "until", "why"}) while it lasts, else None."""
+    paused = store.get_meta(db, "__engine__").get(PAUSED_KEY) or {}
+    until = parse_ts(paused.get("until"))
+    return paused if until and until > (now or dt.datetime.now(dt.timezone.utc)) else None
+
+
+def pause_note(paused):
+    """'until 02:00 (00:00 UTC)': when the paused crawl checks resume, in the PC's local time and in UTC."""
+    until = parse_ts((paused or {}).get("until"))
+    return f"until {until.astimezone():%H:%M} ({until:%H:%M} UTC)" if until else "until Bing's day ends"
 
 
 def check_url_info(db, client, bsites, max_per_site=200, max_total=MAX_TOTAL):
@@ -300,7 +321,17 @@ def check_url_info(db, client, bsites, max_per_site=200, max_total=MAX_TOTAL):
 
     Bing's GetUrlInfo limit is per ACCOUNT (ThrottleUser / ThrottleHost), so the sites take turns, one URL each, and
     the first throttle ends the whole check: the rest waits for the next run instead of burning calls that all fail.
-    A URL is only marked "checked" after Bing answered for it."""
+    A URL is only marked "checked" after Bing answered for it.
+
+    A ThrottleUser answer to the FIRST lookup of a check means the account's daily allowance is used, not that the
+    calls came too fast: since 30 Nov 2026 it is remembered (meta __engine__ bing_url_info_paused) and no crawl check
+    is asked, by idle ticks or runs, until the next 00:00 UTC (on 30 Nov every idle tick from 20:51 UTC was refused at
+    once; the account's lookups had stopped at about 450-470 a day on 28-30 Nov). A throttle after some lookups
+    answered ends only this check, as before."""
+    paused = url_info_paused(db)
+    if paused:
+        log(f"[bing] crawl checks paused {pause_note(paused)}: the account's daily lookups are used up")
+        return 0
     queues = {}
     for site, burl in bsites.items():
         found = db.execute("""SELECT u.url, b.checked_at, MIN(s.submitted_at) AS first_sub FROM urls u
@@ -313,7 +344,7 @@ def check_url_info(db, client, bsites, max_per_site=200, max_total=MAX_TOTAL):
         due.sort(key=lambda r: (r["checked_at"] is not None, r["checked_at"] or ""))
         if due:
             queues[site] = (burl, [r["url"] for r in due[:max_per_site]])
-    checked, crawled, fails, total, throttled = {}, {}, {}, 0, None
+    checked, crawled, fails, total, throttled, daily_used = {}, {}, {}, 0, None, False
     while queues and total < max_total and not throttled:
         for site in list(queues):
             burl, urls = queues[site]
@@ -326,6 +357,7 @@ def check_url_info(db, client, bsites, max_per_site=200, max_total=MAX_TOTAL):
             except Exception as e:
                 if "throttle" in str(e).lower():
                     throttled = str(e)[-70:]
+                    daily_used = total == 0 and "throttleuser" in str(e).lower()
                     break
                 fails[site] = fails.get(site, 0) + 1
                 log(f"[bing] {site}: GetUrlInfo failed for {url}: {str(e)[:100]}")
@@ -350,4 +382,11 @@ def check_url_info(db, client, bsites, max_per_site=200, max_total=MAX_TOTAL):
         log(f"[bing] {site}: checked {n} URLs with GetUrlInfo, {crawled[site]} crawled by Bing" + (f", {left} left for the next run" if left else ""))
     if throttled:
         log(f"[bing] GetUrlInfo throttled after {total} checks ({throttled.strip()}): the rest waits for the next run")
+        if daily_used:
+            now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+            paused = {"at": now.isoformat(), "until": next_bing_day(now).isoformat(), "why": "ThrottleUser"}
+            store.set_meta(db, "__engine__", **{PAUSED_KEY: paused})
+            db.commit()
+            log(f"[bing] ThrottleUser on the first lookup: the account's daily lookups look used up, so crawl checks are "
+                f"paused {pause_note(paused)}")
     return total

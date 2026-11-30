@@ -228,15 +228,52 @@ class StaleFailures(unittest.TestCase):
         urls = [u for _, u, _, _ in got]
         self.assertEqual(len(urls), 500)
         self.assertLessEqual(set(broken) | set(failed), set(urls), "every failed page is read again in this run")
-        self.assertEqual({p for p, *_ in got[:110]}, {0.5})
+        self.assertEqual({p for p, *_ in got[:110]}, {audit.FAILED})
         self.assertEqual(len(set(urls) & set(changed)), 390)
 
-    def test_never_fetched_pages_still_come_first(self):
+    def test_failed_pages_come_before_never_fetched_ones(self):
         self.db.execute("INSERT INTO urls(url, site, in_sitemap) VALUES(?,?,1)", (f"{BASE}/new/", SITE))
         broken = self.listed("broken", 2, 404)
         with patch.object(config, "AUDIT_SITE_MAX", {SITE: 500}):
             got = audit.due_rows(self.db, [SITE])[SITE]
-        self.assertEqual([(p, u) for p, u, _, _ in got], [(0, f"{BASE}/new/"), (0.5, broken)])
+        self.assertEqual([(p, u) for p, u, _, _ in got], [(audit.FAILED, broken), (audit.NEW, f"{BASE}/new/")])
+
+    def test_failed_pages_fill_a_capped_run_before_new_pages(self):
+        # The next daily run of tenderatlas.shop: its discover adds ~300 new pages while 1,296 failed answers wait.
+        new = []
+        for i in range(30):
+            new.append(f"{BASE}/new-{i:02d}/")
+            self.db.execute("INSERT INTO urls(url, site, in_sitemap) VALUES(?,?,1)", (new[-1], SITE))
+        broken = [self.listed(f"broken-{i}", 5, 404) for i in range(120)]
+        down = [self.listed(f"down-{i}", 4, 503) for i in range(10)]
+        with patch.object(config, "AUDIT_SITE_MAX", {SITE: 50}):
+            held = {}
+            got = [u for _, u, _, _ in audit.due_rows(self.db, [SITE], held=held)[SITE]]
+        self.assertEqual(len(got), 50)
+        self.assertLessEqual(set(got), set(broken), "the oldest failed answers take the whole run")
+        self.assertEqual(held, {SITE: 110})
+        with patch.object(config, "AUDIT_SITE_MAX", {SITE: 200}):
+            got = [u for _, u, _, _ in audit.due_rows(self.db, [SITE])[SITE]]
+        self.assertEqual(set(got[:130]), set(broken) | set(down))
+        self.assertEqual(got[130:], new)
+
+    def test_a_server_failure_is_read_again_after_an_hour_not_at_once(self):
+        just_now = [self.listed(f"now-{s}", 10 / 1440, s) for s in (503, 429, None)]
+        hour_ago = [self.listed(f"hour-{s}", 70 / 1440, s) for s in (503, 429, None)]
+        challenged = self.listed("challenged", 10 / 1440, 403)
+        self.db.execute("UPDATE audits SET error='bot challenge' WHERE url=?", (challenged,))
+        got = [u for _, u, _, _ in audit.due_rows(self.db, [SITE])[SITE]]
+        self.assertEqual(sorted(got), sorted(hour_ago))
+        self.assertTrue(set(just_now) <= {u for _, u, _, _ in audit.due_rows(self.db, [SITE], force=True)[SITE]})
+
+    def test_a_stored_retry_after_holds_the_failed_pages_until_then(self):
+        down = self.listed("down", 2 / 24, 503)
+        broken = self.listed("broken", 2, 404)
+        later = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=40)).replace(microsecond=0).isoformat()
+        store.set_meta(self.db, SITE, audit_back_at=later)
+        self.assertEqual([u for _, u, _, _ in audit.due_rows(self.db, [SITE])[SITE]], [broken])
+        audit.note_come_back(self.db, SITE, 0)                          # the time has come
+        self.assertEqual([u for _, u, _, _ in audit.due_rows(self.db, [SITE])[SITE]], [broken, down])
 
     def outage_rows(self, n_fail=90, n_other=10, later=40, later_bad=0):
         rows, buckets = [], {}

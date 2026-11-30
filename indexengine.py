@@ -463,7 +463,9 @@ def reap_dead_runs(db, dash=None):
     """Close every run whose process is gone. Call it only while holding the run lock: that proves no other engine
     process exists, so each 'running' row of another pid is dead (killed, its console window closed, a power cut).
     Rows from the last 24 hours also get their dashboard run closed with the partial log and an engine_run_killed alert;
-    older ones are closed quietly. Returns how many were closed."""
+    older ones are closed quietly. Since 30 Nov 2026 there is no alert either when a later daily, dashboard or manual
+    run already finished ok (the 08:30 daily run that died on 30 Nov was found at 20:20, eight hours after its retry had
+    finished ok, and its alert asked the owner about a problem already over). Returns how many were closed."""
     rows = db.execute("SELECT rowid AS id, * FROM local_runs WHERE (status='running' OR (status='interrupted' AND "
                       "finished_at IS NULL)) AND COALESCE(pid, -1) != ?", (os.getpid(),)).fetchall()
     for row in rows:
@@ -484,6 +486,11 @@ def reap_dead_runs(db, dash=None):
                  error=f"The engine stopped before finishing ({how}). Last log line: {last}", what="close run")
             if text:
                 safe(dash.put_log, row["dash_run_id"], text, what="upload log")
+        later = alerts.later_full_run_ok(db, row["started_at"])
+        if later:
+            log(f"[runs] no alert: the {alerts.FULL_RUNS.get(later[1], later[1])} run started "
+                f"{str(later[0])[:16].replace('T', ' ')} UTC finished normally after it")
+            continue
         started = parse_ts(row["started_at"])
         at = started.astimezone().strftime("%d %b %H:%M") if started else "earlier"
         again = " The daily run is tried again by the next ticks." if row["trigger"] == "schedule" else ""
@@ -785,8 +792,10 @@ def tick_line(db, note, outcome, ms, error):
         if failing:
             parts.append("fresh check failing: " + ", ".join(failing))
     if note.bing:
-        n, q, throttled = note.bing
-        parts.append(f"Bing: {n} crawl checks" + (", throttled" if throttled else "") + (f", queries for {q} pages" if q else ""))
+        n, q, throttled, paused = (tuple(note.bing) + (None,))[:4]
+        checks = (f"crawl checks paused {bing.pause_note(paused)} (daily lookups used up)" if paused and not n
+                  else f"{n} crawl checks" + (", throttled" if throttled else ""))
+        parts.append(f"Bing: {checks}" + (f", queries for {q} pages" if q else ""))
     if note.google and note.google.get("attempted"):
         parts.append(f"Google retries: {note.google['answered']} of {note.google['attempted']} answered")
     if note.reaped:
@@ -1392,7 +1401,8 @@ def bing_trickle(args, db, sites, settings):
     watched = _ThrottleWatch(client)
     n = bing.check_url_info(db, watched, bsites, max_per_site=50, max_total=TRICKLE_MAX)
     q = queries.pull_bing(db, client, bsites, max_total=QUERY_TRICKLE, max_per_site=QUERY_TRICKLE)
-    TICK.bing = (n, q, watched.throttled)
+    # A ThrottleUser on the first lookup pauses the crawl checks until Bing's day ends: the tick line says until when.
+    TICK.bing = (n, q, watched.throttled, bing.url_info_paused(db))
     return n, q
 
 
@@ -1603,7 +1613,7 @@ def tick(args):
         state = safe(dash.state, what="pull state") if dash else None
         # When the dashboard cannot be reached, keep honouring the last settings (paused / disabled sites) it gave us.
         settings = (state.get("settings") or {}) if state is not None else cached_settings(db)
-        hidden = settings.get("run_hidden") is True
+        hidden = power.hidden_wanted(settings)      # on unless turned off: a console window can be closed or frozen
         for what, step in (("registering sites", lambda: register_sites(settings)),
                            ("the wake task", lambda: power.sync_wake_task(
                                db, settings.get("daily_run_time") or config.DAILY_RUN_TIME)),

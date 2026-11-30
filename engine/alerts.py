@@ -380,10 +380,38 @@ def _inspection_check(db, r, cache):
     return None
 
 
+FULL_RUNS = {"schedule": "daily", "dashboard": "dashboard", "manual": "manual"}    # runs that do the whole job
+REAP_WINDOW_MIN = 15        # the reaper closes a dead run's row, reports it to the dashboard, then raises the alert
+
+
+def later_full_run_ok(db, since):
+    """(started_at, trigger) of the first daily, dashboard or manual run that STARTED after `since` and finished ok, or
+    None. A fresh tick or a re-upload does not count."""
+    return db.execute(f"SELECT started_at, trigger FROM local_runs WHERE status='ok' AND trigger IN "
+                      f"({','.join('?' * len(FULL_RUNS))}) AND julianday(started_at) > julianday(?) "
+                      "ORDER BY started_at LIMIT 1", (*FULL_RUNS, since)).fetchone()
+
+
+def _killed_run_start(db, r):
+    """When the run behind an engine_run_killed alert started: the reaper closed its local_runs row moments before it
+    raised the alert. The latest start among the rows it closed then; None when there is none (an older alert)."""
+    row = db.execute("SELECT MAX(started_at) FROM local_runs WHERE status IN ('killed', 'interrupted', 'failed') "
+                     "AND finished_at IS NOT NULL AND julianday(finished_at) BETWEEN julianday(?) - ? AND julianday(?) + ?",
+                     (r["at"], REAP_WINDOW_MIN / 1440, r["at"], 1 / 1440)).fetchone()
+    return row[0] if row else None
+
+
 def _killed_check(db, r, cache):
-    row = db.execute("SELECT started_at FROM local_runs WHERE status='ok' AND trigger='schedule' "
-                     "AND julianday(started_at) > julianday(?) ORDER BY started_at LIMIT 1", (r["at"],)).fetchone()
-    return f"The scheduled run of {row[0][:16].replace('T', ' ')} (UTC) finished normally." if row else None
+    """Over once a full run that started after the dead run's own start finished ok. Since 30 Nov 2026 that includes
+    a run that finished before the alert was raised: alert 394 was raised at 20:20 UTC for the daily run of 08:30 that
+    died, although the retry started at 12:30 had finished ok at 12:50."""
+    died = _killed_run_start(db, r)
+    later = later_full_run_ok(db, died or r["at"])
+    if not later:
+        return None
+    started = later[0][:16].replace("T", " ")
+    after = f", after the run of {died[:16].replace('T', ' ')} UTC that stopped," if died else ""
+    return f"The {FULL_RUNS.get(later[1], later[1])} run started {started} UTC{after} finished normally."
 
 
 def _wp_login_check(db, r, cache):

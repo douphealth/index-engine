@@ -189,15 +189,24 @@ class DueRows(unittest.TestCase):
         self.assertNotIn(old, got)
 
     def test_new_pages_cannot_crowd_out_the_re_reads(self):
-        # tenderatlas.shop, 26 Nov 2026: each ingest added about 450 pages, a run took 150, and 2,102 pages wrongly
-        # recorded as 404 would never have been read again.
+        # tenderatlas.shop, 26 Nov 2026: each ingest added about 450 pages, a run took 150, and pages already read
+        # would never have been read again.
         new = [self.page(f"new-{i:02d}") for i in range(10)]
-        wrong = [self.page(f"wrong-{i}", 2 + i, 404) for i in range(5)]
+        stale = [self.page(f"stale-{i}", 8 + i, 200) for i in range(5)]
         with patch.object(config, "AUDIT_MAX_PER_SITE", 6), patch.object(config, "AUDIT_SITE_MAX", {}):
             got = self.due()
         self.assertEqual(len(got), 6)
-        self.assertEqual(got[:4], new[:4])                              # new pages still come first ...
-        self.assertEqual(got[4:], [wrong[4], wrong[3]])                 # ... and the longest-unchecked re-reads get their third
+        self.assertEqual(got[:4], new[:4])                              # new pages come before ordinary re-reads ...
+        self.assertEqual(got[4:], [stale[4], stale[3]])                 # ... and the longest-unchecked get their third
+
+    def test_failed_answers_come_first_and_new_pages_share_what_is_left(self):
+        # The same site since 30 Nov 2026: 2,102 pages wrongly recorded as 404 are read again before anything else.
+        new = [self.page(f"new-{i:02d}") for i in range(10)]
+        wrong = [self.page(f"wrong-{i}", 2 + i, 404) for i in range(3)]
+        stale = [self.page(f"stale-{i}", 8 + i, 200) for i in range(5)]
+        with patch.object(config, "AUDIT_MAX_PER_SITE", 6), patch.object(config, "AUDIT_SITE_MAX", {}):
+            got = self.due()
+        self.assertEqual(got, [wrong[2], wrong[1], wrong[0], new[0], new[1], stale[4]])
 
     def test_re_reads_take_the_whole_run_when_little_is_new(self):
         new = [self.page("new")]
