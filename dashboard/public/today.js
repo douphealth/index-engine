@@ -62,7 +62,7 @@ const TodayModel = {
       { key: "links", value: show(n((t.links || {}).applied) || 0), label: "Links added", sub: "", href: "#/links" },
       { key: "cleanups", value: show(n((t.cleanups || {}).applied) || 0), label: "Cleanups applied", sub: prunes ? `and ${prunes.toLocaleString("en-US")} ${prunes === 1 ? "page" : "pages"} pruned` : "", href: "#/cleanups" },
       { key: "indexed", value: delta === null ? "–" : `${delta > 0 ? "+" : delta < 0 ? "−" : ""}${Math.abs(delta).toLocaleString("en-US")}`,
-        label: "Newly indexed", sub: "", title: "Net change in pages Google reports as indexed", tone: delta > 0 ? "good" : delta < 0 ? "bad" : "", href: "#/overview" },
+        label: "Indexed, net change", sub: "", title: "Net change in pages Google reports as indexed", tone: delta > 0 ? "good" : delta < 0 ? "bad" : "", href: "#/overview" },
       { key: "runs", value: show(n((t.runs || {}).ok) || 0), label: "Runs ok", sub: failedRuns ? `${failedRuns} failed` : "", tone: "", subTone: failedRuns ? "bad" : "", href: "#/runs" },
     ];
   },

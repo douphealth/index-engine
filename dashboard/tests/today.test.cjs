@@ -233,7 +233,7 @@ if (require.main === module) {
     assert.equal(day.source, "state");
     const tiles = M.tiles(day, { pending_retries: { google_inspections: 12 } });
     assert.deepEqual(tiles.map((x) => [x.label, x.value]), [["Submitted", "43"], ["Inspected by Google", "–"], ["Links added", "2"],
-      ["Cleanups applied", "0"], ["Newly indexed", "+6"], ["Runs ok", "1"]]);
+      ["Cleanups applied", "0"], ["Indexed, net change", "+6"], ["Runs ok", "1"]]);
     assert.equal(tiles[1].sub, "12 waiting for retry");
     assert.equal(tiles[3].sub, "and 1 page pruned");
     assert.ok(tiles.every((x) => x.href.startsWith("#/")), "each number opens its detail");
