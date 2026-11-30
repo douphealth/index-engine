@@ -53,6 +53,17 @@ test("run_hidden is on when never set, so the PC's engine (which reads `run_hidd
   } finally { db.sql.close(); }
 });
 
+test("run_hidden_at says when the owner last saved run_hidden, so off-and-on between two ticks still retries (review PC-3)", async () => {
+  const db = database();
+  try {
+    assert.equal("run_hidden_at" in (await state(db)).settings, false, "never saved: no time");
+    setting(db, "run_hidden", false, "2026-12-01T09:00:00Z");
+    setting(db, "run_hidden", true, "2026-12-01T09:01:00Z");
+    const s = (await state(db)).settings;
+    assert.deepEqual([s.run_hidden, s.run_hidden_at], [true, "2026-12-01T09:01:00Z"]);
+  } finally { db.sql.close(); }
+});
+
 test("the heartbeat records a valid engine version and drops anything else; busy is null", async () => {
   const db = database();
   try {

@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import indexengine as ie
@@ -335,6 +336,42 @@ class HiddenByDefault(TickSandbox):
         with patch.object(ie.power, "sync_task_action") as sync, patch.object(ie.power, "note_tick"):
             self.tick("--no-dashboard")
         self.assertIs(sync.call_args[0][1], True)
+
+    def switch_tick(self, refuse):
+        """An idle tick under python.exe that switches the task (a fake runner: no PowerShell, no real task)."""
+        for name in ("python.exe", "pythonw.exe"):
+            (self.tmp / name).write_text("", encoding="utf-8")
+
+        def runner(argv, **kw):
+            if str(argv[0]).endswith("pythonw.exe"):
+                exec(argv[2])                                       # the start test writes its marker
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            if refuse:
+                return SimpleNamespace(returncode=1, stdout="", stderr="Set-ScheduledTask : Access is denied.")
+            return SimpleNamespace(returncode=0, stdout="set\r\n", stderr="")
+        real = ie.power.sync_task_action
+        with patch.object(ie.power, "sync_task_action",
+                          lambda db, enabled, **kw: real(db, enabled, runner=runner, live=True, platform="win32",
+                                                         exe=self.tmp / "python.exe", **kw)), \
+                patch.object(ie.power, "log", lambda *a, **k: None):
+            self.tick()
+        return self.ticks_log()
+
+    def test_the_switch_to_pythonw_is_kept_in_the_ticks_log(self):
+        """Review of 30 Nov 2026 (PC-2): the switching tick runs under python.exe before any log file is open, and what
+        it did reached only the console window."""
+        self.assertIn("\n    [power] the task 'Index Engine' now runs pythonw.exe", self.switch_tick(refuse=False))
+
+    def test_a_refused_switch_is_kept_in_the_ticks_log_with_the_reason(self):
+        text = self.switch_tick(refuse=True)
+        self.assertIn("\n    [power] pythonw.exe passed its start test, but the task 'Index Engine' could not be pointed at "
+                      "it: Set-ScheduledTask : Access is denied.", text)
+
+    def test_the_owners_last_save_of_the_setting_reaches_the_task_switch(self):
+        self.dash._state["settings"] = {"run_hidden": True, "run_hidden_at": "2026-12-01T09:01:00Z"}
+        with patch.object(ie.power, "sync_task_action") as sync, patch.object(ie.power, "note_tick"):
+            self.tick()
+        self.assertEqual(sync.call_args.kwargs["asked_at"], "2026-12-01T09:01:00Z")
 
 
 class BingTrickleNote(TickSandbox):

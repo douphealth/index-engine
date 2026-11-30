@@ -190,6 +190,60 @@ class TaskAction(unittest.TestCase):
         self.assertEqual(len(r.canaries), 2)
         self.assertIsNone(self.meta().get("task_action_failed_at"))
 
+    def test_a_refused_task_change_after_a_good_start_test_is_kept_apart(self):
+        """Review of 30 Nov 2026 (PC-1): the canary passed, Set-ScheduledTask said 'Access is denied', and the doctor's PC
+        row said pythonw.exe had failed its start test."""
+        from engine import doctor
+
+        class Denied(TaskRunner):
+            def __call__(self, argv, **kw):
+                got = super().__call__(argv, **kw)
+                if str(argv[0]).endswith("pythonw.exe"):
+                    return got
+                return SimpleNamespace(returncode=1, stdout="", stderr="Set-ScheduledTask : Access is denied.\r\nAt line:1 char:262")
+        said = []
+        self.assertIsNone(power.sync_task_action(self.db, True, runner=Denied(), platform="win32", live=True, exe=self.python,
+                                                 note=said))
+        meta = self.meta()
+        self.assertIsNone(meta.get("task_action_failed_at"))
+        self.assertEqual(meta["task_action_set_failed"]["why"], "Set-ScheduledTask : Access is denied. At line:1 char:262")
+        self.assertEqual(said, ["[power] pythonw.exe passed its start test, but the task 'Index Engine' could not be pointed "
+                                "at it: Set-ScheduledTask : Access is denied. At line:1 char:262. It keeps python.exe; tried "
+                                "again in an hour"])
+        fix = doctor.hidden_fix({"__engine__": meta})
+        self.assertIn("passed its start test", fix)
+        self.assertIn("Access is denied", fix)
+        self.assertNotIn("failed its start test", fix)
+        r = TaskRunner()
+        self.assertIsNone(self.sync(True, r), "tried again in an hour, not on the next tick")
+        self.assertEqual((r.canaries, r.ps), ([], []))
+        two_hours_ago = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=2)).isoformat()
+        store.set_meta(self.db, "__engine__", task_action_set_failed={"at": two_hours_ago, "why": "x"})
+        self.assertEqual(self.sync(True, r), "pythonw.exe")
+        self.assertIsNone(self.meta().get("task_action_set_failed"))
+
+    def test_off_and_on_between_two_ticks_retries_after_a_revert(self):
+        """Review of 30 Nov 2026 (PC-3): after the switch back, the owner unticks, saves, ticks and saves within one
+        10-minute tick interval; every tick sees only 'on'. The dashboard now sends when run_hidden was last saved."""
+        r = TaskRunner()
+        self.sync(True, r)
+        old = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=5)).isoformat()
+        store.set_meta(self.db, "__engine__", last_pythonw_tick_at=old, task_action_at=old)
+        heal = dict(runner=r, platform="win32", live=True)
+        self.assertEqual(power.note_tick(self.db, True, exe=self.python, wait_s=0, **heal), "reverted")
+        before = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=3)).isoformat()
+        sync = lambda asked: power.sync_task_action(self.db, True, exe=self.python, asked_at=asked, **heal)  # noqa: E731
+        self.assertIsNone(sync(None), "an engine with an older dashboard: as before")
+        self.assertIsNone(sync(before), "a save from before the switch back is not a retry")
+        self.assertEqual(self.meta()["task_action"], "python.exe")
+        said = []
+        just_now = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=1)).isoformat()
+        self.assertEqual(power.sync_task_action(self.db, True, exe=self.python, asked_at=just_now, note=said, **heal),
+                         "pythonw.exe")
+        self.assertIsNone(self.meta().get("task_reverted_at"))
+        self.assertTrue(said[0].startswith("[power] 'Run without a console window' was saved again at "), said)
+        self.assertIn("now runs pythonw.exe", said[-1])
+
     def test_turning_it_off_and_on_retries_a_failed_switch_at_once(self):
         r = TaskRunner(canary_ok=False)
         with patch.object(power, "CANARY_S", 0.3):

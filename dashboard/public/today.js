@@ -344,14 +344,14 @@ const TodayUI = (() => {
           paused ? "Resume" : "Pause all changes")));
   }
 
-  /** "Worth a look": routine page changes the engine noticed (IndexGuide.isInfoAlert), folded, never counted. */
+  /** "Worth a look": routine page changes the engine noticed (IndexGuide.routineAlerts), folded, never counted. */
   function todayLook(cards) {
     const v = S.view.__today;
     return h("details", { class: "look", "data-section": "look", open: v.lookOpen || null, ontoggle: (e) => { v.lookOpen = e.currentTarget.open; } },
       h("summary", { class: "sec-head" }, h("h2", { text: "Worth a look" }), h("span", { class: "chip s-none", text: String(cards.length) }),
         h("span", { class: "muted small", text: "no decision needed" })),
       h("div", { class: "look-list" },
-        h("p", { class: "small muted", style: { margin: 0 }, text: "Pages with little search traffic that left Google, stopped being indexable or now redirect. " +
+        h("p", { class: "small muted", style: { margin: 0 }, text: "A few pages per site, each with little search traffic, that left Google or stopped being indexable. " +
           "Often planned, and Google often takes such pages back by itself. Acknowledge them on Alerts once seen." }),
         ...cards.map(todayCard)));
   }

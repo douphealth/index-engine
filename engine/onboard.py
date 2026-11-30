@@ -305,8 +305,13 @@ def _due(db, site, engine_name):
 
 
 def _record(db, site, engine_name, state, note):
+    """at: this attempt; since: when the site entered this state (kept while it stays in it), so the dashboard can tell
+    a 'waiting' that never ends (a zone Google never reads, retried every 6 hours) from one that just began. A record
+    from before 1 Dec 2026 has no since: its last attempt stands in for it."""
     meta = store.get_meta(db, site).get("onboarding") or {}
-    meta[engine_name] = {"state": state, "note": note, "at": now_iso()}
+    was, at = meta.get(engine_name) or {}, now_iso()
+    since = (was.get("since") or was.get("at") or at) if was.get("state") == state else at
+    meta[engine_name] = {"state": state, "note": note, "at": at, "since": since}
     store.set_meta(db, site, onboarding=meta)
 
 

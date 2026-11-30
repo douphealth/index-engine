@@ -36,13 +36,35 @@
     "engine_rolled_back", "engine_run_killed", "inspection_errors", "fresh_site_unreachable", "upload_incomplete",
     "engine_offline", "engine_task_reverted", "engine_update_blocked", "database_damaged", "autonomous_blocked_no_login"]);
   const isEventKind = (k) => EVENT_KINDS.has(k) || /^access_/.test(k || "");
-  // Routine changes on pages with little search traffic, which engine/alerts.py rates warn and groups per site and kind:
-  // pages that left Google, stopped being indexable or now redirect. They ask for no decision, so Today shows them under
-  // "Worth a look" and never counts them as needing the owner. The same kinds rated high (a page that earns clicks) stay
-  // urgent. On 30 Nov 2026 such groups were about a third of the cards under "Needs you". Text that shrank is not among them:
-  // the engine groups it whatever the page earns, and a page that lost its text can be a broken page.
-  const INFO_KINDS = new Set(["pages_dropped", "pages_blocked", "pages_redirected", "dropped_from_google", "became_blocked"]);
-  const isInfoAlert = (a) => Boolean(a) && a.severity === "warn" && INFO_KINDS.has(a.kind);
+  // Routine changes on pages with little search traffic, which engine/alerts.py and engine/audit.py rate warn (a page
+  // that earns clicks is rated high) and group per site and kind: pages that left Google or stopped being indexable.
+  // They ask for no decision, so Today shows them under "Worth a look" and never counts them as needing the owner. On
+  // 30 Nov 2026 such groups were about a third of the cards under "Needs you". The value is the family whose pages are
+  // counted together (see routineAlerts). Not among them: pages that now redirect (the engine groups a merge whatever
+  // the page earns, so a page with 1,000 clicks redirected by mistake is one of them) and text that shrank (grouped
+  // whatever the page earns, and a page that lost its text can be a broken page).
+  const INFO_KINDS = { pages_dropped: "dropped", dropped_from_google: "dropped", pages_blocked: "blocked", became_blocked: "blocked" };
+  // A site's routine alerts of one family that together hold this many pages are not routine: a theme or SEO plugin
+  // change that noindexes a site arrives as one warning per run (each run pushes its group), and the engine raises only
+  // a group that reaches 20 pages and 20% of the site's indexable pages to high (engine/audit.py _became_blocked).
+  const ROUTINE_MAX_PAGES = 20;
+  /** How many pages an alert is about: 1 for a page's own alert, else the count its grouped message starts with. */
+  const pagesIn = (a) => {
+    if (a.url) return 1;
+    const m = /^([\d,]+) pages?\b/.exec(String(a.message || ""));
+    return m ? Math.max(1, Number(m[1].replace(/,/g, "")) || 1) : 1;
+  };
+  /** The alerts of `alerts` (open ones) that Today folds under "Worth a look": warn-level routine changes (INFO_KINDS),
+      while a site's alerts of that family hold fewer than ROUTINE_MAX_PAGES pages together. A Set of the alert objects. */
+  function routineAlerts(alerts) {
+    const list = array(alerts).filter((a) => a && a.severity === "warn" && Object.prototype.hasOwnProperty.call(INFO_KINDS, a.kind));
+    const key = (a) => `${a.site || ""}|${INFO_KINDS[a.kind]}`;
+    const pages = new Map();
+    for (const a of list) pages.set(key(a), (pages.get(key(a)) || 0) + pagesIn(a));
+    return new Set(list.filter((a) => pages.get(key(a)) < ROUTINE_MAX_PAGES));
+  }
+  /** Is this open alert routine? `open`: every open alert (openAlerts), which the count per site and family needs. */
+  const isInfoAlert = (a, open) => Boolean(a) && routineAlerts(Array.isArray(open) ? (open.includes(a) ? open : [...open, a]) : [a]).has(a);
 
   /* ---------------------------------------------------------------- small helpers */
   const array = (v) => (Array.isArray(v) ? v : []);
@@ -474,6 +496,7 @@
       }
     }
     // Alert-derived items: one per site and kind, from per-event alerts only.
+    const routine = routineAlerts(c.alerts);
     for (const grp of groupAlerts(c.alerts.filter((a) => isEventKind(a.kind)))) {
       if (grp.kind === "engine_offline" && es.level === "bad") continue;
       if (grp.kind === "engine_run_killed" && (d.status === "stopped" || d.status === "failed")) continue;
@@ -489,7 +512,7 @@
         const text = ALERT_TEXT[g.kind] || ((m, s) => `${s ? `${s}: ` : ""}${g.kind.replace(/_/g, " ")}`);
         const [cta, href] = ALERT_GO[g.kind] || ["See alerts", (s) => (s ? siteHref("alerts", s) : "#/alerts")];
         const high = g.severity === "high";
-        const info = !high && g.alerts.every(isInfoAlert);       // routine page changes: after the technical work
+        const info = !high && g.alerts.every((a) => routine.has(a));     // routine page changes: after the technical work
         add({ key: `alert:${g.site}:${g.kind}${!high && highs.length ? ":warn" : ""}`, kind: "alert", alertKind: g.kind, tier: high ? 0 : 2,
           rank: high ? (ALERT_RANK[g.kind] ?? 5) : info ? 6 : 5, info, site: g.site || null, cta, href: href(g.site), ids: g.ids, count: n, severity: g.severity,
           title: text(n, g.site || "your sites"), why: `${g.alerts[0].message || ""}${n > 1 ? ` (and ${n - 1} more like it)` : ""}` });
@@ -667,7 +690,7 @@
       kind, undo that failed, prunes per site, cleanups that wait for the owner, the strict site, links waiting, today's
       Request-indexing list, warnings by site and kind, open fixes, setup actions, fixes that look resolved.
       Optional cards never count as "needs you": the request list, fixes that look resolved, setup that is optional or
-      in progress, and (look: true, shown under "Worth a look") warnings about routine page changes (isInfoAlert). */
+      in progress, and (look: true, shown under "Worth a look") warnings about routine page changes (routineAlerts). */
   function needsYou(summary, state, activity, now) {
     now = nowOf(now);
     const c = context(summary, state, now);
@@ -755,7 +778,10 @@
       card({ key: "setup", kind: "setup", severity: todo.length ? "warn" : "info", optional: !todo.length, actions,
         count: todo.length || extra.length,
         title: todo.length ? `Setup: ${plural(todo.length, "one-time action")}`
-          : extra.length === 1 ? `${extra[0].optional ? "Optional setup" : "Setup in progress"}: ${extra[0].short}` : `Optional setup: ${plural(extra.length, "action")}`,
+          : extra.length === 1 ? `${extra[0].optional ? "Optional setup" : "Setup in progress"}: ${extra[0].short}`
+            : extra.every((a) => a.optional) ? `Optional setup: ${plural(extra.length, "action")}`
+              : extra.every((a) => a.waiting) ? `Setup in progress: ${plural(extra.length, "action")}`
+                : `Setup: ${fmt(extra.length)} optional or in progress`,
         why: [...todo.map((a) => a.title), ...side].join(" · "),
         cta: { label: "Open checklist", href: "#/connections" } });
     }
@@ -787,21 +813,29 @@
       fix: "Upload <key>.txt, holding only the key, to each site's root; or turn IndexNow on in Rank Math or the official IndexNow plugin." },
   };
   const SETUP_STATUS = { failed: "failed", error: "failed", login_failed: "failed", waiting: "in progress" };
+  // Onboarding that has been 'waiting' this long is not going to finish by itself: a TXT record written to a Cloudflare
+  // zone Google never reads (pending, or not the domain's live DNS) is retried every 6 hours for ever.
+  const SETUP_STUCK_HOURS = 48;
   const trimmed = (v) => (typeof v === "string" ? v.trim() : "");
 
   /** The open setup, one entry per action: [{key, kind, label, title, short, fix, note, detail, count, sites: [{site,
-      status, detail, path}], optional, waiting, needed}], what needs the owner first. From the engine's own checklist
-      (summary.sites[].setup) where it is published, else from the sites missing a Search Console property or a Bing
-      site. A row may name its action (action) and whether it is optional (optional); an unknown kind is its own action.
-      An action whose every site is 'waiting' is in progress (onboarding does it) and, like an optional one, not needed. */
+      status, detail, path}], optional, waiting, stuck, needed}], what needs the owner first. From the engine's own
+      checklist (summary.sites[].setup) where it is published, else from the sites missing a Search Console property or a
+      Bing site. A row may name its action (action) and whether it is optional (optional); an unknown kind is its own
+      action. An action whose every site is 'waiting' is in progress (onboarding does it) and, like an optional one, not
+      needed, until a site has waited SETUP_STUCK_HOURS (the row's since, sent by the engine since 1 Dec 2026): it is
+      then 'waiting N days' and needed. */
   function setupActions(c) {
     const groups = new Map();
     const push = (site, r) => {
       const kind = trimmed(r.kind) || "other";
       const key = trimmed(r.action) || kind;
       if (!groups.has(key)) groups.set(key, { key, kind, rows: [] });
-      groups.get(key).rows.push({ site, status: SETUP_STATUS[r.status] || "missing", detail: trimmed(r.detail), fix: trimmed(r.fix), path: trimmed(r.path),
-        optional: typeof r.optional === "boolean" ? r.optional : null });
+      const since = r.status === "waiting" ? toMs(r.since) : NaN;
+      const hours = Number.isFinite(since) ? (c.now - since) / 3600000 : 0;
+      const stuck = hours >= SETUP_STUCK_HOURS;
+      groups.get(key).rows.push({ site, status: stuck ? `waiting ${plural(Math.floor(hours / 24), "day")}` : SETUP_STATUS[r.status] || "missing",
+        stuck, detail: trimmed(r.detail), fix: trimmed(r.fix), path: trimmed(r.path), optional: typeof r.optional === "boolean" ? r.optional : null });
     };
     for (const s of c.live) {
       if (Array.isArray(s.setup)) {
@@ -819,12 +853,14 @@
       const same = (k) => (rows.every((r) => r[k] && r[k] === rows[0][k]) ? rows[0][k] : "");
       const optional = rows.every((r) => (r.optional === null ? def.optional === true : r.optional));
       const waiting = !optional && rows.every((r) => r.status === "in progress");
+      const stuck = !optional && rows.some((r) => r.stuck);
       return { key, kind, label, count: n, sites: rows.map(({ site, status, detail, path }) => ({ site, status, detail, path })),
         title: (def.title || ((w) => `${label} for ${w}`))(where), short: `${label} on ${where}`,
         fix: same("fix") || def.fix || (rows.find((r) => r.fix) || {}).fix || "Check connections now, on Connections, gives the exact fix.",
-        detail: same("detail"), optional, waiting, needed: !optional && !waiting, order: def.order ?? 4,
+        detail: same("detail"), optional, waiting, stuck, needed: !optional && !waiting, order: def.order ?? 4,
         note: optional ? def.note || "Optional: the engine works without it." : waiting ? "The engine started this itself and finishes it on a later run."
-          : def.one && n > 1 ? `One change covers all ${n} sites.` : "" };
+          : stuck ? `The engine started this itself, but it has not finished in ${SETUP_STUCK_HOURS / 24} days: the reason is with each site.`
+            : def.one && n > 1 ? `One change covers all ${n} sites.` : "" };
     }).sort((a, b) => Number(b.needed) - Number(a.needed) || a.order - b.order || b.count - a.count || a.key.localeCompare(b.key))
       .map(({ order, ...a }) => a);
   }
@@ -910,7 +946,18 @@
     return { level: "ok", text: "All good. Nothing needs you.", short: `All good · ${es.short}`, detail: "" };
   }
 
-  /** Badge numbers: today = cards that need the owner; approvals = rows waiting in the approval queues. */
+  /** How the open alerts weigh: 'bad' with an urgent one, 'warn' with a warning that is not routine, 'none' when every
+      open alert is a routine page change (Today folds those under "Worth a look"), 'ok' with none open. */
+  function alertsTone(state) {
+    const open = openAlerts(state);
+    if (!open.length) return "ok";
+    if (open.some((a) => a.severity === "high")) return "bad";
+    const routine = routineAlerts(open);
+    return open.every((a) => routine.has(a)) ? "none" : "warn";
+  }
+
+  /** Badge numbers: today = cards that need the owner; approvals = rows waiting in the approval queues; alerts = every
+      open alert, and alertsTone how they weigh (the Alerts badge is soft when they are all routine). */
   function badges(summary, state, now, cards) {
     now = nowOf(now);
     cards = cards || needsYou(summary, state, null, now);
@@ -919,7 +966,8 @@
     const cleanups = array(c.state.cleanups).filter((x) => x.status === "proposed" && c.liveSet.has(x.site) && (c.strict(x.site) || !c.cleanAuto(x.site) || ownerOnly(x))).length;
     const links = array(c.state.links).filter((l) => l.status === "proposed" && c.liveSet.has(l.site) && (c.strict(l.site) || !c.linkAuto(l.site))).length;
     const undo = ["links", "cleanups", "prunes"].reduce((n, k) => n + array(c.state[k]).filter((x) => x.status === "undo_failed").length, 0);
-    return { today: cards.filter((x) => !x.optional).length, approvals: prunes + cleanups + links + undo, alerts: openAlerts(state).length };
+    return { today: cards.filter((x) => !x.optional).length, approvals: prunes + cleanups + links + undo, alerts: openAlerts(state).length,
+      alertsTone: alertsTone(state) };
   }
 
   /* ---------------------------------------------------------------- portfolio summary (Analytics and older views) */
@@ -1025,7 +1073,7 @@
   const publicApi = Object.freeze({
     BROKEN_SET, EXCLUDED_SET, KNOWN, NOT_INDEXED, STRICT_SITES, TIER,
     derive, engineStatus, dailyRunStatus, dataFreshness, openAlerts, groupAlerts, portfolioTotals, blockers,
-    priorities, needsYou, siteHealth, verdict, badges, pruneEvidence, ownerOnly, isInfoAlert,
+    priorities, needsYou, siteHealth, verdict, badges, pruneEvidence, ownerOnly, isInfoAlert, routineAlerts, alertsTone,
     openRequests: (summary, state, now) => openRequests(context(summary, state, now)),
     setupActions: (summary, state, now) => setupActions(context(summary, state, now)),
     fmt, plural, dur, clock: (iso, state, now) => clock(iso, tzOffset(state, nowOf(now))),

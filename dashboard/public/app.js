@@ -434,6 +434,9 @@ function renderChrome() {
   badge("b-today", b.today);
   badge("b-approvals", b.approvals);
   badge("b-alerts", b.alerts);
+  // Soft, not red, when every open alert is a routine page change that Today folds under "Worth a look".
+  const alertsBadge = document.getElementById("b-alerts");
+  if (alertsBadge) alertsBadge.classList.toggle("soft", b.alertsTone === "none");
   badge("b-links", c ? c.links_proposed : (S.st.links || []).filter((l) => l.status === "proposed").length);
   // Waiting prunes on live sites, as the Approvals hub and Today count them (a paused site's are not waiting on you).
   badge("b-prune", Array.isArray(S.st.prunes) ? S.st.prunes.filter((p) => p.status === "proposed" && !isPaused(p.site)).length
@@ -1724,8 +1727,10 @@ function viewAlerts(params) {
     g.alerts.push(a);
     if (a.severity === "high") g.severity = "high";
   }
-  // Urgent first, then warnings, then the routine page changes Today folds under "Worth a look" (IndexGuide.isInfoAlert).
-  for (const g of kinds.values()) g.info = g.alerts.every(IndexGuide.isInfoAlert);
+  // Urgent first, then warnings, then the routine page changes Today folds under "Worth a look" (IndexGuide.routineAlerts,
+  // counted over every open alert as Today counts them).
+  const routine = IndexGuide.routineAlerts(IndexGuide.openAlerts(S.st));
+  for (const g of kinds.values()) g.info = g.alerts.every((a) => routine.has(a));
   const rank = (g) => (g.severity === "high" ? 0 : g.info ? 2 : 1);
   const groups = [...kinds.values()].sort((a, b) => rank(a) - rank(b) || b.alerts.length - a.alerts.length);
   const alertRow = (a) => {
@@ -1779,8 +1784,10 @@ function viewAlerts(params) {
   const cleared = all.filter((a) => a.resolved_at && (!site || a.site === site));
   const acked = all.filter((a) => Number(a.acked) && !a.resolved_at && (a.severity === "high" || a.severity === "warn") && (!site || a.site === site));
   const sitesWith = [...new Set(IndexGuide.openAlerts(S.st).map((a) => a.site).filter(Boolean))].sort();
+  // The chip's tone is the worst open alert's: routine page changes alone are not red while Today says all is good.
+  const tone = { bad: "s-bad", warn: "s-warn", none: "s-none", ok: "s-ok" }[IndexGuide.alertsTone(S.st)];
   return h("div", { class: "stack" },
-    pageHead("Alerts", h("span", { class: `chip ${total ? "s-bad" : "s-ok"}`, "data-count": String(total), text: total ? `${fmt(total)} open` : "None open" }),
+    pageHead("Alerts", h("span", { class: `chip ${tone}`, "data-count": String(total), text: total ? `${fmt(total)} open` : "None open" }),
       sitesWith.length > 1 || site ? h("select", { "aria-label": "Website", onchange: (e) => { location.hash = e.target.value ? `#/alerts?site=${site_(e.target.value)}` : "#/alerts"; } },
         h("option", { value: "", text: "All websites" }), ...[...new Set([...sitesWith, ...(site ? [site] : [])])].map((s) => h("option", { value: s, selected: s === site, text: s }))) : null),
     site ? h("div", { class: "row small" }, h("span", { text: `Showing ${site}: ${plural(open.length, "open alert")}` }), h("a", { href: "#/alerts", text: "show every site" })) : null,
@@ -2207,12 +2214,13 @@ function setupCard() {
   const sentence = (t) => (/[.!?]$/.test(t) ? t : `${t}.`);
   const cap = (t) => t.charAt(0).toUpperCase() + t.slice(1);
   const sitesOf = (a) => {
-    // One line when the sites differ in nothing but their name; else one line per site with its own state.
-    if (a.sites.every((r) => !r.path && r.status === a.sites[0].status && (a.detail || !a.needed || !r.detail))) {
+    // One line when the sites differ in nothing but their name; else one line per site with its own state. Each site's
+    // reason shows unless the action is optional: onboarding in progress says what it waits for (review of 30 Nov 2026).
+    if (a.sites.every((r) => !r.path && r.status === a.sites[0].status && (a.detail || a.optional || !r.detail))) {
       return h("div", { class: "small muted" }, h("b", { text: `${cap(a.sites[0].status)} on: ` }), a.sites.map((r) => r.site).join(", "));
     }
     return h("ul", { class: "plain small" }, ...a.sites.map((r) => h("li", { class: "muted" }, h("b", { text: `${r.site}: ` }), r.status +
-      (a.needed && !a.detail && r.detail ? `. ${r.detail}` : "") + (r.path ? ` (${r.path})` : ""))));
+      (!a.optional && !a.detail && r.detail ? `. ${r.detail}` : "") + (r.path ? ` (${r.path})` : ""))));
   };
   return h("div", { class: "card stack", id: "setup" },
     h("h2", { text: `Setup checklist: ${[needed ? plural(needed, "action") : "nothing required", optional ? `${fmt(optional)} optional` : "",
@@ -2222,7 +2230,7 @@ function setupCard() {
       h("div", { class: "row small" }, h("b", { text: a.title }),
         h("span", { class: `chip ${a.needed ? "s-warn" : "s-none"}`, text: a.needed ? plural(a.count, "site") : a.optional ? "optional" : "in progress" })),
       a.note ? h("div", { class: "small muted", text: a.note }) : null,
-      a.detail && a.needed ? h("div", { class: "small muted", text: `Why: ${sentence(a.detail)}` }) : null,
+      a.detail && !a.optional ? h("div", { class: "small muted", text: `Why: ${sentence(a.detail)}` }) : null,
       h("div", { class: "small", text: `How: ${a.fix}` }),
       sitesOf(a))));
 }

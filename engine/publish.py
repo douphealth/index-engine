@@ -43,7 +43,9 @@ def _access_gap(kind, meta, engine_name, service, fix):
     detail = (f"The engine lost its {service} access on {str(lost)[:10]}" if lost else
               f"Onboarding {state}: {onboarding.get('note')}" if state and onboarding.get("note") else
               f"The engine has no {service} access for this site")
-    return gap(kind, status, detail, fix)
+    # Since 1 Dec 2026 a 'waiting' row says since when: the dashboard counts one waiting for days as needing the owner.
+    since = onboarding.get("since") if status == "waiting" else None
+    return gap(kind, status, detail, fix, **({"since": since} if since else {}))
 
 
 def setup_gaps(site, meta):

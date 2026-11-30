@@ -83,6 +83,10 @@ PC_HIDDEN_NO_PYTHONW_FIX = ("There is no pythonw.exe next to the engine's python
                             "take effect: repair or reinstall Python from python.org, which installs both.")
 PC_HIDDEN_CANARY_FIX = ("pythonw.exe failed its start test at {at} (UTC), so the task keeps python.exe; the engine tries "
                         "again every hour while run_hidden is on.")
+# Since 1 Dec 2026 apart from the start test: Python is fine, Windows refused the change (PC-1 of the 30 Nov review).
+PC_HIDDEN_SET_FIX = ("pythonw.exe passed its start test, but Windows refused to point the task 'Index Engine' at it at "
+                     "{at} (UTC): {why}. Python is fine: the task must be one the user the engine runs as may change "
+                     "(Task Scheduler > Index Engine > Properties). The engine tries again every hour while run_hidden is on.")
 
 
 def hidden_fix(metas=None):
@@ -97,6 +101,10 @@ def hidden_fix(metas=None):
         return PC_HIDDEN_REVERTED_FIX.format(at=str(eng["task_reverted_at"])[:16].replace("T", " ") + " UTC")
     if eng.get("task_action_missing"):
         return PC_HIDDEN_NO_PYTHONW_FIX.format(where=eng["task_action_missing"])
+    refused = eng.get("task_action_set_failed")
+    if isinstance(refused, dict) and refused.get("at"):
+        return PC_HIDDEN_SET_FIX.format(at=str(refused["at"])[:16].replace("T", " "),
+                                        why=str(refused.get("why") or "no reason given").rstrip("."))
     if eng.get("task_action_failed_at"):
         return PC_HIDDEN_CANARY_FIX.format(at=str(eng["task_action_failed_at"])[:16].replace("T", " "))
     return PC_HIDDEN_FIX

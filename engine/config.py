@@ -92,6 +92,10 @@ AUDIT_SITE_MAX = {"tenderatlas.shop": 500}
 AUDIT_RECHECK_SHARE = 1 / 3     # of a capped run, kept for pages due a re-read when new pages alone would fill it
 AUDIT_RECHECK_BROKEN_DAYS = 1   # a page the sitemap lists but that answered 4xx is fetched again after this, not a week
 AUDIT_RECHECK_FAILED_MINUTES = 60   # no answer, 429, 5xx or a fetch error: read again after this (or the site's Retry-After)
+# A failed answer (as above, or a listed 4xx) goes ahead of other pages only while its run of such answers is younger
+# than this when it was read: the same failure read again on a later day is the page's own state (a deleted post the
+# sitemap still lists), and it is then read again among the ordinary re-reads.
+AUDIT_FAILED_FIRST_HOURS = 12
 # This many failed answers in a row (404, 410, 429, 5xx, no answer), after the site had answered normally in the same
 # run, stops that site's audit for the run: the site is failing, and more requests only add to it.
 AUDIT_STOP_AFTER = 12

@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import indexengine as ie
-from engine import config, store, util
+from engine import alerts, config, store, util
 
 
 class FakeDash:
@@ -89,13 +89,39 @@ class Sandbox(unittest.TestCase):
         return dict(self.db.execute("SELECT * FROM local_runs WHERE rowid=?", (rid,)).fetchone())
 
 
-def day_window():
-    """A local start time about 20 minutes ago, on today's date and early enough that start + 31 minutes is today too."""
-    now = dt.datetime.now().replace(second=0, microsecond=0)
-    start = now - dt.timedelta(minutes=20)
-    if start.date() != now.date():
-        start = now.replace(hour=0, minute=1)
-    return min(start, now.replace(hour=23, minute=20))
+def day_window(now=None):
+    """A local start time 1 to 4 hours ago, on the hour, between 01:00 and 22:00: start - 5 minutes (the daily time the
+    tests set) and start + 31 minutes (the retry) then fall on start's own date whatever the clock says, as daily_due
+    compares the times of one day. Until 1 Dec 2026 it was 20 minutes ago, moved to 00:01 after midnight: from 00:00 to
+    00:25 the daily time became 23:5x and the retry test failed, and the PC's self-update rejects a commit whose tests
+    fail (engine/update.py)."""
+    start = (now or dt.datetime.now()).replace(minute=0, second=0, microsecond=0) - dt.timedelta(hours=1)
+    while not 1 <= start.hour <= 22:
+        start -= dt.timedelta(hours=1)
+    return start
+
+
+def earlier_today(now=None):
+    """A local time earlier today (about 20 minutes ago, or midnight just after it): two dead daily runs started then
+    are 'two today' (indexengine._killed_severity)."""
+    now = (now or dt.datetime.now()).replace(microsecond=0)
+    return max(now - dt.timedelta(minutes=20), now.replace(hour=0, minute=0, second=0))
+
+
+class Clock(unittest.TestCase):
+    def test_the_test_windows_hold_at_any_time_of_day(self):
+        """The retry test failed from 00:00 to 00:25 local (1 Dec 2026): every minute of a day, DST days included."""
+        for day in (dt.datetime(2026, 12, 1), dt.datetime(2026, 3, 29), dt.datetime(2026, 10, 25)):
+            for minute in range(0, 1440):
+                now = day + dt.timedelta(minutes=minute, seconds=30)
+                start = day_window(now)
+                with self.subTest(now=now):
+                    self.assertTrue(dt.timedelta(hours=1) <= now - start <= dt.timedelta(hours=4, minutes=1))
+                    self.assertEqual((start - dt.timedelta(minutes=5)).date(), start.date())
+                    self.assertEqual((start + dt.timedelta(minutes=31)).date(), start.date())
+                    today = earlier_today(now)
+                    self.assertEqual(today.date(), now.date())
+                    self.assertLessEqual(today, now)
 
 
 class Reaper(Sandbox):
@@ -142,7 +168,7 @@ class Reaper(Sandbox):
         for trigger in ("schedule", "dashboard", "manual"):
             with self.subTest(trigger=trigger):
                 dead = self.row((now - dt.timedelta(hours=12)).isoformat(), dash_run_id=32)
-                ok = self.db.execute("INSERT INTO local_runs(started_at, finished_at, status, trigger) VALUES(?,?, 'ok', ?)",
+                ok = self.db.execute("INSERT INTO local_runs(started_at, finished_at, status, trigger, full) VALUES(?,?, 'ok', ?, 1)",
                                      ((now - dt.timedelta(hours=8)).isoformat(), (now - dt.timedelta(hours=7)).isoformat(),
                                       trigger)).lastrowid
                 self.db.commit()
@@ -161,6 +187,30 @@ class Reaper(Sandbox):
         with ie.RunLock():
             ie.reap_dead_runs(self.db, FakeDash())
         self.assertEqual([r["kind"] for r in self.db.execute("SELECT kind FROM alerts")], ["engine_run_killed"])
+
+    def test_only_a_run_of_every_site_and_stage_closes_a_dead_daily_runs_alert(self):
+        """Review of 30 Nov 2026: `run --site X --no-wp ... --no-submit` (trigger 'manual') closed the alert of a dead
+        daily run of all 22 sites, and would have kept the reaper from raising it."""
+        now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+        self.row((now - dt.timedelta(minutes=40)).isoformat(), dash_run_id=9)
+        with ie.RunLock():
+            ie.reap_dead_runs(self.db, FakeDash())
+        open_ = lambda: [r[0] for r in self.db.execute("SELECT kind FROM alerts WHERE resolved_at IS NULL")]  # noqa: E731
+        self.assertEqual(open_(), ["engine_run_killed"])
+        scoped = ["run", "--site", config.SITES[0], "--no-wp", "--skip-discover", "--skip-audit", "--no-submit", "--no-creds",
+                  "--no-links", "--inspect-max", "0", "--bing-check", "0", "--no-dashboard"]
+        with patch.object(ie, "pipeline", return_value=({}, {}, {}, None)):
+            for argv in (scoped, ["run", "--dry-run", "--no-dashboard"], ["run", "--site", config.SITES[0], "--no-dashboard"]):
+                ie.run(ie.build_parser().parse_args(argv))
+        self.assertEqual([tuple(r) for r in self.db.execute("SELECT trigger, status, full FROM local_runs WHERE status='ok'")],
+                         [("manual", "ok", 0)] * 3)
+        self.assertEqual(alerts.resolve_cleared(self.db), 0, "a scoped run proves nothing about the daily run")
+        self.assertEqual(open_(), ["engine_run_killed"])
+        with patch.object(ie, "pipeline", return_value=({}, {}, {}, None)):
+            ie.run(ie.build_parser().parse_args(["run", "--no-dashboard"]))
+        self.assertEqual(alerts.resolve_cleared(self.db), 1, "a run of every site and stage does")
+        # Paused submissions make every run measure only: such a run still counts as the whole job.
+        self.assertTrue(ie.full_scope(ie.build_parser().parse_args(["run", "--force-audit", "--inspect-max", "5"])))
 
     def test_a_live_run_holding_the_lock_is_left_alone(self):
         start = day_window()
@@ -190,7 +240,7 @@ class Reaper(Sandbox):
         self.assertFalse(ie.daily_due(self.db, "10:30", now.replace(hour=14)), "3 failures: give up for today")
 
     def test_a_second_dead_daily_run_today_is_urgent_and_legacy_rows_are_closed_quietly(self):
-        start = day_window()
+        start = earlier_today()
         self.row(start.astimezone(dt.timezone.utc).isoformat(), status="failed")
         self.row(start.astimezone(dt.timezone.utc).isoformat(), dash_run_id=5)
         old = self.row((dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=12)).isoformat(), dash_run_id=6)
@@ -202,7 +252,7 @@ class Reaper(Sandbox):
         self.assertEqual(self.status(old)["status"], "killed")
 
     def test_a_second_dead_daily_run_is_urgent_even_after_this_weeks_warning(self):
-        start = day_window()
+        start = earlier_today()
         self.row(start.astimezone(dt.timezone.utc).isoformat(), dash_run_id=1)
         with ie.RunLock():
             ie.reap_dead_runs(self.db, FakeDash())

@@ -16,7 +16,7 @@ export const onRequestGet = handle(async ({ request, env }) => {
   const { host, version, capabilities } = engineIdentity(request);
   const [, settings, urls, commands, links, cleanups, prunes] = await env.DB.batch([
     sweepStuckCommands(env),
-    env.DB.prepare("SELECT key, value FROM settings WHERE key NOT IN ('engine_health', 'notify_state')"),
+    env.DB.prepare("SELECT key, value, updated_at FROM settings WHERE key NOT IN ('engine_health', 'notify_state')"),
     env.DB.prepare("SELECT url, site, ignored, requested_at FROM url_state WHERE ignored = 1 OR requested_at IS NOT NULL"),
     env.DB.prepare("SELECT * FROM commands WHERE status = 'pending' ORDER BY id"),
     env.DB.prepare("SELECT id, site, source, target, anchor, status FROM link_proposals WHERE status IN ('approved', 'undo') ORDER BY updated_at"),
@@ -29,6 +29,11 @@ export const onRequestGet = handle(async ({ request, env }) => {
   ]);
   const s = {};
   for (const r of settings.results) s[r.key] = JSON.parse(r.value);
+  // When the owner last saved run_hidden (since 1 Dec 2026): after the engine switched the task back to a console window,
+  // turning the setting off and on retries the hidden mode even when both saves land between two ticks, which then
+  // only ever see 'on' (engine/power.py sync_task_action). Absent while the owner never saved it.
+  const hiddenRow = settings.results.find((r) => r.key === "run_hidden");
+  if (hiddenRow && hiddenRow.updated_at) s.run_hidden_at = hiddenRow.updated_at;
   // Link autopilot is on unless the owner switched it off. The effective value goes back in the settings, so an
   // engine that reads the setting directly (older versions) follows the same rule.
   // Autonomous mode (one switch in Settings) implies the link autopilot and adds the cleanup queue's proposals.

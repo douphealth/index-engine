@@ -288,6 +288,8 @@ def _ingest_site(db, site, items):
     holds = [hold for _, hold in failed if hold]
     if holds:
         audit.note_come_back(db, site, max(holds))      # the daily audit's failed re-reads wait for it as well
+    elif done:
+        audit.site_answers_again(db, site)              # answered without "come back later": that wait is over
     if not done:
         log(f"[fresh] {site}: no page answered; this site waits for the next tick")
         _note_failure(db, site)

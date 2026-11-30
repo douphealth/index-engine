@@ -269,8 +269,8 @@ class RunRecord:
 
     current = None
 
-    def __init__(self, db, dash, trigger, options=None):
-        self.db, self.dash, self.trigger, self.options = db, dash, trigger, options or {}
+    def __init__(self, db, dash, trigger, options=None, full=False):
+        self.db, self.dash, self.trigger, self.options, self.full = db, dash, trigger, options or {}, bool(full)
         self.run_id = self.local_id = self.started_at = self.stage = self.base = None
         self.db_path = _db_path(db)
         self.log_path = str(util.LOG_PATH) if util.LOG_PATH else None
@@ -281,8 +281,8 @@ class RunRecord:
         self.run_id = safe(self.dash.run_start, self.trigger, self.options, what="open run") if self.dash else None
         self.started_at = now_iso()
         self.local_id = self.db.execute(
-            "INSERT INTO local_runs(started_at, status, trigger, pid, dash_run_id, log_path) VALUES(?, 'running', ?, ?, ?, ?)",
-            (self.started_at, self.trigger, os.getpid(), self.run_id, self.log_path)).lastrowid
+            "INSERT INTO local_runs(started_at, status, trigger, pid, dash_run_id, log_path, full) VALUES(?, 'running', ?, ?, ?, ?, ?)",
+            (self.started_at, self.trigger, os.getpid(), self.run_id, self.log_path, int(self.full))).lastrowid
         self.db.commit()
         RunRecord.current = self
         if self.dash:
@@ -1214,6 +1214,14 @@ def upload(dash, db, results, intel, submitted, disabled, proposals=None, propos
     return run_summary, failed
 
 
+def full_scope(args):
+    """True when a run does the whole job on every enabled site (local_runs.full): no --site, --dry-run, --skip-*,
+    --no-submit, --no-creds, --no-wp, --no-google or --no-bing. Only such a run proves a dead daily run's problem over
+    (alerts.later_full_run_ok): since 1 Dec 2026, a one-site measuring run no longer closes that alert."""
+    return not any(getattr(args, k, None) for k in ("site", "dry_run", "skip_discover", "skip_audit", "no_submit",
+                                                     "no_creds", "no_wp", "no_google", "no_bing"))
+
+
 def run(args, dash=None, state=None, trigger="manual"):
     with RunLock():
         db = store.connect()
@@ -1234,6 +1242,7 @@ def run(args, dash=None, state=None, trigger="manual"):
                 else "no known site selected"
             log(f"No enabled sites to run ({why}); nothing was done.")
             raise Skipped(why)
+        full = full_scope(args)          # before the paused-submissions setting turns a full run into a measuring one
         if settings.get("submit_paused") and not args.no_submit:
             log("Submissions are paused in the dashboard settings: measuring only.")
             args.no_submit = True
@@ -1250,7 +1259,7 @@ def run(args, dash=None, state=None, trigger="manual"):
         log(f"Index Engine run ({trigger}) - {len(sites)} sites{' (dry run: nothing is submitted)' if args.dry_run else ''}"
             f"{' | dashboard connected' if dash else ''}")
 
-        with RunRecord(db, dash, trigger, options) as rec:
+        with RunRecord(db, dash, trigger, options, full=full) as rec:
             if dash and state and undo_allowed(args):
                 apply_links(db, dash, state, settings, args)
                 apply_cleanups(db, dash, state, settings, args)
@@ -1617,8 +1626,11 @@ def tick(args):
         for what, step in (("registering sites", lambda: register_sites(settings)),
                            ("the wake task", lambda: power.sync_wake_task(
                                db, settings.get("daily_run_time") or config.DAILY_RUN_TIME)),
-                           ("power.note_tick", lambda: power.note_tick(db, hidden)),
-                           ("power.sync_task_action", lambda: power.sync_task_action(db, hidden))):
+                           # What these two do goes under the tick's line in ticks-YYYYMMDD.txt (note.lines): the
+                           # switching tick runs under python.exe, before any log file is open.
+                           ("power.note_tick", lambda: power.note_tick(db, hidden, note=note.lines)),
+                           ("power.sync_task_action", lambda: power.sync_task_action(
+                               db, hidden, asked_at=settings.get("run_hidden_at"), note=note.lines))):
             try:
                 step()
             except Exception as e:

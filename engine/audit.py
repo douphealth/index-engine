@@ -204,6 +204,9 @@ def _noindex(meta_robots, x_robots):
 TRANSIENT_STATUS = (429, 500, 502, 503, 504)
 RETRY_WAIT_DEFAULT, RETRY_WAIT_MAX = 2.0, 10.0
 RETRY_HOLD = 300            # a Retry-After this long (seconds) is not waited out: the site's audit ends for this run
+# A longer Retry-After is taken as this (a day: the next daily run asks again). 'Retry-After: 1e12' had crashed every
+# audit and fresh tick (OverflowError), and a maintenance page's year would have held the site's failed pages a year.
+RETRY_AFTER_MAX = 86400
 
 
 def _is_challenge(r, body):
@@ -243,7 +246,7 @@ def asks_to_come_back_later(r, body):
     if r.status_code not in TRANSIENT_STATUS or _is_challenge(r, body):
         return 0
     asked = retry_after(r) or 0
-    return int(asked) if asked >= RETRY_HOLD else 0
+    return int(min(asked, RETRY_AFTER_MAX)) if asked >= RETRY_HOLD else 0
 
 
 def _fetch(url):
@@ -358,16 +361,55 @@ FAILED, NEW, AGAIN = 0, 1, 2       # due_rows priorities: a failed answer read a
 
 
 def note_come_back(db, site, seconds):
-    """Remember that the site answered "come back in `seconds`" (a Retry-After of RETRY_HOLD or more): due_rows does
-    not read its failed pages again before then (meta audit_back_at)."""
-    when = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=max(0, int(seconds or 0)))
+    """Remember that the site answered "come back in `seconds`" (a Retry-After of RETRY_HOLD or more, at most
+    RETRY_AFTER_MAX): due_rows does not read its failed pages again before then (meta audit_back_at). An audit that
+    reads the site to its end, or a fresh tick whose pages all answer, clears it (site_answers_again)."""
+    try:
+        wait = min(max(0.0, float(seconds or 0)), RETRY_AFTER_MAX)
+    except (TypeError, ValueError):
+        wait = 0.0
+    if wait != wait:                                    # NaN
+        wait = 0.0
+    when = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=int(wait))
     store.set_meta(db, site, audit_back_at=when.replace(microsecond=0).isoformat())
+
+
+def site_answers_again(db, site):
+    """The site answered normally again: its failed pages need not wait for an earlier Retry-After any longer."""
+    if store.get_meta(db, site).get("audit_back_at"):
+        store.set_meta(db, site, audit_back_at=None)
 
 
 def _failed_answer(status, error):
     """True when the stored answer was not the page's own: no answer, a 429, a 5xx, or a fetch error (a firewall
     challenge, a parse failure). Such a page is read again after AUDIT_RECHECK_FAILED_MINUTES."""
     return bool(error) or status is None or status == 429 or status >= 500
+
+
+def _failure_kind(status, error):
+    """'failed' (no answer of the page's own: _failed_answer), '4xx' (not found, gone, forbidden ...) or None."""
+    if _failed_answer(status, error):
+        return "failed"
+    return "4xx" if 400 <= status < 500 else None
+
+
+def _failed_since(db, rec):
+    """When the page's current run of failed answers of this kind began (audits.failed_since): this fetch's own time
+    when it is the first, the earlier start when the previous answer failed the same way, None when it answered."""
+    kind = _failure_kind(rec.get("status"), rec.get("error"))
+    if not kind:
+        return None
+    prev = db.execute("SELECT checked_at, status, error, failed_since FROM audits WHERE url=?", (rec["url"],)).fetchone()
+    if prev is None or _failure_kind(prev["status"], prev["error"]) != kind:
+        return rec.get("checked_at")
+    return prev["failed_since"] or prev["checked_at"]
+
+
+def _first_failure(failed_since, checked_at):
+    """True when the stored failed answer is the start of its run of failures, or was read within
+    AUDIT_FAILED_FIRST_HOURS of that start (a row from before 1 Dec 2026, without failed_since, counts as one)."""
+    since, read = parse_ts(failed_since), parse_ts(checked_at)
+    return not (since and read) or (read - since).total_seconds() < config.AUDIT_FAILED_FIRST_HOURS * 3600
 
 
 def due_rows(db, sites, force=False, max_per_site=None, held=None):
@@ -382,10 +424,15 @@ def due_rows(db, sites, force=False, max_per_site=None, held=None):
     (priority FAILED, oldest first), then never-fetched pages (NEW), then the longest unchecked (AGAIN). Until a failed
     answer is read again it shows as a current block: tenderatlas.shop's 1,296 404/503 answers of 25-26 Nov 2026 stayed
     "broken" on Today for five days while 2,500 newer pages of the site were read without one failure.
-    Of what the failed pages leave, a third (AUDIT_RECHECK_SHARE) is kept for the re-reads when new pages would fill
-    it: a site that publishes more new pages each day than one run takes would otherwise never have a stale page read
-    again. `held`, when given, receives {site: pages left for later runs}."""
-    rows = db.execute(f"""SELECT u.url, u.site, u.lastmod, u.in_sitemap, a.checked_at, a.lastmod_at_check, a.error, a.status
+    Since 1 Dec 2026 only a failure's first re-read goes first (_first_failure): a page that failed the same way again
+    on a later day is the page's own state, such as a deleted post the sitemap keeps listing, and is re-read among the
+    AGAIN pages. And the failed pages never take the share of the run (AUDIT_RECHECK_SHARE of it) that never-fetched
+    pages need: 1,100 listed 404s on a site with a cap of 500 had filled every run, and its new pages were never read.
+    Of what is left, a third (AUDIT_RECHECK_SHARE) is kept for the re-reads when new pages would fill it: a site that
+    publishes more new pages each day than one run takes would otherwise never have a stale page read again. `held`,
+    when given, receives {site: pages left for later runs}."""
+    rows = db.execute(f"""SELECT u.url, u.site, u.lastmod, u.in_sitemap, a.checked_at, a.lastmod_at_check, a.error, a.status,
+                                 a.failed_since
                           FROM urls u LEFT JOIN audits a ON a.url=u.url
                           WHERE (u.in_sitemap=1 OR u.in_wp=1) AND u.site IN ({','.join('?' * len(sites))})""",
                       list(sites)).fetchall()
@@ -405,7 +452,8 @@ def due_rows(db, sites, force=False, max_per_site=None, held=None):
         broken_listed = (r["in_sitemap"] and not failed and age is not None and status is not None
                          and 400 <= status < 500 and age >= config.AUDIT_RECHECK_BROKEN_DAYS)
         if force or failed or broken_listed or age is None or age > config.AUDIT_MAX_AGE_DAYS or changed:
-            prio = FAILED if (failed or broken_listed) else NEW if age is None else AGAIN
+            first = (failed or broken_listed) and _first_failure(r["failed_since"], r["checked_at"])
+            prio = FAILED if first else NEW if age is None else AGAIN
             per_site[r["site"]].append((prio, r["checked_at"] or "", r["url"], r["site"], r["lastmod"]))
     out = {}
     for site, items in per_site.items():
@@ -415,7 +463,7 @@ def due_rows(db, sites, force=False, max_per_site=None, held=None):
             if held is not None:
                 held[site] = len(items) - cap
             fail, new, again = ([x for x in items if x[0] == p] for p in (FAILED, NEW, AGAIN))
-            fail = fail[:cap]
+            fail = fail[:cap - min(len(new), int(cap * config.AUDIT_RECHECK_SHARE))]    # new pages keep their share
             room = cap - len(fail)
             n_again = min(len(again), max(int(room * config.AUDIT_RECHECK_SHARE), room - len(new)))
             items = fail + new[:room - n_again] + again[:n_again]
@@ -515,11 +563,32 @@ def _became_blocked(db, site, rec):
     why = _why_blocked(rec)
     why = why if not why.startswith(("redirecting to", "canonical pointing to")) else why.split(" to ")[0]
     alerts.add_to_group(db, site, "pages_blocked", "warn", rec["url"], why, BLOCKED_GROUP)
-    n = alerts.group_size(db, site, "pages_blocked")
+    n, earlier = _blocked_this_week(db, site)
     if n >= 20 and n >= SITEWIDE_SHARE * (_site_indexable(db, site) + n):
-        # So many at once looks site-wide (a theme or plugin switch), not a page-by-page cleanup.
-        db.execute("UPDATE alerts SET severity='high' WHERE site=? AND kind='pages_blocked' AND url IS NULL AND pushed=0"
-                   + alerts.open_only(db), (site,))
+        # So many looks site-wide (a theme or plugin switch), not a page-by-page cleanup. Counted over the week's open
+        # groups since 1 Dec 2026: each run pushes its group, and a noindex that reaches 7 pages a day in 7-day re-reads
+        # arrived as one warning a day (on Today, folded as routine) and none of them reached the share alone.
+        row = db.execute("SELECT id, data FROM alerts WHERE site=? AND kind='pages_blocked' AND url IS NULL AND pushed=0"
+                         + alerts.open_only(db) + " ORDER BY id DESC LIMIT 1", (site,)).fetchone()
+        if row:
+            data = json.loads(row["data"] or "{}")
+            message = BLOCKED_GROUP(data.get("items") or [], data.get("n") or 0)
+            if earlier:
+                message += (f" With the {earlier:,} reported in the last 7 days, {n:,} pages of this site stopped being "
+                            "indexable: that looks site-wide (a theme or SEO plugin change), not a page-by-page cleanup.")
+            db.execute("UPDATE alerts SET severity='high', message=? WHERE id=?", (message[:1000], row["id"]))
+
+
+def _blocked_this_week(db, site):
+    """(pages, of them in earlier groups): the pages the site's open pages_blocked groups of the last 7 days hold,
+    pushed or not, and how many of those are in groups the dashboard already has."""
+    n = earlier = 0
+    for r in db.execute("SELECT pushed, data FROM alerts WHERE site=? AND kind='pages_blocked' AND url IS NULL "
+                        "AND julianday('now') - julianday(at) < 7" + alerts.open_only(db), (site,)):
+        k = int((json.loads(r["data"] or "{}") or {}).get("n") or 0)
+        n += k
+        earlier += k if r["pushed"] else 0
+    return n, earlier
 
 
 def save(db, rec, lastmod):
@@ -527,6 +596,9 @@ def save(db, rec, lastmod):
     links = rec.pop("links", [])
     rec.pop("retried", None)
     rec["lastmod_at_check"] = lastmod
+    since = _failed_since(db, rec)
+    if since:                                   # INSERT OR REPLACE leaves a column it does not name NULL: an answer clears it
+        rec["failed_since"] = since
     cols = list(rec)
     db.execute(f"INSERT OR REPLACE INTO audits({','.join(cols)}) VALUES({','.join('?' * len(cols))})", [rec[c] for c in cols])
     db.execute("DELETE FROM links WHERE src=?", (rec["url"],))
@@ -698,4 +770,5 @@ def run(db, sites, force=False, max_per_site=None):
         # Read to its end without the breaker or a 'come back later': what closes a site_failing alert (alerts._site_check).
         if n and site not in away and not breaker[site].stopped:
             store.set_meta(db, site, last_clean_audit_at=clean_at)
+            site_answers_again(db, site)
     return away

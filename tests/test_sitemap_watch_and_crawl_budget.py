@@ -208,6 +208,75 @@ class DueRows(unittest.TestCase):
             got = self.due()
         self.assertEqual(got, [wrong[2], wrong[1], wrong[0], new[0], new[1], stale[4]])
 
+    def test_listed_404s_cannot_shut_out_never_fetched_pages(self):
+        # Review of 30 Nov 2026: as many listed 404s as the cap (deleted posts the sitemap keeps listing) filled the run,
+        # and a never-fetched page was not read at all; submission needs an audit that answered 200.
+        gone = [self.page(f"gone-{i}", 2, 404) for i in range(6)]
+        brand_new = self.page("brand-new")
+        with patch.object(config, "AUDIT_MAX_PER_SITE", 6), patch.object(config, "AUDIT_SITE_MAX", {}):
+            got = self.due()
+        self.assertEqual(len(got), 6)
+        self.assertEqual(got[-1], brand_new)
+        self.assertLessEqual(set(got[:5]), set(gone), "the failed pages still come first, in what new pages leave")
+
+    def save(self, url, status, checked_days):
+        """audit.save of a fetch `checked_days` ago (None: no answer); returns its checked_at."""
+        rec = {"url": url, "checked_at": iso(checked_days), "status": status, "final_url": url, "hops": 0,
+               "ctype": "text/html", "ms": 50, "noindex": 0, "noindex_src": None, "canonical": None,
+               "canonical_state": "self", "title": "t", "h1": "", "words": 400, "sketch": "[]", "out_links": 0,
+               "error": None if status else "ConnectTimeout", "trust": None, "links": [], "bytes": 1, "inline_b64": None,
+               "description": None, "jsonld": None, "jsonld_errors": None, "robots_google": 1, "robots_bing": 1}
+        audit.save(self.db, rec, None)
+        return rec["checked_at"]
+
+    def test_only_the_first_re_read_of_a_failure_goes_first(self):
+        """A failure answered again on a later day is the page's own state: it waits among the ordinary re-reads."""
+        deleted = self.page("deleted")                                   # 404 three days ago, and again two days ago
+        began = self.save(deleted, 404, 3)
+        self.save(deleted, 404, 2)
+        down = self.page("down")                                         # 503 three days ago, no answer 1.5 days ago
+        down_began = self.save(down, 503, 3)
+        self.save(down, None, 1.5)
+        outage = self.page("outage")                                     # fine, then 404 two days ago: the first one
+        self.save(outage, 200, 9)
+        outage_at = self.save(outage, 404, 2)
+        moved = self.page("moved")                                       # 503, then 404 a day later: a new kind
+        self.save(moved, 503, 3)
+        moved_at = self.save(moved, 404, 2)
+        retried = self.page("retried")                                   # 503 twice within the same morning
+        retried_began = self.save(retried, 503, 2.2)
+        self.save(retried, 503, 2)
+        since = {r["url"]: r["failed_since"] for r in self.db.execute("SELECT url, failed_since FROM audits")}
+        self.assertEqual(since, {deleted: began, down: down_began, outage: outage_at, moved: moved_at, retried: retried_began})
+        new = [self.page(f"new-{i}") for i in range(3)]
+        stale = self.page("stale", 20, 200)
+        prio = {u: p for p, u, _, _ in audit.due_rows(self.db, [SITE])[SITE]}
+        self.assertEqual(prio, {outage: audit.FAILED, moved: audit.FAILED, retried: audit.FAILED,
+                                **{u: audit.NEW for u in new}, deleted: audit.AGAIN, down: audit.AGAIN, stale: audit.AGAIN})
+        self.save(outage, 200, 0)
+        self.assertIsNone(self.db.execute("SELECT failed_since FROM audits WHERE url=?", (outage,)).fetchone()[0])
+
+    def test_deleted_pages_still_listed_never_starve_the_new_ones(self):
+        """Daily runs of a site with a cap of 6, 10 listed pages that answer 404 for good, and 2 new pages a day: every
+        new page is read on the day it appears (before 1 Dec 2026 the 404s took every run)."""
+        gone = {self.page(f"gone-{i:02d}") for i in range(10)}
+        for url in gone:
+            self.save(url, 404, 2)                                       # first seen as 404 two days ago
+        unread = []
+        with patch.object(config, "AUDIT_MAX_PER_SITE", 6), patch.object(config, "AUDIT_SITE_MAX", {}):
+            for day in range(8):
+                fresh = {self.page(f"new-{day}-{i}") for i in range(2)}
+                got = self.due()
+                for url in got:
+                    self.save(url, 404 if url in gone else 200, 0)
+                unread.append(len(fresh - set(got)))
+                # A day passes.
+                self.db.execute("UPDATE audits SET checked_at=strftime('%Y-%m-%dT%H:%M:%S+00:00', julianday(checked_at) - 1), "
+                                "failed_since=strftime('%Y-%m-%dT%H:%M:%S+00:00', julianday(failed_since) - 1)")
+        self.assertEqual(unread, [0] * 8)
+        never = self.db.execute("SELECT COUNT(*) FROM urls u LEFT JOIN audits a ON a.url=u.url WHERE a.url IS NULL").fetchone()[0]
+        self.assertEqual(never, 0)
+
     def test_re_reads_take_the_whole_run_when_little_is_new(self):
         new = [self.page("new")]
         old = [self.page(f"old-{i}", 10 + i) for i in range(8)]

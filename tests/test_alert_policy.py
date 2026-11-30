@@ -250,7 +250,10 @@ class StaleFailures(unittest.TestCase):
             held = {}
             got = [u for _, u, _, _ in audit.due_rows(self.db, [SITE], held=held)[SITE]]
         self.assertEqual(len(got), 50)
-        self.assertLessEqual(set(got), set(broken), "the oldest failed answers take the whole run")
+        # The oldest failed answers come first, but since 1 Dec 2026 never in the third of the run that never-fetched
+        # pages need: listed pages that answer 404 for good had filled every run and kept new pages from ever being read.
+        self.assertLessEqual(set(got[:34]), set(broken), "the oldest failed answers first")
+        self.assertEqual(got[34:], new[:16])
         self.assertEqual(held, {SITE: 110})
         with patch.object(config, "AUDIT_SITE_MAX", {SITE: 200}):
             got = [u for _, u, _, _ in audit.due_rows(self.db, [SITE])[SITE]]

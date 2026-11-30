@@ -165,6 +165,12 @@ MIGRATIONS = [
     # Inspections of this URL that failed in a row on the network or Google's server: the wait before the next try
     # grows with it (google.error_due), so a URL Google keeps answering with a 5xx does not cost quota every 30 min.
     "ALTER TABLE gsc ADD COLUMN error_count INT DEFAULT 0",
+    # When the page's current run of failed answers began (no answer, 429, 5xx, a fetch error; or a 4xx): audit.due_rows
+    # puts a failure first only on its first re-read, so deleted pages a sitemap keeps listing cannot fill every run.
+    "ALTER TABLE audits ADD COLUMN failed_since TEXT",
+    # 1 when the run did the whole job on every enabled site (indexengine.full_scope), 0 for a scoped or fresh one; NULL
+    # on rows from before 1 Dec 2026. Only a full run closes a dead daily run's alert (alerts.later_full_run_ok).
+    "ALTER TABLE local_runs ADD COLUMN full INT",
 ]
 
 

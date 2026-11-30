@@ -69,7 +69,12 @@ class FakeElement extends FakeNode {
   get classList() {
     const el = this, list = () => el.className.split(/\s+/).filter(Boolean);
     return { add: (...c) => { el.className = [...new Set([...list(), ...c])].join(" "); }, remove: (...c) => { el.className = list().filter((x) => !c.includes(x)).join(" "); },
-      contains: (c) => list().includes(c), toggle: (c) => { if (list().includes(c)) el.className = list().filter((x) => x !== c).join(" "); else el.className = [...list(), c].join(" "); } };
+      contains: (c) => list().includes(c),
+      toggle: (c, force) => {                     // like the DOM: with force, true adds and false removes
+        const on = force === undefined ? !list().includes(c) : Boolean(force);
+        el.className = on ? [...new Set([...list(), c])].join(" ") : list().filter((x) => x !== c).join(" ");
+        return on;
+      } };
   }
   all() { return this.children.flatMap((c) => [c, ...c.all()]); }
   querySelectorAll(sel) { return this.all().filter((el) => matches(el, sel)); }
@@ -688,25 +693,59 @@ test("Today on the 30 Nov night: routine page changes are folded under 'Worth a 
   const look = app().querySelector('details[data-section="look"]');
   assert.ok(look, "a 'Worth a look' section");
   assert.equal(look.open, false, "folded until opened");
-  assert.match(look.querySelector("summary").textContent, /^Worth a look10no decision needed$/);
+  assert.match(look.querySelector("summary").textContent, /^Worth a look9no decision needed$/);
+  assert.match(look.textContent, /each with little search traffic, that left Google or stopped being indexable/);
   const lookCards = look.querySelectorAll("article");
-  assert.equal(lookCards.length, 10);
-  assert.ok(lookCards.every((a) => /Pages (left Google|became blocked|now redirect) on /.test(a.textContent) && a.className.includes("s-info")));
+  assert.equal(lookCards.length, 9);
+  assert.ok(lookCards.every((a) => /Pages (left Google|became blocked) on /.test(a.textContent) && a.className.includes("s-info")));
   const needs = document.getElementById("needs-h").parentNode;
   assert.equal(needs.querySelector(".chip").textContent, String(need), "the Needs you count");
   assert.equal(document.getElementById("b-today").textContent, String(need), "the tab bar's Today badge");
   assert.equal(app().querySelector(".verdict-text").textContent, `${need} things need you.`);
   assert.equal(document.getElementById("status-chip").textContent, `${need} need you`, "the header chip");
   const section = needs.parentNode;
-  assert.ok(!section.children.filter((c) => c.tagName === "ARTICLE").some((a) => /Pages (left Google|became blocked|now redirect)/.test(a.textContent)));
+  assert.ok(!section.children.filter((c) => c.tagName === "ARTICLE").some((a) => /Pages (left Google|became blocked)/.test(a.textContent)));
+  // A redirect is grouped whatever the page earns: it still needs a look (Show all lists it).
+  await button("Show all").click(); await settle();
+  assert.ok(document.getElementById("needs-h").parentNode.parentNode.children.filter((c) => c.tagName === "ARTICLE")
+    .some((a) => /Pages now redirect on affiliatemarketingforsuccess\.com/.test(a.textContent)));
   assert.match(text(), /When you have a minute[\s\S]*Worth a look/, "after the optional cards");
   // Opening it stays open when the page is drawn again.
-  look.open = true;
-  await look.dispatch("toggle");
+  const folded = app().querySelector('details[data-section="look"]');
+  folded.open = true;
+  await folded.dispatch("toggle");
   await go("#/");
   assert.equal(app().querySelector('details[data-section="look"]').open, true);
-  // Activity > Alerts still holds all 12 open alerts.
+  // Activity > Alerts still holds all 12 open alerts, in red while some need the owner.
   assert.equal(document.getElementById("b-alerts").textContent, "12");
+  assert.ok(!document.getElementById("b-alerts").classList.contains("soft"));
+});
+
+test("Routine alerts alone: the Alerts chip and badge are calm while Today says all is good (review L3)", async () => {
+  await reload((summary, state) => {
+    nightData(summary, state);
+    state.alerts = state.alerts.filter((a) => ["pages_dropped", "pages_blocked"].includes(a.kind));
+    for (const s of summary.sites) s.setup = [];
+  });
+  await A.poll();
+  await go("#/");
+  const n = G.openAlerts(S.st).length;
+  assert.equal(n, 9);
+  assert.ok(!G.needsYou(S.summary, S.st, null, Date.now()).some((c) => c.kind === "alert" && !c.optional), "no alert needs the owner");
+  assert.equal(document.getElementById("b-alerts").textContent, String(n));
+  assert.ok(document.getElementById("b-alerts").classList.contains("soft"), "soft, not red");
+  await go("#/alerts");
+  const chip = app().querySelector("[data-count]");
+  assert.deepEqual([chip.textContent, chip.className], [`${n} open`, "chip s-none"]);
+  // One urgent alert makes them red again; a warning that is not routine makes the chip amber.
+  S.st.alerts.push({ id: 90, site: "frenchyfab.com", kind: "content_shrank", severity: "warn", acked: 0, at: "2026-11-30T20:00:00Z", message: "1,800 to 300 words." });
+  await go("#/alerts");
+  assert.equal(app().querySelector("[data-count]").className, "chip s-warn");
+  globalThis.renderChrome();
+  assert.ok(!document.getElementById("b-alerts").classList.contains("soft"));
+  S.st.alerts.push({ id: 91, site: "frenchyfab.com", kind: "became_blocked", severity: "high", acked: 0, at: "2026-11-30T20:00:00Z", message: "Earns clicks." });
+  await go("#/alerts");
+  assert.equal(app().querySelector("[data-count]").className, "chip s-bad");
 });
 
 test("Today's Setup card on the 30 Nov night: 2 one-time actions, one line each, IndexNow marked optional", async () => {
@@ -746,6 +785,30 @@ test("Connections on the 30 Nov night: 15 setup gaps are 3 actions, each with it
   assert.match(setup.querySelector('[data-setup="wp_login"]').textContent, /outdoormisting\.com\\credentials\.txt/);
 });
 
+test("Connections: onboarding in progress shows why each site waits, and one stuck for days is counted (review L1)", async () => {
+  const waiting = (detail, since) => ({ kind: "gsc_access", status: "waiting", detail, fix: "Add the service account.", ...(since ? { since } : {}) });
+  await reload((summary) => {
+    for (const s of summary.sites) s.setup = [];
+    summary.sites[0].setup = [waiting("Onboarding waiting: Google does not see the TXT record yet")];
+    summary.sites[1].setup = [waiting("Onboarding waiting: Cloudflare did not answer (Timeout)")];
+  });
+  await go("#/connections");
+  let block = app().querySelector('[data-setup="gsc_access"]');
+  assert.equal(block.getAttribute("data-needed"), "false");
+  assert.match(block.textContent, /gearuptofit\.com: in progress\. Onboarding waiting: Google does not see the TXT record yet/);
+  assert.match(block.textContent, /affiliatemarketingforsuccess\.com: in progress\. Onboarding waiting: Cloudflare did not answer/);
+  await reload((summary) => {
+    for (const s of summary.sites) s.setup = [];
+    summary.sites[0].setup = [waiting("Onboarding waiting: Google does not see the TXT record yet", new Date(Date.now() - 4 * 86400e3).toISOString())];
+  });
+  await go("#/connections");
+  block = app().querySelector('[data-setup="gsc_access"]');
+  assert.equal(block.getAttribute("data-needed"), "true");
+  assert.match(block.textContent, /Why: Onboarding waiting: Google does not see the TXT record yet\./);
+  assert.match(block.textContent, /Waiting 4 days on: gearuptofit\.com/);
+  assert.match(app().querySelector("#setup h2").textContent, /^Setup checklist: 1 action$/);
+});
+
 test("Settings: 'Run without a console window' is on when never set, and a save never writes that default", async () => {
   await reload();
   await go("#/settings");
@@ -773,8 +836,9 @@ test("Alerts on the 30 Nov night: the routine page changes say 'Worth a look' an
   assert.equal(app().querySelector("[data-count]").getAttribute("data-count"), "12");
   const cards = app().querySelectorAll("article[data-kind]");
   const kinds = cards.map((a) => a.getAttribute("data-kind"));
-  assert.deepEqual(kinds.slice(0, 2).sort(), ["engine_run_killed", "googlebot_missing"]);
-  assert.deepEqual(kinds.slice(2), ["pages_dropped", "pages_blocked", "pages_redirected"]);
-  for (const a of cards.slice(2)) assert.equal(a.querySelector(".qcard-head .chip").textContent, "Worth a look");
-  for (const a of cards.slice(0, 2)) assert.equal(a.querySelector(".qcard-head .chip").textContent, "Warning");
+  assert.deepEqual(kinds.slice(0, 3).sort(), ["engine_run_killed", "googlebot_missing", "pages_redirected"]);
+  assert.deepEqual(kinds.slice(3), ["pages_dropped", "pages_blocked"]);
+  for (const a of cards.slice(3)) assert.equal(a.querySelector(".qcard-head .chip").textContent, "Worth a look");
+  for (const a of cards.slice(0, 3)) assert.equal(a.querySelector(".qcard-head .chip").textContent, "Warning");
+  assert.equal(app().querySelector("[data-count]").className, "chip s-warn", "warnings that need a look: amber, not red");
 });

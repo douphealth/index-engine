@@ -115,6 +115,15 @@ class SetupGapTests(unittest.TestCase):
             self.assertEqual(set(r) - {'path'}, {'kind', 'status', 'detail', 'fix'})
             self.assertTrue(r['fix'] and r['detail'])
 
+    def test_a_waiting_onboarding_says_since_when(self):
+        meta = {'gsc_property': None, 'bing_site': 'https://w.com/',
+                'onboarding': {'google': {'state': 'waiting', 'note': 'Google does not see the TXT record yet',
+                                          'at': '2026-11-30T20:00:00+00:00', 'since': '2026-11-27T08:00:00+00:00'}}}
+        row = publish.setup_gaps('w.com', meta)[0]
+        self.assertEqual((row['kind'], row['status'], row['since']), ('gsc_access', 'waiting', '2026-11-27T08:00:00+00:00'))
+        meta['onboarding']['google']['state'] = 'missing'
+        self.assertNotIn('since', publish.setup_gaps('w.com', meta)[0])
+
     def test_a_wordpress_site_without_a_credentials_folder(self):
         s = self.summary_site('outdoormisting.com', {'gsc_property': 'sc-domain:outdoormisting.com',
                                                      'bing_site': 'https://outdoormisting.com/'}, folder=None)

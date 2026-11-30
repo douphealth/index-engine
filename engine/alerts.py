@@ -384,11 +384,19 @@ FULL_RUNS = {"schedule": "daily", "dashboard": "dashboard", "manual": "manual"} 
 REAP_WINDOW_MIN = 15        # the reaper closes a dead run's row, reports it to the dashboard, then raises the alert
 
 
+def full_run_sql(db):
+    """SQL for a local_runs row that did the whole job on every enabled site: local_runs.full=1 (indexengine.full_scope).
+    A row from before 1 Dec 2026 has no such mark and counts only when it was a daily run, which always does the whole
+    job: a one-site, measuring-only manual run had closed the alert of a daily run that died (review of 30 Nov 2026)."""
+    has = "full" in {r[1] for r in db.execute("PRAGMA table_info(local_runs)")}
+    return "(full=1 OR (full IS NULL AND trigger='schedule'))" if has else "trigger='schedule'"
+
+
 def later_full_run_ok(db, since):
-    """(started_at, trigger) of the first daily, dashboard or manual run that STARTED after `since` and finished ok, or
-    None. A fresh tick or a re-upload does not count."""
+    """(started_at, trigger) of the first daily, dashboard or manual run on every site and with every stage that
+    STARTED after `since` and finished ok, or None. A fresh tick, a re-upload or a scoped run does not count."""
     return db.execute(f"SELECT started_at, trigger FROM local_runs WHERE status='ok' AND trigger IN "
-                      f"({','.join('?' * len(FULL_RUNS))}) AND julianday(started_at) > julianday(?) "
+                      f"({','.join('?' * len(FULL_RUNS))}) AND {full_run_sql(db)} AND julianday(started_at) > julianday(?) "
                       "ORDER BY started_at LIMIT 1", (*FULL_RUNS, since)).fetchone()
 
 

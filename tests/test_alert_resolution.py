@@ -377,12 +377,25 @@ class SiteAlerts(unittest.TestCase):
 
     def test_a_run_that_started_before_the_killed_one_does_not_close_it(self):
         at = self.killed_case()
-        self.db.execute("INSERT INTO local_runs(started_at, finished_at, status, trigger) VALUES(?,?, 'ok', 'manual')",
+        self.db.execute("INSERT INTO local_runs(started_at, finished_at, status, trigger, full) VALUES(?,?, 'ok', 'manual', 1)",
                         (at(8, 0), at(8, 25)))
         self.assertEqual(alerts.resolve_cleared(self.db), 0)
-        self.db.execute("INSERT INTO local_runs(started_at, finished_at, status, trigger) VALUES(?,?, 'ok', 'dashboard')",
+        self.db.execute("INSERT INTO local_runs(started_at, finished_at, status, trigger, full) VALUES(?,?, 'ok', 'dashboard', 1)",
                         (at(9, 0), at(9, 20)))
         self.assertEqual(alerts.resolve_cleared(self.db), 1)
+
+    def test_a_scoped_run_does_not_close_a_dead_daily_runs_alert(self):
+        """Review of 30 Nov 2026: a one-site, measuring-only manual run closed it, although the daily run never finished."""
+        at = self.killed_case()
+        for trigger, full in (("manual", 0), ("dashboard", 0), ("manual", None), ("dashboard", None)):
+            self.db.execute("INSERT INTO local_runs(started_at, finished_at, status, trigger, full) VALUES(?,?, 'ok', ?, ?)",
+                            (at(9, 0), at(9, 20), trigger, full))
+        self.assertEqual(alerts.resolve_cleared(self.db), 0, "scoped runs, and manual or dashboard rows of unknown scope")
+        self.db.execute("INSERT INTO local_runs(started_at, finished_at, status, trigger, full) VALUES(?,?, 'ok', 'manual', 1)",
+                        (at(10, 0), at(10, 40)))
+        self.assertEqual(alerts.resolve_cleared(self.db), 1)
+        (reason,) = [r[0] for r in self.db.execute("SELECT resolved_reason FROM alerts WHERE kind='engine_run_killed'")]
+        self.assertTrue(reason.startswith(f"The manual run started {at(10, 0)[:16].replace('T', ' ')} UTC"), reason)
 
     def test_a_problem_that_comes_back_after_clearing_is_news_again(self):
         alerts.add(self.db, SITE, None, "site_unavailable", "high", "down")

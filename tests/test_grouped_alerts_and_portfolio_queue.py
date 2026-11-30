@@ -119,6 +119,29 @@ class GroupedAlerts(unittest.TestCase):
         audit.regressions(self.db, fetched(urls[19], noindex=1))
         self.assertEqual(group(self.db)[0]["severity"], "high", "20 of 50 pages at once looks like a theme or plugin switch")
 
+    def test_a_site_wide_noindex_spread_over_several_runs_is_raised_to_high(self):
+        """Review of 30 Nov 2026: every run pushes its group, so a noindex reaching 29 of 200 pages a day arrived as
+        warnings none of which reached the share alone; Today folds such warnings as routine."""
+        urls = [indexable_page(self.db, f"/p{i:03d}/") for i in range(200)]
+        severities = []
+        for day in range(2):
+            for u in urls[day * 29:(day + 1) * 29]:
+                audit.regressions(self.db, fetched(u, noindex=1))
+                self.db.execute("UPDATE audits SET noindex=1 WHERE url=?", (u,))
+            rows = group(self.db)
+            severities.append(rows[-1]["severity"])
+            self.db.execute("UPDATE alerts SET pushed=1")             # the run pushes its alerts
+        self.assertEqual(severities, ["warn", "high"], "58 of 200 pages in two days looks site-wide")
+        newest = group(self.db)[-1]
+        self.assertTrue(newest["message"].startswith("29 pages with little search traffic"), newest["message"])
+        self.assertIn("With the 29 reported in the last 7 days, 58 pages of this site stopped being indexable", newest["message"])
+        # Groups older than a week do not count: 25 more of the 142 pages still indexable stay a warning.
+        self.db.execute("UPDATE alerts SET at='2020-01-01T00:00:00+00:00'")
+        for u in urls[100:125]:
+            audit.regressions(self.db, fetched(u, noindex=1))
+            self.db.execute("UPDATE audits SET noindex=1 WHERE url=?", (u,))
+        self.assertEqual(group(self.db)[-1]["severity"], "warn")
+
     def test_twenty_pages_of_a_big_site_stay_a_warning(self):
         urls = [indexable_page(self.db, f"/p{i}/") for i in range(400)]
         for u in urls[:25]:

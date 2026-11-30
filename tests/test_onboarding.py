@@ -170,6 +170,22 @@ class Google(Base):
         self.assertEqual(got, {"new.shop": "sc-domain:new.shop"})
         self.assertEqual(len(self.cf.writes), 1, "the TXT record from the first run is reused")
 
+    def test_a_wait_keeps_the_time_it_began(self):
+        """Review of 30 Nov 2026: a zone Google never reads stays 'waiting', retried every 6 hours; 'since' says how long."""
+        with patch.object(onboard, "now_iso", return_value="2026-11-28T08:00:00+00:00"):
+            onboard._record(self.db, "new.shop", "google", "waiting", "Google does not see the TXT record yet")
+        with patch.object(onboard, "now_iso", return_value="2026-11-30T20:00:00+00:00"):
+            onboard._record(self.db, "new.shop", "google", "waiting", "Google does not see the TXT record yet")
+        self.assertEqual({k: self.state("new.shop", "google")[k] for k in ("at", "since")},
+                         {"at": "2026-11-30T20:00:00+00:00", "since": "2026-11-28T08:00:00+00:00"})
+        with patch.object(onboard, "now_iso", return_value="2026-12-01T02:00:00+00:00"):
+            onboard._record(self.db, "new.shop", "google", "failed", "HttpError 403")
+        self.assertEqual(self.state("new.shop", "google")["since"], "2026-12-01T02:00:00+00:00", "a new state starts again")
+        # A record from before 'since' existed: its last attempt stands in for it.
+        store.set_meta(self.db, "old.com", onboarding={"bing": {"state": "waiting", "note": "x", "at": "2026-11-29T10:00:00+00:00"}})
+        onboard._record(self.db, "old.com", "bing", "waiting", "x")
+        self.assertEqual(self.state("old.com", "bing")["since"], "2026-11-29T10:00:00+00:00")
+
     def test_a_site_already_reachable_or_done_is_left_alone(self):
         g = FakeGoogle()
         got, _ = onboard.run(self.db, ["new.shop"], sa={"x": 1}, props={"new.shop": "sc-domain:new.shop"}, g=g, dns=self.dns)

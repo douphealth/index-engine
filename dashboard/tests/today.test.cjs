@@ -261,12 +261,14 @@ if (require.main === module) {
     const cards = G.needsYou(summary, state, null, NOW30);
     const look = cards.filter((c) => c.look), need = cards.filter((c) => !c.optional);
     assert.deepEqual(look.map((c) => c.key).sort(), [
-      "alert:affiliatemarketingforsuccess.com:pages_blocked", "alert:affiliatemarketingforsuccess.com:pages_redirected",
+      "alert:affiliatemarketingforsuccess.com:pages_blocked",
       "alert:efficientgptprompts.com:pages_dropped", "alert:frenchyfab.com:pages_dropped", "alert:gearuptofit.com:pages_blocked",
       "alert:gearuptogrow.com:pages_dropped", "alert:micegoneguide.com:pages_blocked", "alert:micegoneguide.com:pages_dropped",
       "alert:mysticaldigits.com:pages_dropped", "alert:openclaw-skillshub.com:pages_dropped"]);
     assert.ok(look.every((c) => c.optional && c.severity === "info" && c.kind === "alert" && c.cta.href && c.secondary.href.startsWith("#/alerts")));
-    assert.ok(!need.some((c) => /Pages (left Google|became blocked|now redirect)/.test(c.title)));
+    assert.ok(!need.some((c) => /Pages (left Google|became blocked)/.test(c.title)));
+    // A redirect is grouped whatever the page earns (review M1): it stays a warning that needs a look.
+    assert.ok(need.some((c) => c.key === "alert:affiliatemarketingforsuccess.com:pages_redirected" && c.severity === "warn"));
     assert.ok(need.some((c) => c.key === "alert::engine_run_killed" && c.severity === "warn"), "a run that died is engine trouble: it needs you");
     const n = need.length;
     assert.equal(G.verdict(summary, state, NOW30, cards).text, `${n} things need you.`);
@@ -281,7 +283,40 @@ if (require.main === module) {
     assert.ok(again.some((c) => c.key === "alert:frenchyfab.com:became_blocked" && c.severity === "bad" && !c.optional));
     assert.ok(again.some((c) => c.key === "alert:frenchyfab.com:content_shrank" && c.severity === "warn" && !c.optional));
     assert.deepEqual([G.isInfoAlert({ kind: "pages_dropped", severity: "warn" }), G.isInfoAlert({ kind: "pages_dropped", severity: "high" }),
-      G.isInfoAlert({ kind: "content_shrank", severity: "warn" }), G.isInfoAlert(null)], [true, false, false, false]);
+      G.isInfoAlert({ kind: "content_shrank", severity: "warn" }), G.isInfoAlert({ kind: "pages_redirected", severity: "warn" }),
+      G.isInfoAlert(null)], [true, false, false, false, false]);
+  });
+
+  test("review M1: a page that earns clicks and starts redirecting is never folded as routine", () => {
+    const { summary, state } = night();
+    state.alerts = [{ id: 1, site: "example.test", kind: "pages_redirected", severity: "warn", acked: 0, resolved_at: null, url: null,
+      at: "2026-11-30T20:00:00Z", message: "1 page now redirect to another live page on the same site: /best-guide/ (to /category/guides/). " +
+        "That is how pages are merged: the target keeps their links and search value. Nothing to do if it was planned." }];
+    for (const s of summary.sites) s.setup = [];
+    const cards = G.needsYou(summary, state, null, NOW30);
+    const card = cards.find((c) => c.alertKind === "pages_redirected");
+    assert.deepEqual([card.optional, card.look, card.severity], [false, false, "warn"]);
+    assert.equal(G.alertsTone(state), "warn");
+  });
+
+  test("review M2: a site-wide noindex that arrives as one warning per run is not folded as routine", () => {
+    const { summary, state } = night();
+    const blocked = (id, n, at) => ({ id, site: "example.test", kind: "pages_blocked", severity: "warn", acked: 0, resolved_at: null, url: null, at,
+      message: `${n} page${n > 1 ? "s" : ""} with little search traffic (under 10 clicks) stopped being indexable (${n} noindex (meta)): /a/, /b/, /c/ and ${n - 3} more. ` +
+        "Usually a deliberate cleanup." });
+    const look = () => G.needsYou(summary, state, null, NOW30).filter((c) => c.alertKind === "pages_blocked").map((c) => [c.look, c.severity]);
+    state.alerts = [blocked(1, 13, "2026-11-28T09:00:00Z"), blocked(2, 4, "2026-11-29T09:00:00Z")];
+    assert.deepEqual(look(), [[true, "info"]], "17 pages over two runs: routine");
+    state.alerts.push(blocked(3, 3, "2026-11-30T09:00:00Z"));
+    assert.deepEqual(look(), [[false, "warn"]], "20 pages of one site in a week: it needs a look");
+    assert.equal(G.alertsTone(state), "warn");
+    // Day one of the review's case: 29 of 200 pages in one warning.
+    state.alerts = [blocked(1, 29, "2026-11-30T09:00:00Z")];
+    assert.deepEqual(look(), [[false, "warn"]]);
+    // Other sites' pages and other families do not add up.
+    state.alerts = [blocked(1, 13, "2026-11-30T09:00:00Z"), { ...blocked(2, 13, "2026-11-30T09:00:00Z"), site: "other.test" },
+      { ...blocked(3, 13, "2026-11-30T09:00:00Z"), kind: "pages_dropped" }];
+    assert.equal(G.routineAlerts(G.openAlerts(state)).size, 3);
   });
 
   test("30 Nov night: 15 setup gaps are 3 actions, one of them optional, and the Setup card counts 2", () => {
@@ -352,6 +387,34 @@ if (require.main === module) {
     assert.deepEqual(waiting.map((a) => [a.key, a.waiting, a.needed, a.note]), [["gsc_access", true, false, "The engine started this itself and finishes it on a later run."]]);
     const card = G.needsYou({ sites: [{ ...sites[1], setup: [sites[1].setup[1]] }] }, healthy(), null, NOW30).find((c) => c.kind === "setup");
     assert.deepEqual([card.title, card.optional], ["Setup in progress: Search Console access on b.com", true]);
+  });
+
+  test("review L1: onboarding that has waited for days needs the owner; one that just began does not", () => {
+    const waiting = (since) => ({ kind: "gsc_access", status: "waiting", detail: "Onboarding waiting: Google does not see the TXT record yet",
+      fix: "Add the service account.", ...(since ? { since } : {}) });
+    const run = (rows) => {
+      const sites = [site("brandnew.shop", 10, { INDEXED: 10 }, { setup: rows })];
+      return [G.setupActions({ sites }, healthy(), NOW30), G.needsYou({ sites }, healthy(), null, NOW30).find((c) => c.kind === "setup")];
+    };
+    let [[a], card] = run([waiting(iso(NOW30 - 6 * 60 * MIN))]);
+    assert.deepEqual([a.waiting, a.stuck, a.needed, card.optional], [true, false, false, true], "6 hours: in progress");
+    [[a], card] = run([waiting()]);
+    assert.deepEqual([a.waiting, a.needed], [true, false], "an engine from before 'since': in progress, as before");
+    [[a], card] = run([waiting(iso(NOW30 - 3 * 1440 * MIN))]);
+    assert.deepEqual([a.waiting, a.stuck, a.needed, a.sites[0].status], [false, true, true, "waiting 3 days"]);
+    assert.match(a.note, /has not finished in 2 days/);
+    assert.deepEqual([card.title, card.optional, card.severity], ["Setup: 1 one-time action", false, "warn"]);
+    assert.equal(G.badges({ sites: [site("brandnew.shop", 10, { INDEXED: 10 }, { setup: [waiting(iso(NOW30 - 3 * 1440 * MIN))] })] }, healthy(), NOW30).today, 1);
+  });
+
+  test("review L2: the Setup card's title says what its actions are", () => {
+    const row = (kind, status, extra = {}) => ({ kind, status, detail: `${kind} ${status}`, fix: "Do it.", ...extra });
+    const title = (rows) => G.needsYou({ sites: [site("brandnew.com", 10, { INDEXED: 10 }, { setup: rows })] }, healthy(), null, NOW30)
+      .find((c) => c.kind === "setup").title;
+    assert.equal(title([row("gsc_access", "waiting"), row("bing_access", "waiting")]), "Setup in progress: 2 actions");
+    assert.equal(title([row("indexnow_key", "missing"), row("other_key", "missing", { optional: true })]), "Optional setup: 2 actions");
+    assert.equal(title([row("gsc_access", "waiting"), row("indexnow_key", "missing")]), "Setup: 2 optional or in progress");
+    assert.equal(title([row("gsc_access", "waiting")]), "Setup in progress: Search Console access on brandnew.com");
   });
 
   test("What the engine did: rebuilt from the queues and runs when /api/activity is not there", () => {

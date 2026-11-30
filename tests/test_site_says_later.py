@@ -10,7 +10,7 @@ from email.utils import format_datetime
 from unittest.mock import patch
 
 import indexengine
-from engine import audit, config, store
+from engine import audit, config, fresh, store
 from test_audit_transient_retry import FakeResp, Rp
 
 SITE = "example.test"
@@ -157,6 +157,45 @@ class AuditLeavesTheSite(unittest.TestCase):
         store.set_meta(self.db, SITE, audit_back_at=old)                  # the time the site asked for has passed
         due = [u for _, u, _, _ in audit.due_rows(self.db, [SITE])[SITE]]
         self.assertEqual(due, [down, f"https://{SITE}/p001/"])
+
+    def test_an_absurd_retry_after_is_taken_as_a_day_and_crashes_nothing(self):
+        """Review of 30 Nov 2026: 'Retry-After: 1e12' raised OverflowError in note_come_back, which ended the whole daily
+        run for every site and every fresh tick; 'inf' did so before."""
+        body = b"<html></html>"
+        for raw in ("1e12", "inf", "31536000"):
+            self.assertEqual(audit.asks_to_come_back_later(FakeResp(503, headers={"Retry-After": raw}), body),
+                             audit.RETRY_AFTER_MAX, raw)
+        for seconds in (10 ** 12, float("inf"), float("nan"), -5, None, "x"):
+            audit.note_come_back(self.db, SITE, seconds)
+            back = dt.datetime.fromisoformat(store.get_meta(self.db, SITE)["audit_back_at"]) - dt.datetime.now(dt.timezone.utc)
+            self.assertLessEqual(back, dt.timedelta(seconds=audit.RETRY_AFTER_MAX), seconds)
+        away, fetched = self.run_audit({SITE: [200, ("hold", 10 ** 12)], "healthy.test": [200] * 3})
+        self.assertEqual((away, len(fetched["healthy.test"])), ({SITE: 10 ** 12}, 3), "the run goes on for every site")
+        changes = {SITE: [(f"https://{SITE}/a/", "page", iso(), None)]}
+        with patch.object(fresh, "_fetch", return_value=({"hold": 10 ** 12}, "asked to come back later")), \
+                patch.object(fresh, "_sleep", lambda s: None):
+            fresh.ingest(self.db, changes)                                # "Fetch failures never raise"
+        self.assertNotIn(SITE, changes)
+
+    def test_the_wait_ends_once_the_site_answers_again(self):
+        """A maintenance page's 'Retry-After: 31536000' had held the site's failed pages for a year after it recovered:
+        nothing cleared audit_back_at."""
+        down = f"https://{SITE}/was-503/"
+        self.db.execute("INSERT INTO urls(url, site, in_sitemap, in_wp) VALUES (?,?,1,0)", (down, SITE))
+        two_days = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=2)).isoformat(timespec="seconds")
+        self.db.execute("INSERT INTO audits(url, checked_at, status) VALUES (?,?,503)", (down, two_days))
+        audit.note_come_back(self.db, SITE, 31536000)
+        self.assertNotIn(down, [u for _, u, _, _ in audit.due_rows(self.db, [SITE]).get(SITE, [])])
+        self.run_audit({SITE: [200, 200]})                               # read to its end: the site answers again
+        self.assertIsNone(store.get_meta(self.db, SITE).get("audit_back_at"))
+        self.assertIn(down, [u for _, u, _, _ in audit.due_rows(self.db, [SITE]).get(SITE, [])])
+        # A fresh tick whose page answers ends the wait as well; one whose page says "come back later" starts it.
+        audit.note_come_back(self.db, SITE, 3600)
+        store.set_meta(self.db, SITE, robots="")
+        ok = page(f"https://{SITE}/new/", 200)
+        with patch.object(fresh, "_fetch", return_value=(ok, None)):
+            fresh.ingest(self.db, {SITE: [(ok["url"], "page", iso(), None)]})
+        self.assertIsNone(store.get_meta(self.db, SITE).get("audit_back_at"))
 
     def test_a_page_known_as_good_keeps_its_record(self):
         url = f"https://{SITE}/p000/"
