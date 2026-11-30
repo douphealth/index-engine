@@ -33,4 +33,17 @@ test("latest link action takes precedence over older request", () => { const v =
 test("inspection after action without PASS is explicitly unconfirmed", () => { const v = M.verification({ inspected_at: "2026-10-30T09:00:00Z", google_verdict: "NEUTRAL" }, { requested_at: "2026-10-29T08:00:00Z" }, NOW); assert.equal(v.key, "checked"); });
 test("empty data is supported", () => { const d = M.build(null, null, null, NOW); assert.equal(d.items.length, 0); });
 test("filter search and source group compose", () => { const { items } = build(fixture()); assert.equal(M.select(items, { group: "recovery", q: "missing" }).length, 1); assert.equal(M.select(items, { site: "two.example" }).length, 0); });
+test("counts what is worth acting on: broken pages, sitemap conflicts and owner decisions", () => {
+  const f = fixture();
+  const t = f.tables["one.example"];
+  t.cols.push("in_sitemap");
+  for (const r of t.rows) r.push(1);
+  t.rows[3][t.cols.length - 1] = 0;          // the noindex page is not in a sitemap: excluded on purpose, no conflict
+  t.rows.push(["https://one.example/copy", "CRAWLED_NOT_INDEXED", "copy", "NEAR_DUPLICATE", "2026-10-30T09:00:00Z", "2026-10-30T08:00:00Z", "NEUTRAL", "", 0, 0, "", 1]);
+  const { items } = build(f);
+  assert.deepEqual(M.counts(items), { broken: 2, conflicts: 2, decisions: 1, review: 5 });
+  assert.deepEqual(M.select(items, { focus: "broken" }).map((r) => r.bucket).sort(), ["BROKEN", "FETCH_FAILED"]);
+  assert.deepEqual(M.select(items, { focus: "decisions", mode: "all" }).map((r) => r.url), ["https://one.example/copy"]);
+});
+test("an old table without in_sitemap shows no conflicts rather than guessed ones", () => { assert.equal(M.counts(build(fixture()).items).conflicts, 0); });
 test("CSV neutralizes formula payloads and quotes untrusted text", () => { const csv = M.csv([{ title: '=HYPERLINK("evil")', url: "https://one.example/", reason: "+1+1", next: "Line\nTwo" }]); assert.match(csv, /'=HYPERLINK/); assert.match(csv, /'\+1\+1/); assert.match(csv, /""evil""/); });
