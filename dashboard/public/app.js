@@ -383,12 +383,11 @@ function siteNumbers(s) {
 function prunedUrls() {
   return new Set(((S.st && S.st.prunes) || []).filter((p) => ["proposed", "approved", "applied"].includes(p.status)).map((p) => p.url));
 }
+/** The request list: IndexGuide's one definition (Today's card, the Approvals hub and #/requests show the same
+    pages), read with this tab's latest marks (S.urlState is updated the moment a page is marked requested). */
 function openRequests() {
-  const pruned = prunedUrls();
-  return ((S.summary && S.summary.requests) || []).filter((r) => {
-    const u = S.urlState.get(r.url);
-    return !pruned.has(r.url) && !(u && (u.ignored || daysSince(u.requested_at) < REQUEUE_DAYS));
-  });
+  if (!S.summary) return [];
+  return IndexGuide.openRequests(S.summary, { ...(S.st || {}), url_state: [...(S.urlState || new Map()).values()] }, Date.now());
 }
 /** The engine's state in one rule for every page (IndexGuide): {cls, text, level, ...}. */
 function engineStatus() {
@@ -436,7 +435,9 @@ function renderChrome() {
   badge("b-approvals", b.approvals);
   badge("b-alerts", b.alerts);
   badge("b-links", c ? c.links_proposed : (S.st.links || []).filter((l) => l.status === "proposed").length);
-  badge("b-prune", c ? c.prunes_proposed : (S.st.prunes || []).filter((p) => p.status === "proposed").length);
+  // Waiting prunes on live sites, as the Approvals hub and Today count them (a paused site's are not waiting on you).
+  badge("b-prune", Array.isArray(S.st.prunes) ? S.st.prunes.filter((p) => p.status === "proposed" && !isPaused(p.site)).length
+    : c ? c.prunes_proposed : 0);
   badge("b-crawl", ((S.summary && S.summary.sites) || []).filter((x) => x.crawl && x.crawl.googlebot_7d &&
     crawlBad(x.crawl.status_7d) / x.crawl.googlebot_7d >= 0.1).length);
   const sel = document.getElementById("run-site");
@@ -510,7 +511,7 @@ const QUEUES = {
   link: { path: "/api/link", size: 100, key: "links", route: "links", one: "link", many: "links", cap: () => Number(setting("links_per_site_per_day", 5)) },
 };
 // Owner transitions, as the endpoints allow them (functions/api/{link,cleanup,prune}.js): from these statuses, to that one.
-const MOVE = { approve: [["proposed", "failed", "rejected"], "approved"], reject: [["proposed", "approved"], "rejected"],
+const MOVE = { approve: [["proposed", "failed"], "approved"], reject: [["proposed", "approved"], "rejected"],
   cancel: [["approved"], "proposed"], undo: [["applied", "undo_failed"], "undo"], reopen: [["rejected", "failed", "undone"], "proposed"] };
 const QUEUE_TABS = [["proposed", "Waiting", ["proposed"]], ["approved", "In progress", ["approved", "undo"]], ["applied", "Applied", ["applied"]],
   ["problems", "Needs a look", ["undo_failed", "failed"]], ["closed", "Closed", ["rejected", "undone"]]];
@@ -530,22 +531,34 @@ const pcNote = () => (engineStatus().cls === "bad" ? "your PC is off or asleep, 
 /** Send one owner decision for many rows, in slices. Rows that moved are updated here; anything unexpected reloads. */
 async function queueAct(kind, ids, action, btn, done) {
   const q = QUEUES[kind];
-  const list = ids.map(String);
+  // Only the rows that can still make this move as the latest poll shows them: a bulk button drawn a minute ago must
+  // not re-approve a page the owner kept on another device meanwhile (UI-2).
+  const now = new Map((S.st[q.key] || []).map((r) => [String(r.id), r.status]));
+  const list = ids.map(String).filter((id) => !now.has(id) || MOVE[action][0].includes(now.get(id)));
+  const many = (n) => plural(n, q.one, q.many);
+  if (!list.length) {
+    toast("Nothing changed: the list was out of date, so it has been refreshed.", 7000);
+    await loadAll().catch(() => {});
+    renderChrome();
+    render();
+    return 0;
+  }
   const label = btn ? btn.textContent : "";
   if (btn) { btn.disabled = true; btn.textContent = "Saving…"; }
   const rows = (S.st[q.key] || []).filter((r) => list.includes(String(r.id)) && MOVE[action][0].includes(r.status));
-  let changed = 0;
+  let changed = 0, failed = null;
   try {
     for (const part of chunks(list, q.size)) changed += Number((await api.post(q.path, { ids: part, action })).changed) || 0;
   } catch (e) {
     if (btn) { btn.disabled = false; btn.textContent = label; }
-    toast(`Not saved: ${e.message}${changed ? ` (${fmt(changed)} saved before that)` : ""}`, 7000);
-    if (!changed) return 0;
+    failed = e.message;
+    if (!changed) { toast(`Not saved: ${e.message}`, 7000); return 0; }
   }
-  if (changed && changed === rows.length) for (const r of rows) r.status = MOVE[action][1];
+  if (!failed && changed && changed === rows.length) for (const r of rows) r.status = MOVE[action][1];
   else await loadAll().catch(() => {});
-  const many = (n) => plural(n, q.one, q.many);
-  toast(!changed ? "Nothing changed: the list was out of date, so it has been refreshed."
+  // A slice that failed after others went through: say so, never with the success text (UI-6).
+  toast(failed ? `Saved ${fmt(changed)} of ${many(list.length)}; ${fmt(list.length - changed)} not saved (${failed}). Try again.`
+    : !changed ? "Nothing changed: the list was out of date, so it has been refreshed."
     : done ? done(changed) : action === "approve" ? `Approved ${many(changed)}. Your PC applies up to ${q.cap()} per site a day; ${pcNote()}.`
       : action === "undo" ? `Undo queued for ${many(changed)}: ${pcNote()}.` : action === "reject" ? `${kind === "prune" ? "Kept" : "Rejected"} ${many(changed)}.`
         : action === "cancel" ? `Back in the waiting list: ${many(changed)}.` : `Reopened ${many(changed)}.`, 8000);
@@ -581,17 +594,28 @@ function queueBar(kind, v, rows, allRows, opts = {}) {
   if (v.tab === "proposed" && shown.length) {
     // A site whose own rules ask for the owner's click on every change (gearuptofit) is never in a bulk approval.
     const strict = shown.filter((r) => isStrict(r.site));
-    const bulkable = shown.filter((r) => !isStrict(r.site));
+    // A paused site is left out too, as the Approvals hub, the badge and Today's sheet leave it out (UI-5).
+    const paused = shown.filter((r) => !isStrict(r.site) && isPaused(r.site));
+    const bulkable = shown.filter((r) => !isStrict(r.site) && !isPaused(r.site));
     const strictSites = [...new Set(strict.map((r) => r.site))].join(", ");
-    const approve = kind === "prune" && !v.site && bulkable.length > (typeof TodayModel === "object" ? TodayModel.BULK_LIMIT : 50) && typeof TodayUI === "object"
-      ? h("button", { class: "btn primary", type: "button", onclick: () => TodayUI.openPruneSheet("") }, `Approve all ${fmt(bulkable.length)}…`)
+    const pausedSites = [...new Set(paused.map((r) => r.site))].join(", ");
+    const useSheet = kind === "prune" && !v.site && bulkable.length > (typeof TodayModel === "object" ? TodayModel.BULK_LIMIT : 50) && typeof TodayUI === "object";
+    // The sheet counts what it will offer itself: label its button with the sheet's own total.
+    const sheetTotal = () => TodayModel.pruneSites(allRows, ((S.summary && S.summary.sites) || []).map((s) => s.site).filter((s) => !isPaused(s)), q.cap())
+      .reduce((n, r) => n + r.count, 0);
+    const approve = useSheet
+      ? h("button", { class: "btn primary", type: "button", onclick: () => TodayUI.openPruneSheet("") }, `Approve all ${fmt(sheetTotal())}…`)
       : bulk(`Approve all ${fmt(bulkable.length)}`, ids(bulkable), "approve", `Approve all ${many(bulkable.length)}${where}?\n\n` +
         `Your PC applies up to ${q.cap()} per site a day, with a backup and a check of the live page. Each one can be undone.` +
-        (strict.length ? `\n\nLeft out: ${many(strict.length)} on ${strictSites}, whose own rules ask for your click on each one.` : ""), "primary");
+        (strict.length ? `\n\nLeft out: ${many(strict.length)} on ${strictSites}, whose own rules ask for your click on each one.` : "") +
+        (paused.length ? `\n\nLeft out: ${many(paused.length)} on ${pausedSites}, paused in Settings.` : ""), "primary");
     actions = [approve, bulk(`${kind === "prune" ? "Keep" : "Reject"} all ${fmt(shown.length)}`, ids(shown), "reject",
       `${kind === "prune" ? "Keep" : "Reject"} all ${many(shown.length)}${where}? They leave the waiting list; Reopen brings one back.`)];
-    if (strict.length) note = h("div", { class: "small muted", text: `${strictSites}: its own rules ask for your click on every change, so its ${many(strict.length)} ` +
-      `${bulkable.length ? "are left out of Approve all; " : ""}approve them one at a time.` });
+    const notes = [strict.length ? `${strictSites}: its own rules ask for your click on every change, so its ${many(strict.length)} ` +
+      `${bulkable.length ? "are left out of Approve all; " : ""}approve them one at a time.` : null,
+    paused.length ? `${pausedSites}: paused in Settings, so its ${many(paused.length)} ${bulkable.length ? "are left out of Approve all; " : "wait; "}` +
+      "resume the site to approve them all, or approve them one at a time." : null].filter(Boolean);
+    if (notes.length) note = h("div", { class: "small muted", text: notes.join(" ") });
   } else if (v.tab === "applied") {
     const day = recent(1), week = recent(7);
     actions = [bulk(`Undo all 24 h (${fmt(day.length)})`, ids(day), "undo", undoText(day, "24 hours")),
@@ -1188,11 +1212,16 @@ function dataHealthLine(meta) {
 function sitePauseToggle(site) {
   const list = setting("writes_paused_sites", []) || [];
   const on = list.includes(site);
+  // The version this page was drawn from goes with the change: when another device paused or resumed a site since,
+  // the server answers 409 and the page reloads, instead of this list silently undoing that (UI-3).
+  const drawn = stamp("writes_paused_sites");
   const box = h("input", { type: "checkbox", name: "writes_paused_sites", checked: on, onchange: async (e) => {
     e.target.disabled = true;
-    const next = e.target.checked ? [...new Set([...list, site])] : list.filter((s) => s !== site);
+    const now = setting("writes_paused_sites", []) || [];
+    const next = e.target.checked ? [...new Set([...now, site])] : now.filter((s) => s !== site);
     const ok = await saveSettings({ writes_paused_sites: next }, e.target.checked
-      ? `Changes paused on ${site}. It is still measured and submitted; undo requests still run.` : `Changes on ${site} resume on your PC's next tick.`);
+      ? `Changes paused on ${site}. It is still measured and submitted; undo requests still run.` : `Changes on ${site} resume on your PC's next tick.`,
+    { writes_paused_sites: drawn });
     if (ok) render(); else e.target.disabled = false;
   } });
   return h("div", { class: `card stack ${on ? "note" : ""}`, style: { padding: "10px 14px" } },

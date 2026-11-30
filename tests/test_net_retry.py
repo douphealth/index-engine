@@ -4,6 +4,7 @@ Before: one 503 from GetCrawlStats or GetFeeds skipped that site's Bing data for
 GetUserSites connection failure dropped Bing for a fresh tick (25 Nov), and RemoteDisconnected cost the link autopilot
 two sites' post content (28 Nov). Writes are repeated only when they never reached the server, so nothing is sent twice."""
 import http.client
+import ssl
 import unittest
 from unittest.mock import patch
 
@@ -123,6 +124,96 @@ class Retrying(Base):
         self.assertEqual(util.retrying_write(lambda: s.post("u")).status_code, 503)
         self.assertEqual(len(s.calls), 1, "a 5xx answer to a write is not sent again")
 
+    def test_an_ssl_error_while_reading_the_answer_is_not_a_connect_failure(self):
+        """net-1: urllib3 wraps an SSL error from conn.getresponse() into the same SSLError a failed handshake gives;
+        the server has the request by then, so a write must not be sent again."""
+        def wrapped(inner):
+            return requests.exceptions.SSLError(urllib3.exceptions.MaxRetryError(
+                None, "/SubmitUrlBatch", reason=urllib3.exceptions.SSLError(inner)))
+        bad_record = wrapped(ssl.SSLError(1, "[SSL: DECRYPTION_FAILED_OR_BAD_RECORD_MAC] decryption failed (_ssl.c:2580)"))
+        self.assertFalse(util.connect_phase(bad_record))
+        self.assertTrue(util.is_transient(bad_record), "a read is still tried again")
+        s = Session(bad_record, Resp(200))
+        with self.assertRaises(requests.exceptions.SSLError):
+            util.retrying_write(lambda: s.post("u"))
+        self.assertEqual(len(s.calls), 1)
+        cert = wrapped(ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed"))
+        eof = wrapped(ssl.SSLEOFError(8, "[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol"))
+        self.assertTrue(util.connect_phase(cert) and util.connect_phase(eof), "handshake failures still count")
+
+    def test_a_server_that_breaks_tls_after_reading_a_post_gets_it_once(self):
+        """net-1, end to end: a local TLS server reads each full POST, then sends a record that cannot be decrypted."""
+        try:
+            pem_cert, pem_key = _self_signed()
+        except ImportError:
+            self.skipTest("cryptography is not installed")
+        import os
+        import socket
+        import tempfile
+        import threading
+        tmp = tempfile.mkdtemp(prefix="ie-tls-")
+        self.addCleanup(__import__("shutil").rmtree, tmp, True)
+        cert, key = os.path.join(tmp, "c.pem"), os.path.join(tmp, "k.pem")
+        with open(cert, "wb") as fh:
+            fh.write(pem_cert)
+        with open(key, "wb") as fh:
+            fh.write(pem_key)
+        ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        ctx.load_cert_chain(cert, key)
+        lsock = socket.socket()
+        lsock.bind(("127.0.0.1", 0))
+        lsock.listen(5)
+        self.addCleanup(lsock.close)
+        received = []
+
+        def serve():
+            while True:
+                try:
+                    raw, _ = lsock.accept()
+                except OSError:
+                    return
+                try:
+                    ss = ctx.wrap_socket(raw, server_side=True)
+                    data = b""
+                    while b"\r\n\r\n" not in data:
+                        data += ss.recv(65536)
+                    head, body = data.split(b"\r\n\r\n", 1)
+                    n = int([ln.split(b":")[1] for ln in head.split(b"\r\n") if ln.lower().startswith(b"content-length")][0])
+                    while len(body) < n:
+                        body += ss.recv(65536)
+                    received.append(body)
+                    dup = socket.socket(fileno=ss.fileno())
+                    dup.sendall(b"\x17\x03\x03\x00\x10" + b"\x00" * 16)    # an application-data record that fails
+                    dup.detach()
+                    ss.close()
+                except Exception:
+                    pass
+        threading.Thread(target=serve, daemon=True).start()
+        url = f"https://127.0.0.1:{lsock.getsockname()[1]}/SubmitUrlBatch"
+        with requests.Session() as s, self.assertRaises(requests.exceptions.RequestException):
+            util.retrying_write(lambda: s.post(url, json={"urlList": ["https://x.test/a"]}, timeout=10, verify=cert))
+        self.assertEqual(len(received), 1, "the server processed the write; it must not be sent again")
+
+
+def _self_signed():
+    import datetime as dt
+    import ipaddress
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+    now = dt.datetime.now(dt.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(x509.random_serial_number()).not_valid_before(now - dt.timedelta(days=1))
+            .not_valid_after(now + dt.timedelta(days=1))
+            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+            .sign(key, hashes.SHA256()))
+    return (cert.public_bytes(serialization.Encoding.PEM),
+            key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+
 
 class Bing(Base):
     def client(self, *script):
@@ -193,6 +284,26 @@ class Google(Base):
         self.assertEqual(c.search_queries("sc-domain:a.example", "2026-11-01", "2026-11-02"), [])
         c, s = self.client(Resp(504), Resp(200, {"sitemap": [{"path": "x"}]}))
         self.assertEqual(c.list_sitemaps("sc-domain:a.example"), [{"path": "x"}])
+
+    def test_a_network_failure_while_fetching_the_token_is_tried_again(self):
+        """net-7: google-auth wraps a requests SSLError from the token endpoint in its TransportError."""
+        from google.auth import exceptions as gexc
+
+        def token_failure():
+            try:
+                raise requests.exceptions.SSLError("SSLEOFError(8, 'UNEXPECTED_EOF_WHILE_READING')")
+            except requests.exceptions.SSLError as e:
+                try:
+                    raise gexc.TransportError(e) from e
+                except gexc.TransportError as wrapped:
+                    return wrapped
+        c, s = self.client(token_failure(), token_failure(), Resp(200, {"siteEntry": [{"siteUrl": "sc-domain:a.example"}]}))
+        self.assertEqual(c.list_sites(), [{"siteUrl": "sc-domain:a.example"}])
+        self.assertEqual(len(s.calls), 3)
+        c, s = self.client(gexc.RefreshError("invalid_grant: account not found"))
+        with self.assertRaises(gexc.RefreshError):
+            c.list_sites()
+        self.assertEqual(len(s.calls), 1, "a refused credential is not a network failure")
 
     def test_a_sitemap_submission_is_not_sent_twice(self):
         c, s = self.client(read_timeout())

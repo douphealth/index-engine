@@ -259,14 +259,14 @@ test("a slow page that finishes after the owner moved on never paints over the p
   delete NET.override["GET /api/data/site/tenderatlas.shop"];
 });
 
-test("the badges: Approvals and Today from IndexGuide, links and prunes from /api/status", async () => {
+test("the badges: Approvals and Today from IndexGuide, links from /api/status, prunes waiting on live sites", async () => {
   await reload();
   await A.poll();
   const b = G.badges(S.summary, S.st, Date.now());
   const num = (id) => Number(document.getElementById(id).textContent || 0);
   assert.equal(num("b-approvals"), Math.min(b.approvals, 999));
   assert.equal(num("b-today"), b.today);
-  assert.equal(num("b-prune"), NET.status.counts.prunes_proposed);
+  assert.equal(num("b-prune"), S.st.prunes.filter((p) => p.status === "proposed" && !(S.st.settings.sites_disabled || {}).value?.includes(p.site)).length);
   assert.equal(num("b-links"), NET.status.counts.links_proposed);
   assert.ok(document.getElementById("status-chip").className.startsWith("status-chip s-"));
 });
@@ -556,4 +556,122 @@ test("Pages: one site's table, with broken, conflict and owner-decision counts i
   assert.match(t, /URLs/);
   await button("2Broken").click(); await settle();
   assert.equal(app().querySelectorAll("article.qcard").length, 2);
+});
+
+/* ------------------------------------------------------------------ review fixes */
+const pruneRow = (id, site, status = "proposed") => ({ id, site, status, url: `https://${site}/${id}/`, action: "noindex", why: "Earns nothing." });
+const toastText = () => (document.body.querySelector(".toast") || { textContent: "" }).textContent;
+const lastSheet = () => document.body.querySelectorAll("dialog.sheet").pop();
+const clearSheets = () => { for (const d of document.body.querySelectorAll("dialog.sheet")) d.remove(); };
+
+test("UI-2: a bulk approval drawn before another device kept some pages sends only the ones still waiting", async () => {
+  await reload((summary, state) => { state.prunes = ["k1", "k2", "w1", "w2"].map((id) => pruneRow(id, "frenchyfab.com")); });
+  await go("#/prune?site=frenchyfab.com");
+  const approve = button("Approve all 4");
+  assert.ok(approve);
+  for (const r of S.st.prunes) if (r.id.startsWith("k")) r.status = "rejected";      // the poll brought the other device's 'Keep'
+  const before = posts("/api/prune").length;
+  await approve.click(); await settle();
+  assert.deepEqual(posts("/api/prune").slice(before).map((c) => c.body), [{ ids: ["w1", "w2"], action: "approve" }]);
+  // Nothing left that can move: nothing is posted at all.
+  for (const r of S.st.prunes) r.status = "rejected";
+  const n = posts("/api/prune").length;
+  await A.queueAct("prune", ["w1", "w2"], "approve");
+  assert.equal(posts("/api/prune").length, n);
+});
+
+test("UI-2: Today's prune sheet left open never re-approves pages kept meanwhile", async () => {
+  await reload((summary, state) => { state.prunes = ["k1", "k2", "w1"].map((id) => pruneRow(id, "frenchyfab.com")); });
+  clearSheets();
+  vm.runInThisContext("TodayUI").openPruneSheet("frenchyfab.com");
+  const sheet = lastSheet();
+  const confirm_ = sheet.querySelectorAll("button").find((b) => /^Approve 3 on frenchyfab\.com$/.test(b.textContent));
+  assert.ok(confirm_, "the sheet offers the 3 waiting then");
+  for (const r of S.st.prunes) if (r.id.startsWith("k")) r.status = "rejected";
+  const before = posts("/api/prune").length;
+  await confirm_.click(); await settle();
+  assert.deepEqual(posts("/api/prune").slice(before).map((c) => c.body), [{ ids: ["w1"], action: "approve" }]);
+});
+
+test("UI-5: a paused site's prunes are counted nowhere as waiting, and Approve all leaves them out", async () => {
+  await reload((summary, state) => {
+    state.settings.sites_disabled = { value: ["mysticaldigits.com"], updated_at: "2026-11-30T09:00:00Z" };
+    state.prunes = [...Array.from({ length: 60 }, (_, i) => pruneRow(`m${i}`, "mysticaldigits.com")),
+      ...Array.from({ length: 3 }, (_, i) => pruneRow(`f${i}`, "frenchyfab.com"))];
+  });
+  await A.poll();
+  assert.equal(document.getElementById("b-prune").textContent, "3");
+  let t = await go("#/prune");
+  assert.match(t, /3waiting for you/);
+  assert.ok(button("Approve all 3"), "3 on live sites, not 63");
+  assert.match(t, /mysticaldigits\.com: paused in Settings/);
+  t = await go("#/prune?site=mysticaldigits.com");
+  assert.equal(button("Approve all"), undefined, "no bulk approval on a paused site");
+  await go("#/approvals?tab=prune");
+  assert.match(text(), /Prune 3/);
+});
+
+test("UI-5: with more than 50 waiting, the button that opens the sheet carries the sheet's own count", async () => {
+  await reload((summary, state) => {
+    state.settings.sites_disabled = { value: ["mysticaldigits.com"], updated_at: "2026-11-30T09:00:00Z" };
+    state.prunes = [...Array.from({ length: 30 }, (_, i) => pruneRow(`m${i}`, "mysticaldigits.com")),
+      ...Array.from({ length: 55 }, (_, i) => pruneRow(`f${i}`, "frenchyfab.com"))];
+  });
+  await go("#/prune");
+  const open = button("Approve all 55…");
+  assert.ok(open);
+  clearSheets();
+  await open.click(); await settle();
+  assert.match(lastSheet().textContent, /55 pages are waiting/);
+  clearSheets();
+});
+
+test("UI-6: a bulk approval whose second slice fails says how many were not saved, never the success text", async () => {
+  await reload((summary, state) => { state.prunes = Array.from({ length: 282 }, (_, i) => pruneRow(`p${i}`, "frenchyfab.com")); });
+  let n = 0;
+  NET.override["POST /api/prune"] = (body) => (++n === 1 ? json(200, { ok: true, changed: body.ids.length }) : json(503, { error: "D1 busy" }));
+  try {
+    await A.queueAct("prune", S.st.prunes.map((p) => p.id), "approve");
+    assert.match(toastText(), /^Saved 200 of 282 pages; 82 not saved \(D1 busy\)\. Try again\.$/);
+    n = 0;
+    await reload((summary, state) => { state.prunes = Array.from({ length: 282 }, (_, i) => pruneRow(`p${i}`, "frenchyfab.com")); });
+    clearSheets();
+    vm.runInThisContext("TodayUI").openPruneSheet("frenchyfab.com");
+    const sheet = lastSheet();
+    await sheet.querySelectorAll("button").find((b) => /^Approve 282 on/.test(b.textContent)).click(); await settle();
+    assert.match(toastText(), /^Approved 200 of 282; 82 not saved \(D1 busy\)\. Try again\.$/);
+  } finally { delete NET.override["POST /api/prune"]; }
+});
+
+test("UI-3: 'Pause changes on this site' never drops a pause another device made since the page was drawn", async () => {
+  await reload((summary, state) => { state.settings.writes_paused_sites = { value: [], updated_at: "2026-11-30T08:00:00.000Z" }; });
+  await go("#/site/frenchyfab.com");
+  const box = app().querySelector('input[name="writes_paused_sites"]');
+  assert.ok(box);
+  // The poll brings another device's pause on mysticaldigits.com; this page is not redrawn (its search box has focus).
+  S.st.settings.writes_paused_sites = { value: ["mysticaldigits.com"], updated_at: "2026-11-30T09:00:00.000Z" };
+  const before = posts("/api/settings").length;
+  box.checked = true;
+  await box.dispatch("change"); await settle();
+  const sent = posts("/api/settings").slice(before).map((c) => c.body);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0]._expected, { writes_paused_sites: "2026-11-30T08:00:00.000Z" }, "the version the page was drawn from: the server answers 409");
+  assert.deepEqual(sent[0].writes_paused_sites, ["mysticaldigits.com", "frenchyfab.com"], "built from the current list, never the drawn one");
+});
+
+test("UI-4: Today's request card, the Approvals hub and #/requests never offer a page the prune queue takes out, and agree", async () => {
+  let pruned;
+  await reload((summary, state) => {
+    pruned = summary.requests[0];
+    state.prunes = [{ id: "x", site: pruned.site, url: pruned.url, status: "proposed", action: "noindex" }];
+  });
+  const card = G.needsYou(S.summary, S.st, null, Date.now()).find((c) => c.kind === "requests");
+  const items = card ? card.items || [] : [];
+  assert.ok(!items.some((r) => r.url === pruned.url), "Today's card leaves the pruned page out");
+  assert.ok(!G.openRequests(S.summary, S.st, Date.now()).some((r) => r.url === pruned.url));
+  assert.deepEqual(A.openRequests().map((r) => r.url), G.openRequests(S.summary, S.st, Date.now()).map((r) => r.url), "one list everywhere");
+  await go("#/approvals?tab=requests");
+  const n = G.openRequests(S.summary, S.st, Date.now()).length;
+  assert.match(text(), new RegExp(`Requests ${n}`));
+  if (card) assert.equal(card.count, n);
 });

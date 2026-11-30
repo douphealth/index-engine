@@ -3,7 +3,7 @@ import { handle, HttpError, json, readJson, transition } from "../../lib/http.js
 
 // action: [allowed from-statuses, to-status]. Never approve, reject or reopen from undo_failed: the change is live.
 const TRANSITIONS = {
-  approve: [["proposed", "failed", "rejected"], "approved"],
+  approve: [["proposed", "failed"], "approved"],      // never "rejected": Reopen brings a kept row back (UI-2)
   reject: [["proposed", "approved"], "rejected"],
   cancel: [["approved"], "proposed"],
   undo: [["applied", "undo_failed"], "undo"],    // undo_failed: the change is still live, so only a retried undo

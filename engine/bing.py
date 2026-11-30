@@ -148,7 +148,7 @@ def resolve_sites(db, client, sites):
         log(f"[bing] GetUserSites failed ({err_text(e)}); using the Bing sites stored by earlier runs")
         store.set_meta(db, "__engine__", bing_lookup={"ok": False, "at": now_iso()})
         return stored_sites(db, sites)
-    store.set_meta(db, "__engine__", bing_lookup={"ok": True, "at": now_iso()})
+    store.set_meta(db, "__engine__", bing_lookup={"ok": True, "at": now_iso(), "entries": len(entries)})
     out = {}
     for site in sites:
         dom = site.split("://")[-1].rstrip("/")

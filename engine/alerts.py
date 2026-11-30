@@ -31,7 +31,7 @@ GROUP_KEEP = 200            # pages remembered per grouped alert; the count goes
 STAKES_CLICKS = 10          # Google clicks in 90 days plus Bing clicks that make a single page worth an urgent alert
 SHRANK_BACK = 0.7           # a shrunken page is fine again once its main content is back to this share of what it was
 CLEAN_MIN = 10              # pages a site must have answered since a failure alert before it counts as up again ...
-CLEAN_SHARE = 0.02          # ... with at most this share of them failing (no answer, 429 or 5xx)
+CLEAN_SHARE = 0.02          # ... with at most this share of them failing (no answer, 404, 410, 429 or 5xx)
 SITEMAP_SETTLE_DAYS = 14    # a sitemap that shrank and then stayed put this long, keeping no live page out, is settled
 
 
@@ -96,13 +96,17 @@ def open_only(db):
 
 
 def _insert(db, site, url, kind, severity, message):
-    dup = db.execute("SELECT id, severity, pushed FROM alerts WHERE site=? AND COALESCE(url,'')=COALESCE(?, '') AND kind=? "
-                     f"AND julianday('now') - julianday(at) < 7{open_only(db)} ORDER BY id DESC LIMIT 1",
+    # A traffic drop that cleared within the week is not news when it reads 'declining' again: the same drop hovering
+    # around the limit would otherwise be raised and cleared every few days (SIG-3). Only a worse one is raised.
+    hovering = kind.startswith("traffic_drop_")
+    dup = db.execute("SELECT id, severity, pushed" + (", resolved_at" if hovering and has_resolution(db) else ", NULL AS resolved_at")
+                     + " FROM alerts WHERE site=? AND COALESCE(url,'')=COALESCE(?, '') AND kind=? "
+                     f"AND julianday('now') - julianday(at) < 7{'' if hovering else open_only(db)} ORDER BY id DESC LIMIT 1",
                      (site, url, kind)).fetchone()
     if dup:
         if SEVERITY_RANK.get(severity, 0) <= SEVERITY_RANK.get(dup["severity"], 0):
             return False
-        if not dup["pushed"]:                       # not sent yet: the waiting alert becomes the worse one
+        if not dup["pushed"] and not dup["resolved_at"]:     # not sent yet: the waiting alert becomes the worse one
             db.execute("UPDATE alerts SET severity=?, message=? WHERE id=?", (severity, message, dup["id"]))
             return True
     db.execute("INSERT INTO alerts(at, site, url, kind, severity, message) VALUES(?,?,?,?,?,?)",
@@ -227,9 +231,15 @@ def _page_indexable(db, url, item):
     return "indexable again" if _indexable(_audit_row(db, url)) else None
 
 
-def _page_indexed(db, url, item):
+def _page_indexed(db, url, item, since=None):
     if not _listed(db, url):
         return "no longer listed"
+    if since:
+        # An inspection after the alert that still says not indexed is the newest evidence: impressions cannot outvote it.
+        from .google import state_of
+        g = db.execute("SELECT inspected_at, coverage, verdict FROM gsc WHERE url=?", (url,)).fetchone()
+        if g and _after(g["inspected_at"], since) and state_of(g["coverage"], g["verdict"]) != "indexed":
+            return None
     t = db.execute("SELECT bucket FROM triage WHERE url=?", (url,)).fetchone()
     return "back in Google's index" if t and t[0] == "INDEXED" else None
 
@@ -275,7 +285,7 @@ def _blocked_check(db, r, cache):
 
 
 def _dropped_check(db, r, cache):
-    return _every_page(db, r, _page_indexed)
+    return _every_page(db, r, lambda db, url, item: _page_indexed(db, url, item, since=r["at"]))
 
 
 def _shrank_check(db, r, cache):
@@ -283,8 +293,15 @@ def _shrank_check(db, r, cache):
 
 
 def _site_check(db, r, cache):
-    """A batch of the site's pages fetched since the alert, nearly all of them answering."""
-    n, bad = db.execute("""SELECT COUNT(*), COALESCE(SUM(CASE WHEN a.status IS NULL OR a.status=429 OR a.status>=500 THEN 1 ELSE 0 END), 0)
+    """A batch of the site's pages fetched since the alert, nearly all of them answering. A 404 or 410 counts as failed,
+    as it does for the audit's breaker: when tenderatlas.shop's database read cap is hit its real pages answer 404, so
+    a batch of 404s is the outage itself, not the site answering again (SIG-2). site_failing, raised when the breaker
+    stopped an audit, also waits for a later audit of the site that read to its end without stopping
+    (meta last_clean_audit_at, set by audit.run)."""
+    if r["kind"] == "site_failing" and not _after(_meta(db, cache, r["site"]).get("last_clean_audit_at"), r["at"]):
+        return None
+    n, bad = db.execute("""SELECT COUNT(*), COALESCE(SUM(CASE WHEN a.status IS NULL OR a.status IN (404, 410) OR a.status=429
+                                                             OR a.status>=500 THEN 1 ELSE 0 END), 0)
                            FROM audits a JOIN urls u ON u.url=a.url WHERE u.site=? AND julianday(a.checked_at) > julianday(?)""",
                         (r["site"], r["at"])).fetchone()
     if n >= CLEAN_MIN and bad <= CLEAN_SHARE * n:
@@ -312,9 +329,16 @@ def _traffic_check(db, r, cache):
     if key not in cache:
         cache[key] = traffic.site_traffic(db, r["site"])
     t = cache[key].get(src) or {}
-    verdict = (t.get("clicks") or {}).get("verdict")
-    if verdict in ("stable", "growing"):
-        return f"{src.title()} clicks are {verdict} again ({t['clicks_prev']:,} to {t['clicks_now']:,} in the 28 days to {t['end']})."
+    c = t.get("clicks") or {}
+    # Hysteresis (SIG-3): a drop is raised at z <= -Z_LIMIT and -MIN_CHANGE; it is over only when it clearly recovered
+    # (growing, or within half of both limits), not on the first day the same ~30% fall reads z = -2.8 ('stable').
+    pct, z = c.get("pct"), c.get("z")
+    recovered = c.get("verdict") == "growing" or (
+        c.get("verdict") == "stable" and pct is not None and z is not None
+        and pct > -traffic.MIN_CHANGE * 100 / 2 and z > -traffic.Z_LIMIT / 2)
+    if recovered:
+        how = "growing again" if c.get("verdict") == "growing" else "back near their earlier level"
+        return f"{src.title()} clicks are {how} ({t['clicks_prev']:,} to {t['clicks_now']:,} in the 28 days to {t['end']})."
     return None
 
 
@@ -427,7 +451,49 @@ def resolve_cleared(db):
         log(f"[alerts] {len(done)} cleared by themselves: " + ", ".join(f"{n} {k}" for k, n in kinds.most_common()))
     if failed:
         log(f"[alerts] {failed} alerts could not be checked for clearing; they stay open")
-    return len(done)
+    return len(done) + regroup_legacy(db)
+
+
+REGROUPED = ("Regrouped under the new alert policy: a page with under {n} clicks is listed in its site's group "
+             "instead of an urgent alert of its own.")
+
+
+def regroup_legacy(db):
+    """Once per database (meta __engine__ alerts_regrouped_at): the open urgent single-page alerts raised before the
+    page-stakes policy (became_blocked, dropped_from_google) are rated again as new events would be. A page that earns
+    real traffic keeps its urgent alert; the others are closed with a 'regrouped' reason and their page joins the
+    site's warn group (pages_blocked, pages_redirected or pages_dropped), so Today is no longer red with pages the new
+    policy demotes (SIG-5). Returns how many closed."""
+    if not has_resolution(db) or store.get_meta(db, "__engine__").get("alerts_regrouped_at"):
+        return 0
+    from .audit import BLOCKED_GROUP, REDIRECTED_GROUP, _consolidated, _why_blocked
+    rows = db.execute("SELECT id, site, url, kind, message FROM alerts WHERE resolved_at IS NULL AND severity='high' "
+                      "AND url IS NOT NULL AND kind IN ('became_blocked', 'dropped_from_google') ORDER BY id").fetchall()
+    closed = []
+    for r in rows:
+        url, site = r["url"], r["site"]
+        if page_stakes(db, url) == "high":
+            continue
+        if r["kind"] == "became_blocked":
+            a = db.execute("SELECT url, status, final_url, hops, noindex, noindex_src, canonical, canonical_state, "
+                           "robots_google FROM audits WHERE url=?", (url,)).fetchone()
+            if a is None or _indexable(a):
+                continue                                # indexable again: its own resolver closes it with that reason
+            rec = dict(a)
+            if _consolidated(rec):
+                add_to_group(db, site, "pages_redirected", "warn", url, f"to {path_of(rec['final_url'])}", REDIRECTED_GROUP)
+            else:
+                why = _why_blocked(rec)
+                why = why if not why.startswith(("redirecting to", "canonical pointing to")) else why.split(" to ")[0]
+                add_to_group(db, site, "pages_blocked", "warn", url, why, BLOCKED_GROUP)
+        elif not blocked_now(db, url):                  # blocked: the page's block alert already says why
+            add_to_group(db, site, "pages_dropped", "warn", url, _after_colon(r["message"]), DROPPED_GROUP)
+        closed.append((now_iso(), REGROUPED.format(n=STAKES_CLICKS), r["id"]))
+    if closed:
+        db.executemany("UPDATE alerts SET resolved_at=?, resolved_reason=?, resolved_pushed=0 WHERE id=?", closed)
+        log(f"[alerts] {len(closed)} urgent single-page alerts from before the page-stakes policy regrouped as warnings")
+    store.set_meta(db, "__engine__", alerts_regrouped_at=now_iso())     # commits
+    return len(closed)
 
 
 # ---------------------------------------------------------------- to the dashboard
@@ -437,7 +503,9 @@ def _resolution(r):
 
 
 def _send(dash, items, resolved):
-    """dash.alerts with the resolutions when the dashboard client takes them. False when they could not be sent."""
+    """dash.alerts with the resolutions when the dashboard client takes them. True only when the dashboard confirmed
+    them: its answer carries a numeric 'resolved'. A dashboard from before resolutions (the engine can update itself
+    before the dashboard deploy lands) answers {ok, received} and ignores them; they stay unsent and go again (SIG-6)."""
     if not resolved:
         dash.alerts(items)
         return True
@@ -446,8 +514,12 @@ def _send(dash, items, resolved):
     except (TypeError, ValueError):
         takes = False
     if takes:
-        dash.alerts(items, resolved=resolved)
-        return True
+        answer = dash.alerts(items, resolved=resolved)
+        got = answer.get("resolved") if isinstance(answer, dict) else None
+        if isinstance(got, int) and not isinstance(got, bool):
+            return True
+        log(f"[alerts] the dashboard does not take resolutions yet; {len(resolved)} are sent again with the next push")
+        return False
     if items:
         dash.alerts(items)
     return False

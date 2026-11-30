@@ -57,12 +57,38 @@
     return reg ? reg.pushManager.getSubscription() : null;
   }
 
-  /** {supported, ios, standalone, permission, configured (true|false), ntfy, subscribed}. */
+  /** Was this subscription made with the dashboard's current VAPID key? (A rotated key leaves the browser holding
+      one the dashboard can no longer push to.) Unknown when the browser does not say: taken as current. */
+  function sameKey(sub, publicKey) {
+    const have = sub && sub.options && sub.options.applicationServerKey;
+    if (!have || !publicKey) return true;
+    const a = new Uint8Array(have), b = b64u(publicKey);
+    return a.length === b.length && a.every((x, i) => x === b[i]);
+  }
+
+  const save = (sub) => {
+    const j = sub.toJSON();
+    return call("/api/push/subscribe", { endpoint: j.endpoint, keys: { p256dh: j.keys.p256dh, auth: j.keys.auth }, label: label() });
+  };
+
+  let synced = null;
+  /** {supported, ios, standalone, permission, configured (true|false), ntfy, subscribed}. subscribed means this phone
+      holds a subscription with the current key AND the dashboard has it: the dashboard drops one after 10 failed pushes
+      or a 404/410, while the browser keeps its own copy. Once per page the local one is handed to the dashboard again
+      (an idempotent upsert that also resets its failure count); if the dashboard does not take it, it is not 'On'. */
   async function status() {
     const k = await key();
     const out = { supported: supported(), ios: ios(), standalone: standalone(), permission: "Notification" in window ? Notification.permission : "default",
       configured: Boolean(k && k.publicKey), ntfy: Boolean(k && k.ntfy), subscribed: false };
-    if (out.supported && out.configured) { try { out.subscribed = Boolean(await current()); } catch { /* no registration yet */ } }
+    if (out.supported && out.configured) {
+      try {
+        const sub = await current();
+        if (sub && sameKey(sub, k.publicKey)) {
+          if (!synced || synced.endpoint !== sub.endpoint) synced = { endpoint: sub.endpoint, ok: (await save(sub)).ok };
+          out.subscribed = synced.ok;
+        }
+      } catch { /* no registration yet */ }
+    }
     return out;
   }
 
@@ -82,15 +108,20 @@
     const reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
     await navigator.serviceWorker.ready;
     let sub = await reg.pushManager.getSubscription();
+    if (sub && !sameKey(sub, k.publicKey)) {               // made with a key the dashboard no longer has: start over
+      try { await sub.unsubscribe(); } catch { /* it goes with the new one anyway */ }
+      sub = null;
+    }
     if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64u(k.publicKey) });
-    const j = sub.toJSON();
-    const r = await call("/api/push/subscribe", { endpoint: j.endpoint, keys: { p256dh: j.keys.p256dh, auth: j.keys.auth }, label: label() });
+    const r = await save(sub);
+    synced = { endpoint: sub.endpoint, ok: r.ok };
     if (!r.ok) throw new Error(`The dashboard did not save this phone: ${(r.body || {}).error || `HTTP ${r.status}`}`);
     return sub;
   }
 
   async function unsubscribe() {
     const sub = await current();
+    synced = null;
     if (!sub) return false;
     await call("/api/push/unsubscribe", { endpoint: sub.endpoint });
     await sub.unsubscribe();

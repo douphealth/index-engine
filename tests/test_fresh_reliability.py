@@ -90,6 +90,58 @@ class FreshReliabilityTests(unittest.TestCase):
             fresh.ingest(self.db, {self.site: list(self.changes[self.site])})
         self.assertEqual(store.get_meta(self.db, self.site)['fresh_failures'], 0)
 
+    def test_one_failing_page_does_not_hold_up_the_sites_other_pages(self):
+        """net-4: tenderatlas.shop's Greek pages answer 503 (Retry-After 3600) once its read cap is hit, while its other
+        pages answer. The ones that answered go on and are acknowledged once; the failing one waits on its own (at least
+        30 min, or its Retry-After), and the owner is not told the site stopped answering."""
+        from collections import Counter
+        from test_fresh_sitemap import BASE, ROOT, SITE, Resp, Server, urlset
+        new = [BASE + f"/new{i}/" for i in range(10)]
+        bad = BASE + "/tenders/gr/x/"
+        store.set_meta(self.db, SITE, wp=False, base=BASE, sitemap_roots=[ROOT])
+        body = urlset(*[(u, f"2026-11-30T1{i}:00:00+00:00") for i, u in enumerate(new)], (bad, "2026-11-30T05:00:00+00:00"))
+        server, fetches = Server({ROOT: Resp(200, body, etag='"v1"')}), Counter()
+
+        def fetch_page(url, rp):
+            fetches[url] += 1
+            if url == bad:
+                return {"url": url, "status": 503, "hold": 3600, "error": "asked to come back later"}
+            return {"url": url, "status": 200, "final_url": url}
+        with patch.object(fresh, "get", server.get), patch.object(audit, "fetch_page", side_effect=fetch_page), \
+                patch.object(audit, "save"):
+            for _ in range(6):                    # an hour of 10-minute ticks
+                changes = fresh.changed(self.db, [SITE])
+                fresh.ingest(self.db, changes)
+                fresh.acknowledge(self.db, changes)
+            self.assertEqual({fetches[u] for u in new}, {1}, "a page that answered is fetched once")
+            self.assertEqual(fetches[bad], 2, "the failing page waits its Retry-After (one try, done twice)")
+            meta = store.get_meta(self.db, SITE)
+            self.assertFalse(meta.get("fresh_failures"))
+            self.assertEqual(self.db.execute("SELECT COUNT(*) FROM alerts WHERE kind='fresh_site_unreachable'").fetchone()[0], 0)
+            self.assertEqual([x[0] for x in meta["fresh_retry"]], [bad])
+            self.assertIsNone(meta.get("fresh_sitemap_pending"), "the sitemap state moved on for what was processed")
+            # Once its wait is over it is offered again, and forgotten when it answers.
+            self.db.execute("UPDATE site_meta SET data=json_set(data, '$.fresh_retry[0][4]', '2000-01-01T00:00:00+00:00') "
+                            "WHERE site=?", (SITE,))
+            fetches.clear()
+            with patch.object(audit, "fetch_page", return_value={"url": bad, "status": 200, "final_url": bad}):
+                changes = fresh.changed(self.db, [SITE])
+                self.assertEqual([x[0] for x in changes[SITE]], [bad])
+                self.assertEqual(fresh.ingest(self.db, changes), [bad])
+            self.assertIsNone(store.get_meta(self.db, SITE).get("fresh_retry"))
+
+    def test_a_wordpress_site_keeps_its_failing_post_after_the_watermark_moves(self):
+        older, newer = 'https://example.test/older/', 'https://example.test/newer/'
+        items = [(older, 'post', '2026-01-02T00:00:00+00:00', None), (newer, 'post', '2026-01-03T00:00:00+00:00', None)]
+        with patch.object(audit, 'fetch_page', side_effect=lambda url, rp: {'status': 503 if url == older else 200}), \
+                patch.object(audit, 'save'):
+            changes = {self.site: list(items)}
+            self.assertEqual(fresh.ingest(self.db, changes), [newer])
+        fresh.acknowledge(self.db, changes)
+        meta = store.get_meta(self.db, self.site)
+        self.assertEqual(meta['fresh_watermark'], '2026-01-03T00:00:00+00:00')
+        self.assertEqual([x[0] for x in meta['fresh_retry']], [older], 'the older post is not lost behind the watermark')
+
     def test_database_errors_still_raise(self):
         self.db.execute('DROP TABLE urls')
         with patch.object(audit, 'fetch_page', return_value={'status': 200, 'error': None}):

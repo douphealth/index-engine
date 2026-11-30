@@ -227,7 +227,9 @@ def main():
 
         switches['unauthorized'] = True
         page.evaluate('refresh()')
-        page.wait_for_url(re.compile(r'/login'))
+        # Polled, not wait_for_url: two calls answering 401 at once each start the same redirect, and the first one
+        # aborted made wait_for_url fail now and then (net::ERR_ABORTED) on the unchanged code as well.
+        expect(page).to_have_url(re.compile(r'/login'))
         checks.append('expired session returns to login')
         assert not errors, errors
         browser.close()

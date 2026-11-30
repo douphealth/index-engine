@@ -151,9 +151,9 @@ def credentials_dir(site):
 
 
 def credentials_path(site):
-    """Where the site's credentials.txt is, or would go: a folder named after the domain's first label, which is
-    what the engine looks for."""
-    folder = credentials_dir(site) or config.PORTFOLIO / site.split("://")[-1].strip("/").split(".")[0]
+    """Where the site's credentials.txt is, or would go: a folder named after the whole domain, which the engine binds
+    to that site only (wp.site_dir)."""
+    folder = credentials_dir(site) or config.PORTFOLIO / wp._bare(site)
     return folder / "credentials.txt"
 
 

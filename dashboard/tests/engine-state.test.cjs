@@ -157,9 +157,33 @@ test("the link autopilot takes at most 10 per site, best gain first, and skips p
     const by = (site) => s.links.filter((l) => l.site === site);
     assert.equal(by("big.example").length, 10);
     assert.equal(by("small.example").length, 3);
-    assert.equal(by("paused.example").length, 1, "only the approved one: the engine decides about paused sites");
+    assert.equal(by("paused.example").length, 0, "not even the approved one: a paused site gets no work (SEC-3)");
     assert.equal(by("hold.example").length, 0);
     const gain = (id) => db.sql.prepare("SELECT gain FROM link_proposals WHERE id = ?").get(id).gain;
     assert.equal(Math.min(...by("big.example").map((l) => gain(l.id))), 115);
+  } finally { db.sql.close(); }
+});
+
+test("a site whose changes are paused gets no approved link, cleanup or prune, whatever the engine's version", async () => {
+  // SEC-3 / BE-1: the engine from before writes_paused_sites filters only sites_disabled and runs for up to an hour
+  // after a deploy, so the dashboard holds the approved work of a paused site back itself. Undo requests still go.
+  const db = database();
+  try {
+    const t = new Date().toISOString();
+    const prune = (id, site, status) => db.sql.prepare(`INSERT INTO prune_proposals (id, site, url, action, status, created_at, updated_at)
+                                                        VALUES (?, ?, ?, 'noindex', ?, ?, ?)`).run(id, site, `https://${site}/${id}/`, status, t, t);
+    setting(db, "writes_paused_sites", ["plantastichaven.com"]);
+    setting(db, "sites_disabled", ["off.example"]);
+    for (const site of ["plantastichaven.com", "off.example", "live.example"]) {
+      proposal(db, hex(site.length) + site[0], site, "approved");
+      cleanupRow(db, ("c" + site).slice(0, 16).padEnd(16, "0"), site, "approved");
+      prune(("p" + site).slice(0, 16).padEnd(16, "0"), site, "approved");
+    }
+    prune("u".repeat(16), "plantastichaven.com", "undo");
+    const s = await state(db);
+    const sites = (rows) => rows.map((r) => `${r.site}:${r.status}`).sort();
+    assert.deepEqual(sites(s.links), ["live.example:approved"]);
+    assert.deepEqual(sites(s.cleanups), ["live.example:approved"]);
+    assert.deepEqual(sites(s.prunes), ["live.example:approved", "plantastichaven.com:undo"]);
   } finally { db.sql.close(); }
 });

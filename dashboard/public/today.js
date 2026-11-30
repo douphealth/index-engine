@@ -165,16 +165,27 @@ const TodayUI = (() => {
   }
 
   async function todayApprovePrunes(ids, site, btn) {
+    // Only the pages still waiting as the latest poll shows them: a sheet left open while the owner kept some pages on
+    // another device must not approve those again (UI-2).
+    const waiting = new Set(((S.st && S.st.prunes) || []).filter((p) => p.status === "proposed").map((p) => String(p.id)));
+    ids = ids.filter((id) => waiting.has(String(id)));
+    if (!ids.length) { await loadAll(); render(); toast("Nothing changed: those pages were decided meanwhile, so the list has been refreshed.", 7000); return; }
     if (btn) { btn.disabled = true; btn.textContent = "Saving…"; }
-    let changed = 0;
+    let changed = 0, failed = null;
     for (const part of TodayModel.chunks(ids, 200)) {
       const r = await todayJson("/api/prune", { ids: part, action: "approve" });
-      if (!r.ok) { toast(`Not saved: ${(r.body || {}).error || `HTTP ${r.status}`}${changed ? ` (${changed} approved before that)` : ""}`, 7000); break; }
+      if (!r.ok) { failed = (r.body || {}).error || `HTTP ${r.status}`; break; }
       changed += Number(r.body.changed) || 0;
     }
     const cap = Number(todaySetting("prunes_per_site_per_day", 25));
     await loadAll();
     render();
+    if (failed) {
+      // Never the success text after a slice failed (UI-6).
+      toast(changed ? `Approved ${changed.toLocaleString("en-US")} of ${ids.length.toLocaleString("en-US")}; ` +
+        `${(ids.length - changed).toLocaleString("en-US")} not saved (${failed}). Try again.` : `Not saved: ${failed}`, 10000);
+      return;
+    }
     if (!changed) { toast("Nothing changed: the list was out of date.", 7000); return; }
     // Undo puts the rows that are still only approved back in the queue; any the PC already applied stay (their Undo is on Prune queue).
     undoToast(`Approved ${changed.toLocaleString("en-US")}${site ? ` on ${site}` : ""}. Your PC applies ${cap} a day per site, starting within 10 minutes when it is on.`, async () => {

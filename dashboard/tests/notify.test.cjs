@@ -322,3 +322,31 @@ test("engine_silent can be switched off; a stuck run (heartbeats coming, one run
   assert.equal(stuck.notifications[0].title, "A run seems stuck");
   assert.match(stuck.notifications[0].body, /Google inspection/);
 });
+
+test("BE-4: a daily run stamped a few seconds before its due time is today's run", async () => {
+  const { decide } = await import("../lib/notify.js");
+  const due = Date.parse("2026-11-30T08:30:00Z");                 // 10:30 on a UTC+2 PC
+  const now = due + 2 * 3600e3 + 5 * 60e3;
+  const snapshot = {
+    engine_last_seen: { at: new Date(now - 5 * 60e3).toISOString(), busy: null }, engine_health: { pc: { utc_offset_min: 120 } },
+    runs: [{ id: 9, started_at: new Date(due - 2000).toISOString(), finished_at: new Date(due + 20 * 60e3).toISOString(), status: "ok", trigger: "schedule", error: null }],
+    high_alerts: [], max_alert_id: 0, digest: null,
+  };
+  const r = decide(snapshot, now, { alert_id: 0, run_base: 9, failed_ids: [], utc_offset_min: 120 }, {});
+  assert.deepEqual(r.notifications.map((n) => n.kind), []);
+});
+
+test("BE-5: the engine's placeholder pc block (offset 0, no database facts) never replaces the PC's real offset", async () => {
+  const { decide, utcOffset } = await import("../lib/notify.js");
+  const now = Date.parse("2026-11-30T21:30:00Z");                 // 23:30 on the PC (UTC+2): inside quiet hours 22:00-07:00
+  const settings = { notify_quiet_hours: { from: "22:00", to: "07:00" }, daily_run_time: "10:30", notify_digest_time: "19:00" };
+  const state = { alert_id: 4, run_base: 0, failed_ids: [], utc_offset_min: 120, digest_slot: "2026-11-30", missing_date: "2026-11-30" };
+  const placeholder = { utc_offset_min: 0, boot_at: null, unexpected_shutdowns_7d: null, db_mb: 0.0, disk_free_gb: 0.0,
+    task_action: "unknown", task_logon: "unknown" };
+  const base = { engine_last_seen: { at: new Date(now - 5 * 60e3).toISOString(), busy: null }, runs: [],
+    high_alerts: [{ id: 5, at: new Date(now - 60e3).toISOString(), site: "a.example", kind: "drop", message: "x" }], max_alert_id: 5, digest: null };
+  const r = decide({ ...base, engine_health: { pc: placeholder } }, now, state, settings);
+  assert.deepEqual(r.notifications.map((n) => n.kind), [], "held: still quiet hours on the PC");
+  assert.equal(r.state.utc_offset_min, 120);
+  assert.equal(utcOffset({ pc: { ...placeholder, db_mb: 210.4, disk_free_gb: 80 } }, state), 0, "a real UTC PC is believed");
+});

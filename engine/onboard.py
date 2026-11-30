@@ -333,10 +333,17 @@ def _lookup_failed(db, engine_name):
 
 def _half_unavailable(db, sites, engine_name, found):
     """True when this half must be skipped: the account's site list could not be read this run, or it came back empty
-    while sites are known to have access (a failed lookup, not sites that lost access all at once)."""
+    while sites are known to have access (a failed lookup, not sites that lost access all at once).
+    'Empty' is the account's own listing (the lookup's entries count), not the sites asked about: onboarding one new
+    site (onboard --site, run --site, a fresh tick) finds none of them in the listing and is not a failed lookup."""
     if _lookup_failed(db, engine_name):
         return True
-    return not found and any(known(store.get_meta(db, s), engine_name) for s in set(sites) | set(config.SITES))
+    lookup = store.get_meta(db, "__engine__").get(f"{engine_name}_lookup") or {}
+    if isinstance(lookup.get("entries"), int):
+        empty = lookup["entries"] == 0
+    else:                                   # a lookup recorded before the count was kept, or none: what was found
+        empty = not found
+    return empty and any(known(store.get_meta(db, s), engine_name) for s in set(sites) | set(config.SITES))
 
 
 def wanted(db, sites, sa=None, bclient=None, props=None, bsites=None, force=False):

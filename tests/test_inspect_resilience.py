@@ -262,6 +262,35 @@ class RetryBetweenRuns(Base):
                     google.retry_transient(self.db, FakeInspector(), [A])
                 self.assertEqual(url in picked, due and not error.startswith("HTTP 400"))
 
+    def test_a_url_google_keeps_failing_waits_longer_each_time(self):
+        """net-3: 10 URLs that always get HTTP 500 cost 3 quota units each every 30 minutes, about 1,440 a day; with the
+        wait growing (30 min, 2 h, 8 h, then a day) a day of idle ticks costs a small share of that."""
+        class Always500:
+            calls = 0
+
+            def inspect(self, prop, url):
+                Always500.calls += 1
+                return {"error": 'HTTP 500: {"error": {"code": 500, "message": "Internal error encountered."}}', "http": 500}
+        urls = self.urls[:10]
+        self.db.execute("DELETE FROM urls WHERE url NOT IN (%s)" % ",".join("?" * len(urls)), urls)
+        client = Always500()
+        google.inspect_due(self.db, client, {A: PROPS[A]}, only_urls=urls)      # the daily run's try
+        self.assertEqual({r[0] for r in self.db.execute("SELECT error_count FROM gsc")}, {1})
+        picked_ticks = 0
+        for _ in range(47):                                                    # the rest of the day: a tick each 30 min
+            self.db.execute("UPDATE gsc SET last_attempt_at=datetime(last_attempt_at, '-30 minutes')")
+            self.db.commit()
+            picked_ticks += bool(google.retry_transient(self.db, client, [A])["attempted"])
+        used = self.quota(A)
+        self.assertLessEqual(picked_ticks, 4, "30 min, 2 h, 8 h, then nothing more that day")
+        self.assertLess(used, 200, f"{used} quota units spent on URLs that never answer")
+        self.assertEqual(google.pending_retries(self.db), 10, "they stay pending, for the next day")
+        # A URL that answers again starts from the short wait.
+        ok = FakeInspector()
+        self.db.execute("UPDATE gsc SET last_attempt_at=datetime(last_attempt_at, '-2 days')")
+        google.inspect_due(self.db, ok, {A: PROPS[A]}, only_urls=urls[:1])
+        self.assertEqual(self.db.execute("SELECT error_count FROM gsc WHERE url=?", (urls[0],)).fetchone()[0], 0)
+
     def test_error_classification(self):
         for text in ("SSLError: x", "ConnectionError/RemoteDisconnected: x", "ConnectTimeout/x", "ReadTimeout/x", "Timeout",
                      "ChunkedEncodingError: x", "RemoteDisconnected", "ProtocolError: x", "HTTP 429: x", "HTTP 502: x"):

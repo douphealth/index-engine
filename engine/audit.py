@@ -664,4 +664,9 @@ def run(db, sites, force=False, max_per_site=None):
             alerts.add(db, site, None, "fetch_errors", "high",
                        f"{failed[site]} of {n} pages did not answer (timeouts or connection errors). Crawlers slow down on sites that do this.")
     db.commit()
+    clean_at = now_iso()
+    for site, n in fetched.items():
+        # Read to its end without the breaker or a 'come back later': what closes a site_failing alert (alerts._site_check).
+        if n and site not in away and not breaker[site].stopped:
+            store.set_meta(db, site, last_clean_audit_at=clean_at)
     return away

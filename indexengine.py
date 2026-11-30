@@ -192,6 +192,7 @@ class RunLock:
 # ---------------------------------------------------------------- the life of one run: from 'running' to one final status
 
 RUN_DEADLINE_S = 105 * 60       # under the scheduled task's 2-hour limit: the engine stops a hung run itself, with a record
+DEADLINE_LOG_WAIT_S = 5         # the deadline waits this long for the log lock before it writes to the log file only
 HANG_DUMP_S = 20 * 60           # while a run is still going, every thread's stack goes into its log this often
 BUSY_EVERY_S = 5 * 60           # a busy heartbeat this often while a run holds the lock
 BUSY_TRIGGERS = ("schedule", "dashboard", "manual", "fresh")
@@ -381,6 +382,9 @@ class RunRecord:
     def _deadline(self, deadline_s):
         where = current_stage() or "the start"
         minutes = max(1, round(deadline_s / 60))
+        # A hang inside log() itself (a console that stopped taking output holds the log lock) must not keep the
+        # deadline from firing: from then on everything goes to the log file only (LC-4).
+        util.log_file_only(DEADLINE_LOG_WAIT_S)
         log(f"[deadline] the {RUN_LABEL.get(self.trigger, self.trigger)} run has gone on for {minutes} minutes, during "
             f"{where}: the engine stops it before Windows' 2-hour limit does. Every thread's stack follows.")
         log(all_stacks())
@@ -688,6 +692,13 @@ def update_info():
 PC_INFO_MINUTES = 60            # boot time, shutdowns and the task's settings cost a PowerShell call: hourly at most
 
 
+def utc_offset_min():
+    """The PC's UTC offset in minutes: its own clock, so even a heartbeat without a database carries the true one (the
+    dashboard's quiet hours, digest slot and daily due time are computed from it)."""
+    offset = dt.datetime.now().astimezone().utcoffset() or dt.timedelta(0)
+    return int(offset.total_seconds() // 60)
+
+
 def pc_facts(db):
     """The heartbeat's pc block. The PowerShell part (doctor.pc_info) is read at most hourly, and only for the engine's
     own database (never in tests or the self-test)."""
@@ -709,9 +720,8 @@ def pc_facts(db):
         free = round(shutil.disk_usage(config.OUT if config.OUT.exists() else config.APP_DIR).free / 1e9, 1)
     except OSError:
         free = 0.0
-    offset = dt.datetime.now().astimezone().utcoffset() or dt.timedelta(0)
     shutdowns = meta.get("unexpected_shutdowns_7d")
-    return {"utc_offset_min": int(offset.total_seconds() // 60), "boot_at": meta.get("boot_at"),
+    return {"utc_offset_min": utc_offset_min(), "boot_at": meta.get("boot_at"),
             "unexpected_shutdowns_7d": shutdowns if isinstance(shutdowns, int) else None, "db_mb": db_mb,
             "disk_free_gb": free,
             "task_action": meta.get("task_action") if meta.get("task_action") in ("python.exe", "pythonw.exe") else "unknown",
@@ -724,7 +734,9 @@ def health(db, busy=None):
     p = {"at": now_iso(), "busy": busy, "last_tick": None, "consecutive_errors": 0, "last_ok_full_run_at": None,
          "runs_7d": {"ok": 0, "failed": 0, "killed": 0, "interrupted": 0}, "pending_retries": {"google_inspections": 0},
          "update": {"version": None, "last_result": None, "blocked": None},
-         "pc": {"utc_offset_min": 0, "boot_at": None, "unexpected_shutdowns_7d": None, "db_mb": 0.0, "disk_free_gb": 0.0,
+         # utc_offset_min is the PC's real offset even when pc_facts cannot run: a placeholder 0 moved the dashboard's
+         # quiet hours to UTC (BE-5).
+         "pc": {"utc_offset_min": utc_offset_min(), "boot_at": None, "unexpected_shutdowns_7d": None, "db_mb": 0.0, "disk_free_gb": 0.0,
                 "task_action": "unknown", "task_logon": "unknown"}}
     parts = (
         ("last_tick", lambda: _last_tick(db)),
@@ -811,6 +823,13 @@ def finish_tick(db, dash, note):
         record_tick(db, note)
     except Exception as e:
         log(f"[tick] could not record this tick: {error_text(e, 160)}")
+    if db is not None and note.outcome not in ("locked", "updated"):
+        # Watch again now that this tick's own error is in the ticks table: a commit whose ticks die before
+        # self_update() still rolls back after ROLLBACK_AFTER_FAILURES of them.
+        try:
+            update.Updater().watch(db)
+        except Exception as e:
+            log(f"[update] watch failed: {error_text(e, 160)}")
     if dash is None:
         return
     if db is None:                                  # the database cannot be opened: say so with what this tick knows
@@ -1572,19 +1591,28 @@ def tick(args):
             note.busy = busy_from_lock(db, holder)
             return
         db = store.connect()
+        # Every step before self_update() is survived (and recorded): a bug in one of them must never keep the tick
+        # from the rollback watch and from adopting a fix from main. finish_tick() watches again after the ticks row.
         try:
             with RunLock():                         # holding it proves every 'running' row of another process is dead
                 note.reaped += reap_dead_runs(db, dash)
         except Locked:
             pass
+        except Exception as e:
+            _tick_error("closing dead runs", e)
         state = safe(dash.state, what="pull state") if dash else None
         # When the dashboard cannot be reached, keep honouring the last settings (paused / disabled sites) it gave us.
         settings = (state.get("settings") or {}) if state is not None else cached_settings(db)
-        register_sites(settings)
-        power.sync_wake_task(db, settings.get("daily_run_time") or config.DAILY_RUN_TIME)
         hidden = settings.get("run_hidden") is True
-        power.note_tick(db, hidden)
-        power.sync_task_action(db, hidden)
+        for what, step in (("registering sites", lambda: register_sites(settings)),
+                           ("the wake task", lambda: power.sync_wake_task(
+                               db, settings.get("daily_run_time") or config.DAILY_RUN_TIME)),
+                           ("power.note_tick", lambda: power.note_tick(db, hidden)),
+                           ("power.sync_task_action", lambda: power.sync_task_action(db, hidden))):
+            try:
+                step()
+            except Exception as e:
+                _tick_error(what, e)
         if self_update(args, db, dash, settings) == "updated":
             note.outcome = "updated"
             print("Engine updated; the next tick runs the new version.")

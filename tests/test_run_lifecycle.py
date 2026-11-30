@@ -256,6 +256,33 @@ class RunEnds(Sandbox):
         self.assertFalse(seen["lock_after_deadline"], "the deadline released the lock")
         self.assertEqual([c[2] for c in dash.named("run_finish")], ["failed"], "the later 'ok' does not overwrite it")
 
+    def test_the_deadline_fires_while_a_log_call_is_stuck_on_the_console(self):
+        """LC-4: the main thread is inside util.log() with print() blocked (Mark mode, the Pause key, a hung conhost),
+        holding the log lock. The deadline must still record the timeout in the run log, close the row and exit."""
+        import threading
+        exited = threading.Event()
+        util.open_log("run")
+        self.addCleanup(setattr, util, "_console_stuck", False)
+        rec = ie.RunRecord(self.db, None, "schedule")
+        rec.run_id = None
+        rec.local_id = self.db.execute("INSERT INTO local_runs(started_at, status, trigger, pid, log_path) "
+                                       "VALUES(?, 'running', 'schedule', ?, ?)",
+                                       (util.now_iso(), os.getpid(), str(util.LOG_PATH))).lastrowid
+        self.db.commit()
+        with patch.object(ie.os, "_exit", lambda code: exited.set()), patch.object(ie, "DEADLINE_LOG_WAIT_S", 0.5), \
+                patch.object(ie, "log", util.log):
+            util._log_lock.acquire()
+            try:
+                threading.Thread(target=rec._watch, args=(1, 60), daemon=True).start()
+                fired = exited.wait(10)
+            finally:
+                util._log_lock.release()
+        self.assertTrue(fired, "the deadline stopped the run although a log() call held the lock")
+        row = self.db.execute("SELECT status, error FROM local_runs WHERE rowid=?", (rec.local_id,)).fetchone()
+        self.assertEqual(row["status"], "failed")
+        self.assertTrue(row["error"].startswith("timed out during"), row["error"])
+        self.assertIn("[deadline]", Path(util.LOG_PATH).read_text(encoding="utf-8"))
+
     def test_a_daily_run_ends_with_the_connection_check(self):
         from engine import doctor
         with patch.object(ie, "pipeline", return_value=({}, {}, {}, None)), \
@@ -357,6 +384,27 @@ class Access(Sandbox):
         self.clients(ok=False, unreachable=True)
         self.assertEqual(self.wp_alerts(), [])
         self.assertNotIn("wp_login", store.get_meta(self.db, "a.example"))
+
+    def test_a_site_that_is_down_is_not_a_refused_password(self):
+        """LC-3: a stopped origin behind Cloudflare (522), a maintenance page (503) or a rate limit (429) answers the
+        login check with no word about the password: no 'create a new application password' alert. A 401 is one."""
+        from types import SimpleNamespace
+        creds = [("tester", "abcd efgh ijkl mnop qrst uvwx"), ("admin", "second-saved-password")]
+        for status, alert in ((522, False), (503, False), (429, False), (404, False), (401, True), (403, True)):
+            with self.subTest(status=status):
+                self.db.execute("DELETE FROM alerts")
+                calls = []
+
+                def get(self_, url, **kw):
+                    calls.append(url)
+                    return SimpleNamespace(status_code=status)
+                with patch.object(ie.wp.requests.Session, "get", get), \
+                        patch.object(ie.wp, "wp_sites", side_effect=lambda sites: list(sites)), \
+                        patch.object(ie.wp, "_candidates", return_value=creds), \
+                        patch.object(ie.wp, "site_dir", return_value="09-a"), patch.object(ie.wp, "log"):
+                    self.assertEqual(ie.wp_clients(["a.example"], self.db), {})
+                self.assertEqual(bool(self.wp_alerts()), alert)
+                self.assertEqual(len(calls), len(creds) if alert else 1, "a site that is down is asked once")
 
     def test_a_working_login_is_recorded(self):
         self.assertEqual(list(self.clients(ok=True)), ["a.example"])

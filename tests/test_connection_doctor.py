@@ -129,7 +129,7 @@ class DoctorTests(unittest.TestCase):
     def test_no_credentials_folder_names_the_exact_path(self):
         row = self.site_row(self.collect(folder=None), "outdoormisting.com")
         self.assertEqual(row["wordpress"], "no_credentials_folder")
-        expected = str(config.PORTFOLIO / "outdoormisting" / "credentials.txt")
+        expected = str(config.PORTFOLIO / "outdoormisting.com" / "credentials.txt")     # bound to that domain only (SEC-1)
         self.assertIn(expected, row["detail"]["wordpress"])
         self.assertIn(expected, row["fix"]["wordpress"])
 

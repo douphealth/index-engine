@@ -25,6 +25,7 @@ export const SILENT_AFTER = 40 * MIN;          // a tick every 10 minutes: four 
 export const BUSY_SILENT_AFTER = 150 * MIN;    // a run stops itself after 1 h 45 min
 export const ESCALATE_AFTER = 3 * HOUR;
 const MISSING_GRACE = 2 * HOUR;
+const RUN_SLACK = 15 * MIN;                    // a daily run stamped this much before its due time still counts
 const BACK_GRACE = 45 * MIN;                   // after an outage the PC needs a moment to start the day's run
 const HOLD_MAX = 12 * HOUR;                    // what quiet hours held back and is older than this is dropped
 const STUCK_RUN = 3 * HOUR;
@@ -57,7 +58,11 @@ export function config(settings = {}) {
 
 // The PC's UTC offset in minutes from its heartbeat, else the last one seen; null when never reported.
 export function utcOffset(engineHealth, state) {
-  const v = isObj(engineHealth) && isObj(engineHealth.pc) ? engineHealth.pc.utc_offset_min : undefined;
+  const pc = isObj(engineHealth) && isObj(engineHealth.pc) ? engineHealth.pc : null;
+  // An engine from before BE-5 sends its default block ({utc_offset_min: 0, db_mb: 0, disk_free_gb: 0, ...}) when it
+  // could not read the PC's facts: that 0 is no offset, and taking it moved quiet hours to UTC for that cron run.
+  const placeholder = pc && pc.utc_offset_min === 0 && !Number(pc.db_mb) && !Number(pc.disk_free_gb);
+  const v = pc && !placeholder ? pc.utc_offset_min : undefined;
   if (Number.isInteger(v) && Math.abs(v) <= 14 * 60) return v;
   return state && Number.isInteger(state.utc_offset_min) ? state.utc_offset_min : null;
 }
@@ -215,7 +220,9 @@ function dailyRunRule(ctx) {
   // While the PC is silent the silent message says it all; once it is back, give it time to start the day's run.
   if (isObj(state.outage) && !state.outage.ended_at && cfg.enabled && cfg.kinds.has("engine_silent")) return;
   if (state.back_at && now - time(state.back_at) < BACK_GRACE) return;
-  const runs = (snapshot.runs || []).filter((r) => DAILY_TRIGGERS.has(r.trigger) && (time(r.started_at) ?? 0) >= due);
+  // The engine starts the run when its own clock reaches the time and the server stamps started_at: a PC clock a few
+  // seconds fast put the run before `due` and raised a false 'no run has started' (BE-4).
+  const runs = (snapshot.runs || []).filter((r) => DAILY_TRIGGERS.has(r.trigger) && (time(r.started_at) ?? 0) >= due - RUN_SLACK);
   if (runs.some((r) => r.status === "ok")) { state.missing_date = today; return; }
   if (runs.some((r) => r.status === "running")) return;
   const g = gate("daily_run_missing");

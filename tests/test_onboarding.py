@@ -423,6 +423,29 @@ class SafeOnboarding(Base):
         self.assertEqual((meta["gsc_known"], meta["gsc_lost_at"]), ("sc-domain:old.com", None))
         self.assertIs(store.get_meta(self.db, "__engine__")["google_lookup"]["ok"], True)
 
+    def test_one_new_site_is_onboarded_after_a_listing_that_lacks_it(self):
+        """net-2: `onboard --site new.shop`, `run --site new.shop` or a fresh tick resolve only the new site: the
+        listing answered (with old.com), new.shop is not in it, and that is no reason to call the list unavailable."""
+        client, _ = self.gsc(fails=0, entries=[{"siteUrl": "sc-domain:old.com", "permissionLevel": "siteOwner"}])
+        props = google.resolve_properties(self.db, client, ["new.shop"])
+        self.assertEqual(props, {})
+        g = FakeGoogle()
+        got, _ = onboard.run(self.db, ["new.shop"], sa={"x": 1}, props=props, g=g, dns=self.dns, force=True)
+        self.assertEqual(got, {"new.shop": "sc-domain:new.shop"})
+        self.assertNotIn("[onboard] skipped: Search Console site list unavailable", self.logs)
+        bclient = bing.BingClient("k" * 32, http=FlakyBing(fails=0, entries=[{"Url": "https://old.com/", "IsVerified": True}]))
+        bsites = bing.resolve_sites(self.db, bclient, ["new.shop"])
+        self.assertEqual(onboard.wanted(self.db, ["new.shop"], bclient=FakeBing(), bsites=bsites, force=True),
+                         ([], ["new.shop"]))
+
+    def test_an_empty_account_listing_while_sites_are_known_skips_the_half(self):
+        client, _ = self.gsc(fails=0, entries=[])
+        props = google.resolve_properties(self.db, client, ["new.shop"])
+        g = FakeGoogle()
+        got, _ = onboard.run(self.db, ["new.shop"], sa={"x": 1}, props=props, g=g, dns=self.dns)
+        self.assertEqual((got, g.calls), ({}, []))
+        self.assertIn("[onboard] skipped: Search Console site list unavailable", self.logs)
+
     def test_an_empty_list_while_sites_are_known_skips_the_half(self):
         g = FakeGoogle()
         got, _ = onboard.run(self.db, ["new.shop"], sa={"x": 1}, props={}, g=g, dns=self.dns)

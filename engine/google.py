@@ -65,8 +65,10 @@ class GSCClient:
         return s
 
     def _read(self, method, url, what, **kw):
-        """A read call, tried again on a dropped connection, a timeout or a 5xx (util.retrying)."""
-        return retrying(lambda: self._s().request(method, url, **kw), what=f"[google] {what}")
+        """A read call, tried again on a dropped connection, a timeout or a 5xx (util.retrying). Network failures are
+        recognised anywhere in the exception's chain (is_transient): the first call of a new client fetches its access
+        token, and google-auth wraps a requests error from that fetch in its own TransportError (net-7)."""
+        return retrying(lambda: self._s().request(method, url, **kw), retry_on=is_transient, what=f"[google] {what}")
 
     def list_sites(self):
         r = self._read("GET", API + "/sites", "sites.list", timeout=60)
@@ -188,7 +190,9 @@ def resolve_properties(db, client, sites):
         log(f"[google] sites.list failed ({err_text(e)}); using the properties stored by earlier runs")
         store.set_meta(db, "__engine__", google_lookup={"ok": False, "at": now_iso()})
         return stored_properties(db, sites)
-    store.set_meta(db, "__engine__", google_lookup={"ok": True, "at": now_iso()})
+    # entries: how many properties the account listed, which onboarding reads to tell an empty listing (a failed
+    # lookup in disguise) from a listing that simply lacks the sites asked about.
+    store.set_meta(db, "__engine__", google_lookup={"ok": True, "at": now_iso(), "entries": len(entries)})
     perms = {e.get("siteUrl"): e.get("permissionLevel") for e in entries}
     out = {}
     for site in sites:
@@ -308,10 +312,20 @@ def error_is_transient(text):
     return str(text or "").startswith(TRANSIENT_PREFIXES)
 
 
-def error_due(text, last_attempt_at):
-    """Whether a URL whose last inspection failed with `text` may be tried again now."""
+TRANSIENT_BACKOFF = 4           # each failed try in a row waits this many times longer: 30 min, 2 h, 8 h, then a day
+
+
+def error_due(text, last_attempt_at, failures=None):
+    """Whether a URL whose last inspection failed with `text` may be tried again now. A network or server failure is
+    tried again after ERROR_RETRY_MINUTES, then after 4 and 16 times that as it keeps failing (`failures`: the tries
+    that failed in a row), then once a day, as a URL Google refused is. A URL that always gets HTTP 500 cost 3 quota
+    units every 30 minutes before (net-3)."""
     age = days_since(last_attempt_at)
-    wait_days = config.ERROR_RETRY_MINUTES / 1440 if error_is_transient(text) else 1
+    if not error_is_transient(text):
+        wait_days = 1
+    else:
+        n = max(1, int(failures or 1))
+        wait_days = min(1, config.ERROR_RETRY_MINUTES * TRANSIENT_BACKOFF ** (n - 1) / 1440)
     return age is None or age >= wait_days
 
 
@@ -320,7 +334,7 @@ def inspection_candidates(db, site, include_taxonomy=False):
     from .triage import value_score
     rows = db.execute("""
         SELECT u.url, u.kind, u.lastmod, a.status, a.noindex, a.canonical_state, a.hops, a.robots_google,
-               g.inspected_at, g.last_attempt_at, g.coverage, g.verdict, g.error AS gerr,
+               g.inspected_at, g.last_attempt_at, g.coverage, g.verdict, g.error AS gerr, g.error_count,
                COALESCE(p.gsc_recent_impr,0) AS recent, COALESCE(p.gsc_clicks,0) AS gsc_clicks,
                COALESCE(p.gsc_impr,0) AS gsc_impr, COALESCE(p.bing_clicks,0) AS bing_clicks,
                COALESCE(p.bing_impr,0) AS bing_impr, a.words, o.requested_at,
@@ -340,7 +354,7 @@ def inspection_candidates(db, site, include_taxonomy=False):
         st = state_of(r["coverage"], r["verdict"])
         # A failed call is tried again later, never over the last valid verdict: after 30 minutes when the network or
         # Google's server failed, after a day when Google refused the URL itself.
-        if r["gerr"] and not error_due(r["gerr"], r["last_attempt_at"]):
+        if r["gerr"] and not error_due(r["gerr"], r["last_attempt_at"], r["error_count"]):
             continue
         age = days_since(r["inspected_at"])
         if st is not None and age is not None and age < config.REINSPECT_DAYS.get(st, 10):
@@ -581,10 +595,10 @@ class _Inspection:
                 alerts.add(db, site, url, "newly_indexed", "good", f"Google indexed this page (was: {prev['coverage']}).")
         if res.get("error"):
             # Preserve the last successful inspection and its crawl/indexation evidence.
-            db.execute("""INSERT INTO gsc(url, property, error, last_attempt_at)
-                          VALUES(?,?,?,?)
+            db.execute("""INSERT INTO gsc(url, property, error, last_attempt_at, error_count)
+                          VALUES(?,?,?,?,1)
                           ON CONFLICT(url) DO UPDATE SET error=excluded.error,
-                            last_attempt_at=excluded.last_attempt_at""",
+                            last_attempt_at=excluded.last_attempt_at, error_count=COALESCE(gsc.error_count, 0) + 1""",
                        (url, prop, res["error"], now))
         else:
             db.execute("""INSERT OR REPLACE INTO gsc(url, property, inspected_at, verdict, coverage, indexing_state,
@@ -629,7 +643,7 @@ class _Inspection:
 def _transient_rows(db, sites):
     marks = ",".join("?" * len(sites))
     rows = db.execute(f"""
-        SELECT g.url, g.error, g.last_attempt_at, g.inspected_at, u.site, u.kind, u.lastmod, a.words,
+        SELECT g.url, g.error, g.last_attempt_at, g.error_count, g.inspected_at, u.site, u.kind, u.lastmod, a.words,
                COALESCE(p.gsc_clicks,0) AS gsc_clicks, COALESCE(p.gsc_impr,0) AS gsc_impr,
                COALESCE(p.bing_clicks,0) AS bing_clicks, COALESCE(p.bing_impr,0) AS bing_impr
         FROM gsc g JOIN urls u ON u.url=g.url LEFT JOIN audits a ON a.url=g.url LEFT JOIN perf p ON p.url=g.url
@@ -644,7 +658,8 @@ def retry_transient(db, client, sites, max_total=40, workers=4):
     from .triage import value_score
     props = {s: store.get_meta(db, s).get("gsc_property") for s in sites}
     props = {s: p for s, p in props.items() if p}
-    rows = [r for r in _transient_rows(db, list(props)) if error_due(r["error"], r["last_attempt_at"])] if props else []
+    rows = [r for r in _transient_rows(db, list(props))
+            if error_due(r["error"], r["last_attempt_at"], r["error_count"])] if props else []
     rows.sort(key=lambda r: (r["inspected_at"] is not None, -value_score(r), r["url"]))
     urls = [r["url"] for r in rows[:max_total]]
     if not urls:

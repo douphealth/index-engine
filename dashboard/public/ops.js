@@ -37,7 +37,8 @@ function viewPrune(params) {
   const rows = all.filter((p) => !v.site || p.site === v.site);
   const { node: bar, shown } = queueBar("prune", v, rows, all);
   const cap = QUEUES.prune.cap();
-  const waitingRows = rows.filter((p) => p.status === "proposed");
+  // Waiting on the owner: proposed rows on live sites, the same count as the badge and the Approvals hub (UI-5).
+  const waitingRows = rows.filter((p) => p.status === "proposed" && !isPaused(p.site));
   const perSite = [...new Set(waitingRows.map((p) => p.site))].map((s) => waitingRows.filter((p) => p.site === s).length);
   const days = perSite.length ? Math.ceil(Math.max(...perSite) / Math.max(1, cap)) : 0;
   const excluded = Object.entries(PRUNE_EXCLUDED).map(([s, why]) => h("li", {}, h("b", { text: s }), ` ${why}`));

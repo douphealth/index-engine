@@ -85,6 +85,15 @@ class Dash:
 
     def alerts(self, items, resolved=None):
         self.calls.append((list(items), list(resolved or [])))
+        return {"ok": True, "received": len(items), "resolved": len(resolved or [])}     # what the endpoint answers
+
+
+class OldEndpoint(Dash):
+    """The new client against the dashboard from before resolutions: it reads only {alerts} and answers {ok, received}."""
+
+    def alerts(self, items, resolved=None):
+        self.calls.append((list(items), list(resolved or [])))
+        return {"ok": True, "received": len(items)}
 
 
 class OldDash:
@@ -147,6 +156,40 @@ class PageAlerts(unittest.TestCase):
         self.assertEqual(alerts.resolve_cleared(self.db), 1)
         self.assertEqual(alert_rows(self.db, "dropped_from_google")[0]["resolved_reason"], "The page is back in Google's index.")
 
+    def test_a_later_inspection_that_still_says_not_indexed_keeps_the_alert_open(self):
+        """SIG-1 (#273): triage read the page as INDEXED from older impressions while the inspection after the alert still
+        said 'Crawled - currently not indexed'; the alert must not close as 'back in Google's index'."""
+        u = page(self.db, "/earner/", clicks=25)
+        alerts.add(self.db, SITE, u, "dropped_from_google", "high", "Google no longer indexes this page: Crawled - currently not indexed.")
+        self.db.execute("UPDATE alerts SET at=?", (iso(5),))
+        self.db.execute("INSERT INTO triage(url, site, bucket) VALUES(?,?,'INDEXED')", (u, SITE))
+        self.db.execute("INSERT INTO gsc(url, inspected_at, coverage, verdict) VALUES(?,?,?,?)",
+                        (u, iso(2), "Crawled - currently not indexed", "NEUTRAL"))
+        self.assertEqual(alerts.resolve_cleared(self.db), 0)
+        self.db.execute("UPDATE gsc SET coverage='Submitted and indexed', verdict='PASS' WHERE url=?", (u,))
+        self.assertEqual(alerts.resolve_cleared(self.db), 1)
+
+    def test_urgent_alerts_from_before_the_stakes_policy_are_regrouped_once(self):
+        """SIG-5: open high single-page alerts raised before page_stakes kept Today red with low-stakes pages."""
+        quiet, earner, dropped = page(self.db, "/quiet/"), page(self.db, "/earner/", clicks=34), page(self.db, "/gone/")
+        for u in (quiet, earner):
+            self.db.execute("UPDATE audits SET noindex=1, noindex_src='meta' WHERE url=?", (u,))
+        for u, kind in ((quiet, "became_blocked"), (earner, "became_blocked"), (dropped, "dropped_from_google")):
+            self.db.execute("INSERT INTO alerts(at, site, url, kind, severity, message, pushed) VALUES(?,?,?,?,'high',?,1)",
+                            (iso(10), SITE, u, kind, "Google no longer indexes this page: Crawled - currently not indexed."))
+        self.assertEqual(alerts.resolve_cleared(self.db), 2)
+        rows = {r["url"]: r for r in alert_rows(self.db) if r["url"]}
+        self.assertIsNone(rows[earner]["resolved_at"], "a page with real traffic keeps its urgent alert")
+        for u in (quiet, dropped):
+            self.assertTrue(rows[u]["resolved_reason"].startswith("Regrouped under the new alert policy"), u)
+        groups = {r["kind"]: r for r in alert_rows(self.db) if r["url"] is None}
+        self.assertEqual({k: g["severity"] for k, g in groups.items()}, {"pages_blocked": "warn", "pages_dropped": "warn"})
+        self.assertIn(json.dumps(quiet), groups["pages_blocked"]["data"])
+        self.assertIn(json.dumps(dropped), groups["pages_dropped"]["data"])
+        self.db.execute("INSERT INTO alerts(at, site, url, kind, severity, message) VALUES(?,?,?,'dropped_from_google','high','x')",
+                        (iso(0), SITE, page(self.db, "/later/")))
+        self.assertEqual(alerts.resolve_cleared(self.db), 0, "once per database: later alerts follow the policy they were raised under")
+
     def test_a_dropped_group_resolves_the_same_way(self):
         u = page(self.db, "/quiet/")
         alerts.add(self.db, SITE, u, "dropped_from_google", "high", "Google no longer indexes this page: Crawled - currently not indexed.")
@@ -191,9 +234,24 @@ class SiteAlerts(unittest.TestCase):
         self.assertEqual(alerts.resolve_cleared(self.db), 0, "still failing")
         for u in self.urls:
             self.db.execute("UPDATE audits SET checked_at=?, status=200 WHERE url=?", (util.now_iso(), u))
-        self.assertEqual(alerts.resolve_cleared(self.db), 3)
+        self.assertEqual(alerts.resolve_cleared(self.db), 2, "site_failing also waits for an audit the breaker did not stop")
+        store.set_meta(self.db, SITE, last_clean_audit_at=util.now_iso())
+        self.assertEqual(alerts.resolve_cleared(self.db), 1)
         self.assertEqual(alert_rows(self.db, "site_unavailable")[0]["resolved_reason"],
                          "30 of 30 pages fetched since answered normally.")
+
+    def test_a_site_that_still_answers_404_keeps_its_failing_alert(self):
+        """SIG-2: the breaker trips on a 404 streak (tenderatlas.shop's D1 read cap makes real pages answer 404); pages
+        that still answer 404 are the outage, not the site answering normally, and the alert must not alternate."""
+        self.raise_("site_failing")
+        self.raise_("site_unavailable")
+        for u in self.urls:
+            self.db.execute("UPDATE audits SET checked_at=?, status=404 WHERE url=?", (util.now_iso(), u))
+        store.set_meta(self.db, SITE, last_clean_audit_at=util.now_iso())   # a 404-only site never trips the breaker
+        self.assertEqual(alerts.resolve_cleared(self.db), 0)
+        for u in self.urls:
+            self.db.execute("UPDATE audits SET checked_at=?, status=200 WHERE url=?", (util.now_iso(), u))
+        self.assertEqual(alerts.resolve_cleared(self.db), 2)
 
     def crawl_day(self, day, n, bad):
         self.db.execute("CREATE TABLE IF NOT EXISTS crawl_hits(site TEXT, day TEXT, bot TEXT, path TEXT, status INT, hits INT)")
@@ -222,7 +280,33 @@ class SiteAlerts(unittest.TestCase):
         self.assertEqual(alerts.resolve_cleared(self.db), 0, "560 to 1,120 is still a clear drop")
         self.db.execute("UPDATE traffic_daily SET clicks=40")
         self.assertEqual(alerts.resolve_cleared(self.db), 1)
-        self.assertIn("Bing clicks are stable again", alert_rows(self.db, "traffic_drop_bing")[0]["resolved_reason"])
+        self.assertIn("Bing clicks are back near their earlier level", alert_rows(self.db, "traffic_drop_bing")[0]["resolved_reason"])
+
+    def test_an_unchanged_traffic_drop_is_not_cleared_and_raised_again(self):
+        """SIG-3: frenchyfab.com's Bing clicks hovered around z = -3 at a ~32% fall (declining, stable, declining...):
+        one alert, not a raise and a false 'stable again' every few days."""
+        from engine import revival, traffic
+
+        def load(end, prev, now):
+            self.db.execute("DELETE FROM traffic_daily")
+            e = dt.date.fromisoformat(end)
+            for k in range(56):
+                n = now if k < 28 else prev
+                self.db.execute("INSERT INTO traffic_daily(site, day, src, clicks, impr) VALUES(?,?,?,?,?)",
+                                (SITE, (e - dt.timedelta(days=k)).isoformat(), "bing", n // 28 + (1 if k % 28 < n % 28 else 0), 100))
+        for end, prev, now in (("2026-11-23", 151, 103), ("2026-11-24", 147, 103), ("2026-11-26", 147, 98),
+                               ("2026-11-27", 147, 100)):
+            load(end, prev, now)
+            alerts.resolve_cleared(self.db)
+            revival.raise_alerts(self.db, {SITE: {"traffic": traffic.site_traffic(self.db, SITE)}})
+        rows = alert_rows(self.db, "traffic_drop_bing")
+        self.assertEqual(len(rows), 1, [r["resolved_reason"] for r in rows])
+        self.assertIsNone(rows[0]["resolved_at"], "a 32% fall is not 'stable again'")
+        load("2026-11-28", 147, 140)                     # clearly back
+        self.assertEqual(alerts.resolve_cleared(self.db), 1)
+        load("2026-11-29", 147, 100)                     # the same drop again within the week: not news
+        revival.raise_alerts(self.db, {SITE: {"traffic": traffic.site_traffic(self.db, SITE)}})
+        self.assertEqual(len(alert_rows(self.db, "traffic_drop_bing")), 1)
 
     def test_a_sitemap_that_recovered_or_settled_closes(self):
         self.raise_("sitemap_shrank", "Sitemaps now list 600 URLs, down from 1,000. Check for a plugin, Worker or setting change.")
@@ -326,6 +410,20 @@ class Push(unittest.TestCase):
                          "kept for a client that can send it")
 
 
+    def test_resolutions_an_older_dashboard_ignored_are_sent_again(self):
+        """SIG-6: the engine updates itself from main even when the dashboard deploy failed or lags; the old endpoint
+        drops 'resolved' and answers {ok, received}. Those resolutions must not be marked sent."""
+        self.db.execute("INSERT INTO alerts(at, site, url, kind, severity, message, pushed, resolved_at, resolved_reason) "
+                        "VALUES(?,?,NULL,'site_unavailable','high','down',1,?,'up')", (iso(2), SITE, iso(1)))
+        old = OldEndpoint()
+        alerts.push(old, self.db)
+        self.assertEqual(len(old.calls[0][1]), 1)
+        self.assertEqual(self.db.execute("SELECT resolved_pushed FROM alerts").fetchone()[0], 0)
+        new = Dash()
+        self.assertEqual(alerts.push(new, self.db), 1, "the next push, to a dashboard that takes them, sends it again")
+        self.assertEqual(self.db.execute("SELECT resolved_pushed FROM alerts").fetchone()[0], 1)
+
+
 class WithoutTheColumns(unittest.TestCase):
     def test_a_database_without_resolution_columns_is_left_alone(self):
         db = memory_db(resolution=False)
@@ -351,9 +449,13 @@ class LiveDatabaseCopy(unittest.TestCase):
             db.row_factory = sqlite3.Row
             add_resolution_columns(db)
             alerts.resolve_cleared(db)
-            done = {r[0] for r in db.execute("SELECT id FROM alerts WHERE resolved_at IS NOT NULL")}
+            reasons = {r[0]: r[1] for r in db.execute("SELECT id, resolved_reason FROM alerts WHERE resolved_at IS NOT NULL")}
             db.close()
-        self.assertLessEqual({29, 42, 262, 273, 33, 279, 358}, done)
+        self.assertLessEqual({29, 42, 262, 279, 358}, set(reasons))
+        # SIG-1: #273 and #33 were inspected after they were raised and still read 'Crawled - currently not indexed':
+        # older impressions do not make them 'back in Google's index' (a low-stakes one may be regrouped, SIG-5).
+        for i in (273, 33):
+            self.assertNotIn("back in Google's index", reasons.get(i) or "", i)
 
 
 if __name__ == "__main__":

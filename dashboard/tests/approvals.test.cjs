@@ -47,6 +47,17 @@ for (const q of QUEUES) {
     } finally { db.sql.close(); }
   });
 
+  test(`${q.name}: a row the owner kept (rejected) is never approved straight away; Reopen brings it back`, async () => {
+    // UI-2: a stale 'Approve all' or a prune sheet left open posted ids the owner had kept on another device.
+    const db = database(); try {
+      q.insert(db, ID, "rejected");
+      assert.equal((await owner(db, q, { ids: [ID], action: "approve" })).body.changed, 0);
+      assert.equal(row(db, q).status, "rejected");
+      assert.equal((await owner(db, q, { ids: [ID], action: "reopen" })).body.changed, 1);
+      assert.equal((await owner(db, q, { ids: [ID], action: "approve" })).body.changed, 1);
+    } finally { db.sql.close(); }
+  });
+
   test(`${q.name}: the normal path still works and unknown statuses or actions are refused`, async () => {
     const db = database(); try {
       q.insert(db, ID, "proposed");

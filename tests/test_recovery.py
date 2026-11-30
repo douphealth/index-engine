@@ -224,9 +224,15 @@ class NumbersThatReadRight(unittest.TestCase):
             return triage.classify(dict(base, **kw), {}, 0.5, None, None)[0]
         self.assertEqual(bucket(inspected_at="2026-11-29T08:00:00+00:00", impr_end="2026-11-28"), "CRAWLED_NOT_INDEXED",
                          "inspected after its last possible impression")
-        self.assertEqual(bucket(inspected_at="2026-11-28T08:00:00+00:00", impr_end="2026-11-28"), "INDEXED",
-                         "same day: the impressions may be newer")
-        self.assertEqual(bucket(inspected_at="2026-11-22T08:00:00+00:00", impr_end="2026-11-28"), "INDEXED")
+        # SIG-1: the impressions can be from any day of the 14 that end at impr_end; a verdict given inside that window
+        # may be the newer news, and it must stay newer when the next traffic pull moves impr_end on with no new evidence.
+        for end in ("2026-11-28", "2026-11-30", "2026-12-05"):
+            self.assertEqual(bucket(inspected_at="2026-11-28T08:00:00+00:00", impr_end=end), "CRAWLED_NOT_INDEXED", end)
+        self.assertEqual(bucket(inspected_at="2026-11-22T08:00:00+00:00", impr_end="2026-11-28"), "CRAWLED_NOT_INDEXED")
+        self.assertEqual(bucket(inspected_at="2026-11-15T08:00:00+00:00", impr_end="2026-11-28"), "CRAWLED_NOT_INDEXED",
+                         "first day of the window")
+        self.assertEqual(bucket(inspected_at="2026-11-14T08:00:00+00:00", impr_end="2026-11-28"), "INDEXED",
+                         "inspected before the window: every impression is newer than the verdict")
         self.assertEqual(bucket(inspected_at="2026-11-29T08:00:00+00:00"), "INDEXED", "no page trend: impressions decide as before")
         self.assertEqual(bucket(inspected_at="2026-11-29T08:00:00+00:00", impr_end="2026-11-28", coverage="Submitted and indexed"),
                          "INDEXED")

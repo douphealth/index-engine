@@ -119,7 +119,15 @@ class TaskAction(unittest.TestCase):
         for name in ("python.exe", "pythonw.exe"):
             (self.tmp / name).write_text("", encoding="utf-8")
         self.python, self.pythonw = self.tmp / "python.exe", self.tmp / "pythonw.exe"
-        for p in (patch.object(config, "OUT", self.tmp), patch.object(power, "log", lambda *a, **k: None)):
+        self.clock, self.on_sleep = [0.0], None
+
+        def sleep(s):
+            self.clock[0] += s
+            if self.on_sleep:
+                self.on_sleep()
+        for p in (patch.object(config, "OUT", self.tmp), patch.object(power, "log", lambda *a, **k: None),
+                  patch.object(power, "_clock", lambda: self.clock[0]), patch.object(power, "_sleep", sleep),
+                  patch.object(power, "keep_awake", lambda on: False)):
             p.start()
             self.addCleanup(p.stop)
         self.db = memory_db()
@@ -214,6 +222,39 @@ class TaskAction(unittest.TestCase):
         self.assertEqual(len(r.ps), n)
         self.sync(False, r)                                         # the owner turns it off and on again
         self.assertEqual(self.sync(True, r), "pythonw.exe")
+
+    def test_a_night_asleep_is_not_taken_for_broken_hidden_ticks(self):
+        """LC-2: the PC slept 11 h; at 10:31 the wake task (python.exe) and the main task (pythonw) start together. The
+        python tick must wait for the pythonw one instead of switching the task back with an urgent alert."""
+        r = TaskRunner()
+        self.sync(True, r)
+        n = len(r.ps)
+        night = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=11)).isoformat()
+        store.set_meta(self.db, "__engine__", last_pythonw_tick_at=night, task_action_at=night)
+        heal = dict(runner=r, platform="win32", live=True)
+        self.on_sleep = lambda: power.note_tick(self.db, True, exe=self.pythonw, **heal)    # the main task's tick
+        self.assertIsNone(power.note_tick(self.db, True, exe=self.python, **heal))
+        self.assertLessEqual(self.clock[0], power.WAIT_POLL_S, "it waited only until the hidden tick showed up")
+        self.assertEqual((len(r.ps), self.meta()["task_action"]), (n, "pythonw.exe"))
+        self.assertIsNone(self.meta().get("task_reverted_at"))
+        self.assertIsNone(self.db.execute("SELECT 1 FROM alerts WHERE kind='engine_task_reverted'").fetchone())
+
+    def test_a_main_task_that_produces_no_hidden_tick_is_switched_back_after_the_wait(self):
+        r = TaskRunner()
+        self.sync(True, r)
+        night = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=11)).isoformat()
+        store.set_meta(self.db, "__engine__", last_pythonw_tick_at=night, task_action_at=night)
+        self.assertEqual(power.note_tick(self.db, True, runner=r, platform="win32", live=True, exe=self.python), "reverted")
+        self.assertGreaterEqual(self.clock[0], power.WAIT_FOR_HIDDEN_S)
+
+    def test_a_recent_switch_counts_over_an_older_hidden_tick(self):
+        r = TaskRunner()
+        self.sync(True, r)
+        old = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=4)).isoformat()
+        recent = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=20)).isoformat()
+        store.set_meta(self.db, "__engine__", last_pythonw_tick_at=old, task_action_at=recent)
+        self.assertIsNone(power.note_tick(self.db, True, runner=r, platform="win32", live=True, exe=self.python))
+        self.assertEqual(self.clock[0], 0, "no wait: the switch 20 minutes ago is the latest sign")
 
     def test_a_python_tick_with_run_hidden_off_changes_nothing(self):
         r = TaskRunner()

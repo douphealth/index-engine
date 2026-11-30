@@ -131,6 +131,7 @@
 
   /** The newest run that is not a 10-minute fresh check: {status: 'done'|'late'|'failed'|'stopped'|'running'|'waiting'|'none',
       text, run, today}. 'today' says whether that run started today on the PC's clock. */
+  const FULL_TRIGGERS = ["schedule", "dashboard", "manual"];
   function dailyRunStatus(runs, settings, now) {
     now = nowOf(now);
     const state = { settings: settings || {} };
@@ -139,7 +140,9 @@
     const [hh, mm] = time.split(":").map(Number);
     const midnight = localMidnight(now, tz);
     const due = midnight + ((hh || 0) * 60 + (mm || 0)) * 60000;
-    const list = array(runs).filter((r) => r && r.trigger !== "fresh")
+    // Full runs only, as engine/publish.py FULL_TRIGGERS counts them: a 'publish' re-upload after a failed scheduled
+    // run is no daily run, and must not turn a failed day green (SIG-8). A row without a trigger predates them.
+    const list = array(runs).filter((r) => r && (!r.trigger || FULL_TRIGGERS.includes(r.trigger)))
       .sort((a, b) => (toMs(b.started_at) || 0) - (toMs(a.started_at) || 0));
     const run = list[0] || null;
     if (!run) return { status: "none", text: "No daily run yet", run: null, today: false };
@@ -268,13 +271,16 @@
     };
   }
 
-  /** Today's Request-indexing list: not ignored, not marked done in the last 14 days, not on a paused or demoted site. */
+  /** Today's Request-indexing list: not ignored, not marked done in the last 14 days, not on a paused or demoted site,
+      and not a page the prune queue takes out of Google (proposed, approved or applied): one of the ~10 daily manual
+      requests must never go to a page about to be noindexed (UI-4). The Requests page and the Approvals hub use it too. */
   function openRequests(c) {
     const urls = new Map(array(c.state.url_state).map((u) => [u.url, u]));
     const demoted = new Set(c.live.filter((s) => s.recovery && s.recovery.engine === "google"
       && ["collapsed", "severe_drop"].includes(s.recovery.state)).map((s) => s.site));
+    const pruned = new Set(array(c.state.prunes).filter((p) => p && ["proposed", "approved", "applied"].includes(p.status)).map((p) => p.url));
     return array(c.summary.requests).filter((r) => {
-      if (!r || !c.liveSet.has(r.site) || demoted.has(r.site)) return false;
+      if (!r || !c.liveSet.has(r.site) || demoted.has(r.site) || pruned.has(r.url)) return false;
       const u = urls.get(r.url);
       return !(u && (Number(u.ignored) || (u.requested_at && ageMin(u.requested_at, c.now) < REQUEUE_DAYS * 1440)));
     });
@@ -461,18 +467,25 @@
       }
     }
     // Alert-derived items: one per site and kind, from per-event alerts only.
-    for (const g of groupAlerts(c.alerts.filter((a) => isEventKind(a.kind)))) {
-      if (g.kind === "engine_offline" && es.level === "bad") continue;
-      if (g.kind === "engine_run_killed" && (d.status === "stopped" || d.status === "failed")) continue;
-      if ((g.kind === "site_unavailable" || g.kind === "site_failing") && covered.has(`${g.site}|down`)) continue;
-      if (g.site && c.disabled.has(g.site)) continue;
-      const n = g.alerts.length;
-      const text = ALERT_TEXT[g.kind] || ((m, s) => `${s ? `${s}: ` : ""}${g.kind.replace(/_/g, " ")}`);
-      const [cta, href] = ALERT_GO[g.kind] || ["See alerts", (s) => (s ? siteHref("alerts", s) : "#/alerts")];
-      const high = g.severity === "high";
-      add({ key: `alert:${g.site}:${g.kind}`, kind: "alert", alertKind: g.kind, tier: high ? 0 : 2, rank: high ? (ALERT_RANK[g.kind] ?? 5) : 5,
-        site: g.site || null, cta, href: href(g.site), ids: g.ids, count: n, severity: g.severity,
-        title: text(n, g.site || "your sites"), why: `${g.alerts[0].message || ""}${n > 1 ? ` (and ${n - 1} more like it)` : ""}` });
+    for (const grp of groupAlerts(c.alerts.filter((a) => isEventKind(a.kind)))) {
+      if (grp.kind === "engine_offline" && es.level === "bad") continue;
+      if (grp.kind === "engine_run_killed" && (d.status === "stopped" || d.status === "failed")) continue;
+      if ((grp.kind === "site_unavailable" || grp.kind === "site_failing") && covered.has(`${grp.site}|down`)) continue;
+      if (grp.site && c.disabled.has(grp.site)) continue;
+      // The urgent card counts and quotes the high alerts only; the warnings of the same site and kind keep their own
+      // tier-2 card. One high alert must not make 88 routine warnings read as urgent (SIG-4).
+      const highs = grp.alerts.filter((a) => a.severity === "high"), rest = grp.alerts.filter((a) => a.severity !== "high");
+      for (const members of [highs, rest]) {
+        if (!members.length) continue;
+        const g = { ...grp, alerts: members, ids: members.map((a) => a.id), severity: members[0].severity };
+        const n = g.alerts.length;
+        const text = ALERT_TEXT[g.kind] || ((m, s) => `${s ? `${s}: ` : ""}${g.kind.replace(/_/g, " ")}`);
+        const [cta, href] = ALERT_GO[g.kind] || ["See alerts", (s) => (s ? siteHref("alerts", s) : "#/alerts")];
+        const high = g.severity === "high";
+        add({ key: `alert:${g.site}:${g.kind}${!high && highs.length ? ":warn" : ""}`, kind: "alert", alertKind: g.kind, tier: high ? 0 : 2,
+          rank: high ? (ALERT_RANK[g.kind] ?? 5) : 5, site: g.site || null, cta, href: href(g.site), ids: g.ids, count: n, severity: g.severity,
+          title: text(n, g.site || "your sites"), why: `${g.alerts[0].message || ""}${n > 1 ? ` (and ${n - 1} more like it)` : ""}` });
+      }
     }
 
     // ---- approvals (tier 1): the prune queue, cleanups and links that wait for the owner
@@ -954,6 +967,7 @@
     BROKEN_SET, EXCLUDED_SET, KNOWN, NOT_INDEXED, STRICT_SITES, TIER,
     derive, engineStatus, dailyRunStatus, dataFreshness, openAlerts, groupAlerts, portfolioTotals, blockers,
     priorities, needsYou, siteHealth, verdict, badges, pruneEvidence, ownerOnly,
+    openRequests: (summary, state, now) => openRequests(context(summary, state, now)),
     fmt, plural, dur, clock: (iso, state, now) => clock(iso, tzOffset(state, nowOf(now))),
   });
   root.IndexGuide = publicApi;

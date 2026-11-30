@@ -38,7 +38,12 @@ export const onRequestGet = handle(async ({ request, env }) => {
   const excluded = s.autonomous && s.autonomous_strict_sites === true ? [] : STRICT_SITES;
   // Paused sites (and sites whose changes are paused) get no autonomous work at all.
   const skip = JSON.stringify([...excluded, ...list(s.sites_disabled), ...list(s.writes_paused_sites)]);
-  let work = links.results;
+  // ... and none of their approved work either: the dashboard is the gate for every engine version, since an engine
+  // from before writes_paused_sites (it runs for up to an hour after a deploy) filters only sites_disabled. Undo
+  // requests still go: taking a change back only lowers the risk.
+  const paused = new Set([...list(s.sites_disabled), ...list(s.writes_paused_sites)]);
+  const allowed = (r) => r.status === "undo" || !paused.has(r.site);
+  let work = links.results.filter(allowed);
   if (s.link_autopilot) {
     const auto = await env.DB.prepare(
       `SELECT id, site, source, target, anchor, status FROM (
@@ -48,7 +53,7 @@ export const onRequestGet = handle(async ({ request, env }) => {
     ).bind(skip, LINKS_PER_SITE).all();
     work = work.concat(auto.results);
   }
-  let cleanupWork = cleanups.results;
+  let cleanupWork = cleanups.results.filter(allowed);
   if (s.autonomous) {
     // Owner-only cleanups (sources, disclaimers, safety notes...) are never applied without the owner's click.
     const auto = await env.DB.prepare(
@@ -65,6 +70,6 @@ export const onRequestGet = handle(async ({ request, env }) => {
     commands: commands.results.filter(c => c.kind === "run" || (c.kind === "doctor" && capabilities.includes("doctor"))).map((c) => ({ ...c, options: JSON.parse(c.options || "{}") })),
     links: work,
     cleanups: cleanupWork,
-    prunes: prunes.results,
+    prunes: prunes.results.filter(allowed),
   });
 });

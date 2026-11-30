@@ -144,7 +144,7 @@ class Paths(TickSandbox):
         self.assertIn("locked", self.ticks_log())
 
     def test_a_failing_tick_is_recorded_and_still_sends_its_heartbeat(self):
-        with patch.object(ie, "register_sites", side_effect=RuntimeError("settings went wrong")):
+        with patch.object(ie, "quick", side_effect=RuntimeError("settings went wrong")):
             with self.assertRaises(RuntimeError):
                 self.tick()
         rows = self.ticks()
@@ -169,6 +169,43 @@ class Paths(TickSandbox):
         self.assertEqual([r["outcome"] for r in self.ticks()], ["error", "idle"])
         self.assertEqual(self.dash.heartbeats[-1]["consecutive_errors"], 0)
 
+    def test_a_bug_before_self_update_is_survived_and_rolls_the_update_back(self):
+        """LC-1: a self-updated commit whose ticks die in note_tick (or the reaper, or the task switch) must still reach
+        the rollback watch: two such ticks roll it back, and the update check still runs on each tick."""
+        from engine import update
+        state_file = self.tmp / "update_state.json"
+        state_file.write_text(json.dumps({"updated_at": "2000-01-01T00:00:00+00:00", "updated_to": "b" * 40,
+                                          "updated_from": "a" * 40}), encoding="utf-8")
+        resets = []
+
+        class Upd(update.Updater):
+            def __init__(self, *a, **k):
+                super().__init__(state_file=state_file)
+
+            def head(self):
+                return "b" * 40
+
+            def git(self, *a, **k):
+                resets.append(a)
+
+            def check(self, db=None, force=False):
+                resets.append(("check",))
+                return "current"
+
+        bug = TypeError("unsupported operand type(s) for *: 'NoneType' and 'int'")
+        with patch.object(ie.update, "Updater", Upd), patch.object(ie.power, "note_tick", side_effect=bug),                 patch.object(ie.power, "sync_task_action", side_effect=KeyError("action")):
+            for _ in range(2):
+                ie.tick(ie.build_parser().parse_args(["tick"]))     # survives: the rest of the tick goes on
+        rows = self.ticks()
+        self.assertEqual([r["outcome"] for r in rows], ["error", "error"])
+        self.assertIn("(in power.note_tick)", rows[0]["error"])
+        self.assertIn("(in power.sync_task_action)", rows[0]["error"])
+        self.assertIn(("check",), resets, "the update check still runs, so a fix pushed to main is adopted")
+        self.assertIn(("reset", "--keep", "a" * 40), resets)
+        st = json.loads(state_file.read_text(encoding="utf-8"))
+        self.assertTrue(st.get("rolled_back_at"), "two ticks that died on an engine error roll the update back")
+        self.assertIn("b" * 40, st.get("rejected", []))
+
     def test_a_tick_that_cannot_open_its_database_still_reports(self):
         import sqlite3
         with patch.object(ie.store, "connect", side_effect=sqlite3.OperationalError("database is locked")):
@@ -180,6 +217,9 @@ class Paths(TickSandbox):
         self.assertEqual((p["last_tick"]["outcome"], p["consecutive_errors"]), ("error", 1))
         self.assertIn("database is locked", p["last_tick"]["error"])
         self.assertIn("error: OperationalError: database is locked", self.ticks_log())
+        # BE-5: even without its database the heartbeat carries the PC's real UTC offset, never a placeholder 0.
+        real = int((dt.datetime.now().astimezone().utcoffset() or dt.timedelta(0)).total_seconds() // 60)
+        self.assertEqual(p["pc"]["utc_offset_min"], real)
 
     def test_a_failed_fresh_run_is_one_failure_not_two(self):
         from engine import update

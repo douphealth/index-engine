@@ -57,20 +57,45 @@ def close_log():
 _held = threading.local()         # .lines: what a fetching thread has logged, printed when its result is taken
 
 
+_console_stuck = False            # set when a print() to the console never returned (see log_file_only)
+
+
+def _to_file(msg):
+    if _log_fh:
+        _log_fh.write(msg + "\n")
+        _log_fh.flush()
+
+
 def log(msg=""):
     msg = scrub(msg)
     lines = getattr(_held, "lines", None)
     if lines is not None:
         lines.append(msg)
         return
+    if _console_stuck:
+        try:
+            _to_file(msg)
+        except Exception:
+            pass
+        return
     with _log_lock:
+        _to_file(msg)                  # first: a console that stops taking output must not keep the line from the file
         try:
             print(msg, flush=True)
         except UnicodeEncodeError:
             print(msg.encode("ascii", "replace").decode(), flush=True)
-        if _log_fh:
-            _log_fh.write(msg + "\n")
-            _log_fh.flush()
+
+
+def log_file_only(wait_s=5):
+    """For the run deadline (LC-4): when another thread has held the log lock for wait_s (a print() blocked by a console
+    in Mark mode, the Pause key or a hung conhost), every later log() goes to the log file only, without the lock, so the
+    deadline can still record the timeout, close the run and exit. True when the console was found stuck."""
+    global _console_stuck
+    if _log_lock.acquire(timeout=wait_s):
+        _log_lock.release()
+        return False
+    _console_stuck = True
+    return True
 
 
 # ---------------------------------------------------------------- reading several sites at once
@@ -227,9 +252,13 @@ RETRY_STATUS = frozenset({500, 502, 503, 504})
 NETWORK = TRANSIENT + (urllib3.exceptions.ProtocolError, urllib3.exceptions.TimeoutError, urllib3.exceptions.SSLError,
                        RemoteDisconnected, ssl.SSLError, ConnectionError, TimeoutError)
 # Failures before the request reached the server: no connection, a connect timeout, a TLS handshake that failed.
-CONNECT_PHASE = (requests.exceptions.ConnectTimeout, requests.exceptions.SSLError, urllib3.exceptions.NewConnectionError,
-                 urllib3.exceptions.ConnectTimeoutError, urllib3.exceptions.SSLError, ssl.SSLError, ConnectionRefusedError,
-                 socket.gaierror)
+# Not every SSL error: urllib3 wraps an ssl.SSLError raised while READING the response (a bad record, a TLS alert from a
+# middlebox) into the same SSLError a failed handshake gives, and by then the server has the request. Only the two that
+# cannot come from that read count: a certificate that failed verification (handshake only) and an EOF in violation of
+# protocol (on a read, Python suppresses a ragged EOF and http.client reports RemoteDisconnected instead).
+CONNECT_PHASE = (requests.exceptions.ConnectTimeout, urllib3.exceptions.NewConnectionError,
+                 urllib3.exceptions.ConnectTimeoutError, ssl.SSLCertVerificationError, ssl.SSLEOFError,
+                 ConnectionRefusedError, socket.gaierror)
 _SECRET_PARAM = re.compile(r"(?i)\b(apikey|api_key|key|token|access_token)=[^&\s'\")]+")
 
 

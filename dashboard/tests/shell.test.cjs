@@ -106,10 +106,15 @@ test("after signing in, the owner lands on the page asked for, never on another 
   assert.equal(next("", "#/prune?site=mysticaldigits.com"), "/#/prune?site=mysticaldigits.com");
   assert.equal(next("?next=%2F", "#/prune?site=mysticaldigits.com"), "/#/prune?site=mysticaldigits.com");
   assert.equal(next("?next=%2Fworkspace%3Fsite%3Da.com"), "/workspace?site=a.com");
-  for (const bad of ["//evil.com", "https://evil.com/", "/\\evil.com", "javascript:alert(1)", "/\t/evil.com", "http:evil.com", "/login"]) {
+  for (const bad of ["//evil.com", "https://evil.com/", "/\\evil.com", "javascript:alert(1)", "/\t/evil.com", "http:evil.com", "/login",
+    "/.//evil.com", "/..//evil.com", "/a/..//evil.com", "/%2e//evil.com"]) {
     assert.equal(next(`?next=${encodeURIComponent(bad)}`, "#/runs"), "/#/runs", bad);
   }
   assert.equal(next("?next=//evil.com"), "/");
+  for (const bad of ["/.//evil.example/x", "/a/..//evil.example", "/%2e//evil.example"]) {
+    const to = new URL(next(`?next=${encodeURIComponent(bad)}`), "https://dash.example");
+    assert.equal(to.origin, "https://dash.example", `${bad} -> ${to.href}`);
+  }
   assert.equal(next("", "not-a-hash"), "/");
 });
 

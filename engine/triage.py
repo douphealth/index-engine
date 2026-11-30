@@ -9,6 +9,7 @@ traffic and crawl status, the internal link graph and near-duplicate detection. 
     request can actually help.
 Read-only. It recommends; it never edits a site.
 """
+import datetime as dt
 import json
 import math
 import re
@@ -143,11 +144,20 @@ def link_graph(db, site, urls):
 
 
 def verdict_is_newer(r, st):
-    """True when Google's not-indexed verdict was given after the last day the page's impressions can be from (the end
-    of its Search data, page_trend): the impressions are older news than the verdict. Recent impressions otherwise count
-    as indexed. On 30 Nov 2026, 72 pages read as indexed from impressions while their latest inspection said not indexed."""
+    """True when Google's not-indexed verdict may be newer than the page's recent impressions: it was given after the
+    first day of the impression window (the EVIDENCE_DAYS that end at its Search data end, page_trend), so the
+    impressions can be older news than the verdict. Comparing with the window's end instead let every verdict lose to
+    impressions from before it as soon as the next traffic pull moved the end past it (SIG-1). Recent impressions
+    otherwise count as indexed. On 30 Nov 2026, 72 pages read as indexed from impressions while their latest
+    inspection said not indexed."""
     end, at = _g(r, "impr_end", None), _g(r, "inspected_at", None)
-    return st in ("crawled", "discovered", "unknown") and bool(end and at) and str(at)[:10] > str(end)[:10]
+    if st not in ("crawled", "discovered", "unknown") or not (end and at):
+        return False
+    try:
+        start = dt.date.fromisoformat(str(end)[:10]) - dt.timedelta(days=config.EVIDENCE_DAYS - 1)
+    except ValueError:
+        return False
+    return str(at)[:10] >= start.isoformat()
 
 
 def classify(r, inl, audit_coverage, dup, dup_title, site=""):

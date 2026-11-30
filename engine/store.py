@@ -162,6 +162,9 @@ MIGRATIONS = [
     # One row per scheduler tick (idle|fresh|run|dashboard|doctor|locked|updated|error), kept 30 days.
     "CREATE TABLE IF NOT EXISTS ticks(at TEXT, outcome TEXT, ms INT, error TEXT)",
     "CREATE INDEX IF NOT EXISTS ticks_at ON ticks(at)",
+    # Inspections of this URL that failed in a row on the network or Google's server: the wait before the next try
+    # grows with it (google.error_due), so a URL Google keeps answering with a 5xx does not cost quota every 30 min.
+    "ALTER TABLE gsc ADD COLUMN error_count INT DEFAULT 0",
 ]
 
 

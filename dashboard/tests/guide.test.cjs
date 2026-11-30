@@ -370,3 +370,31 @@ test("the verdict: red for a high alert, amber for waiting work, green when noth
   const busy = seen(2, { trigger: "schedule", started_at: ago(12), stage: "Google inspection" });
   assert.deepEqual([G.verdict({ sites: [] }, busy, NOW).level, G.verdict({ sites: [] }, busy, NOW).text], ["busy", "Working: daily run · Google inspection · 12 min"]);
 });
+
+test("SIG-4: one urgent alert never makes 88 warnings of the same site and kind read as urgent", () => {
+  const now = Date.parse("2026-11-30T19:00:00Z");
+  const iso = (m) => new Date(now - m * 60e3).toISOString();
+  const alerts = [{ id: 243, at: iso(9000), site: "gearuptofit.com", kind: "became_blocked", severity: "high", acked: 0,
+    message: "Was indexable, now noindex (meta). It earns clicks or is indexed." }];
+  for (let i = 0; i < 88; i++) alerts.push({ id: 100 + i, at: iso(9100), site: "gearuptofit.com", kind: "became_blocked", severity: "warn", acked: 0,
+    message: "Was indexable, now noindex (meta)." });
+  const state = { settings: { engine_last_seen: { value: { at: iso(3), version: "x" } } }, runs: [], alerts, prunes: [], cleanups: [], links: [], fixes: [] };
+  const summary = { generated_at: iso(60), full_run_at: iso(60), sites: [{ site: "gearuptofit.com", urls: 1414, counts: { INDEXED: 100 } }] };
+  const items = G.priorities(summary, state, now).filter((p) => p.kind === "alert");
+  const urgent = items.filter((p) => p.tier === 0), warn = items.filter((p) => p.tier === 2);
+  assert.deepEqual(urgent.map((p) => [p.count, p.ids]), [[1, [243]]]);
+  assert.ok(!/more like it/.test(urgent[0].why));
+  assert.deepEqual(warn.map((p) => p.count), [88]);
+  assert.ok(!/earns clicks/.test(warn[0].why), "the warnings keep their own words");
+});
+
+test("SIG-8: a 'publish' re-upload after a failed scheduled run is not the daily run", () => {
+  const now = Date.parse("2026-11-30T16:05:00Z");
+  const settings = { daily_run_time: { value: "10:30" } };
+  const runs = [{ id: 2, trigger: "publish", status: "ok", started_at: "2026-11-30T14:00:00Z", finished_at: "2026-11-30T14:01:00Z" },
+    { id: 1, trigger: "schedule", status: "failed", started_at: "2026-11-30T08:30:00Z", finished_at: "2026-11-30T08:40:00Z", error: "TypeError: x" }];
+  const d = G.dailyRunStatus(runs, settings, now);
+  assert.equal(d.status, "failed");
+  assert.equal(d.run.id, 1);
+  assert.equal(G.dailyRunStatus([{ trigger: "fresh", status: "ok", started_at: "2026-11-30T15:00:00Z" }, runs[1]], settings, now).status, "failed");
+});

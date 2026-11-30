@@ -185,6 +185,23 @@ class FreshSitemap(unittest.TestCase):
         fresh.acknowledge(self.db, got)
         self.assertEqual(self.meta()["fresh_sitemap_etag"], {ROOT: '"i2"'})
 
+    def test_an_index_without_lastmod_reads_every_child_over_the_checks(self):
+        """net-5: with no <lastmod> in the index every child is a candidate; the 5-child budget must walk on to child 6
+        and 7 instead of reading the same first five at every check."""
+        kids = [BASE + f"/sitemap-{i}.xml" for i in range(1, 8)]
+        pages = {ROOT: Resp(body=index(*[(k, None) for k in kids]))}
+        for i, k in enumerate(kids, 1):
+            pages[k] = Resp(body=urlset(*([(self.known[0], None)] + ([(BASE + "/brand-new/", None)] if i == 7 else []))))
+        server = self.serve(pages)
+        found = []
+        for _ in range(3):
+            self.later()
+            got = fresh.changed(self.db, [SITE])
+            found += [u for u, *_ in got.get(SITE, [])]
+            fresh.acknowledge(self.db, got)
+        self.assertIn(BASE + "/brand-new/", found)
+        self.assertEqual({u for u, _ in server.requests}, {ROOT, *kids})
+
     def test_new_pages_are_capped_per_tick_and_the_rest_come_next_time(self):
         new = [(BASE + f"/n{i:03d}/", None) for i in range(130)]
         self.serve({ROOT: Resp(body=urlset(*new), etag='"v2"')})

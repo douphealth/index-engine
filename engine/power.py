@@ -10,10 +10,12 @@ sync_task_action With the dashboard setting run_hidden on, the "Index Engine" ta
                  must write a file within 20 s); turning the setting off switches the task back. The wake task stays on
                  python.exe as the fallback.
 note_tick        Records each tick and which Python ran it. When a tick runs under python.exe (the wake task) while the
-                 main task is meant to use pythonw and no pythonw tick has run for 3 hours, the main task is switched back
-                 to python.exe and an urgent alert says so.
+                 main task is meant to use pythonw and no pythonw tick has run for 3 hours, nor within 15 minutes of that
+                 tick (after a night asleep both tasks start together), the main task is switched back to python.exe and
+                 an urgent alert says so.
 Nothing here needs administrator rights: the tasks belong to the signed-in owner.
 """
+import datetime as dt
 import os
 import subprocess
 import sys
@@ -21,7 +23,7 @@ import time
 from pathlib import Path
 
 from . import alerts, config, store
-from .util import days_since, log, now_iso
+from .util import days_since, log, now_iso, parse_ts
 
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
@@ -31,6 +33,9 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32
 CANARY_S = 20                       # pythonw must write its marker within this long before the task is switched
 REVERT_AFTER_H = 3                  # no pythonw tick for this long while the task should use it: switch back
 RETRY_AFTER_H = 1                   # a failed switch to pythonw (canary or Set-ScheduledTask) is tried again this often
+WAIT_FOR_HIDDEN_S = 15 * 60         # before switching back, wait this long for a pythonw tick (the main task repeats 10 min)
+WAIT_POLL_S = 15
+_clock, _sleep = time.monotonic, time.sleep         # tests replace these
 
 
 def keep_awake(on):
@@ -198,9 +203,30 @@ def sync_task_action(db, enabled, runner=subprocess.run, platform=None, live=Non
     return "pythonw.exe"
 
 
-def note_tick(db, run_hidden, runner=subprocess.run, platform=None, live=None, exe=None):
+def _hidden_tick_after(db, t0, wait_s):
+    """True once a pythonw tick has been recorded since shortly before t0 (the two ticks start together and either may
+    write first), waiting up to wait_s with the PC kept awake meanwhile."""
+    t0 = (t0 or parse_ts(now_iso())) - dt.timedelta(minutes=2)
+    deadline = _clock() + max(0, wait_s)
+    awake = wait_s > 0 and keep_awake(True)
+    try:
+        while True:
+            seen = parse_ts(store.get_meta(db, "__engine__").get("last_pythonw_tick_at"))
+            if seen and seen >= t0:
+                return True
+            if _clock() >= deadline:
+                return False
+            _sleep(WAIT_POLL_S)
+    finally:
+        if awake:
+            keep_awake(False)
+
+
+def note_tick(db, run_hidden, runner=subprocess.run, platform=None, live=None, exe=None, wait_s=None):
     """Record this tick (meta __engine__ last_tick_at, last_launcher, last_pythonw_tick_at) and switch the main task
-    back to python.exe when hidden ticks have stopped. Returns 'reverted' when it did, else None."""
+    back to python.exe when hidden ticks have stopped: none for REVERT_AFTER_H, and none within WAIT_FOR_HIDDEN_S of
+    this python.exe tick either (after a night asleep, the main task's pythonw tick starts with the wake task's).
+    Returns 'reverted' when it did, else None."""
     me = launcher(exe)
     now = now_iso()
     store.set_meta(db, "__engine__", last_tick_at=now, last_launcher=me,
@@ -212,9 +238,16 @@ def note_tick(db, run_hidden, runner=subprocess.run, platform=None, live=None, e
     meta = store.get_meta(db, "__engine__")
     if meta.get("task_action") != "pythonw.exe":
         return None
-    since = meta.get("last_pythonw_tick_at") or meta.get("task_action_at")
+    # The latest sign of the hidden mode: its last tick, or the switch itself when that came later (LC-2).
+    marks = [(parse_ts(meta.get(k)), meta.get(k)) for k in ("last_pythonw_tick_at", "task_action_at")]
+    marks = [m for m in marks if m[0]]
+    since = max(marks)[1] if marks else None
     age_h = (days_since(since) or 0) * 24 if since else REVERT_AFTER_H
     if age_h < REVERT_AFTER_H:
+        return None
+    # A long gap the PC itself explains (asleep or off overnight) is no proof: the wake task and the main task start
+    # together when it wakes. Give the main task's own (pythonw) tick time to show up before deciding.
+    if _hidden_tick_after(db, parse_ts(now), WAIT_FOR_HIDDEN_S if wait_s is None else wait_s):
         return None
     python, _ = interpreters(exe)
     if not set_task_action(runner, python):

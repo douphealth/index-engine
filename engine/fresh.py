@@ -7,8 +7,9 @@ Other sites: at most once per config.FRESH_SITEMAP_MINUTES, one conditional requ
 Last-Modified, or a hash of the body when the server sends neither). Only a changed sitemap is read, and a sitemap index
 is followed only into the children that changed, so a metered site (tenderatlas.shop) pays for one request an hour.
 
-A site whose page does not answer is dropped from this tick (removed from `changes`) and waits for the next one; the
-other sites go ahead. Nothing is acknowledged for a site until it was processed."""
+A page that does not answer waits on its own (meta fresh_retry, at least RETRY_MINUTES or the site's Retry-After) while
+the site's other pages go ahead; a site none of whose pages answered is dropped from this tick (removed from `changes`)
+and waits for the next one. Nothing is acknowledged for a site until it was processed."""
 import datetime as dt
 import hashlib
 import random
@@ -21,7 +22,9 @@ from .util import days_since, err_text, get, log, norm, now_iso, parse_ts, same_
 UNREACHABLE_AFTER = 6           # failed ticks in a row (about an hour) before the owner is told
 CHILDREN_PER_TICK = 5           # child sitemaps of an index read in one check
 SITEMAP_ITEMS_DEFAULT = 100     # new sitemap URLs taken per tick when config.AUDIT_SITE_MAX has no entry for the site
-VALIDATORS = ("etag", "lastmod", "sha1", "listed")   # per sitemap URL, in meta fresh_sitemap_<name>
+VALIDATORS = ("etag", "lastmod", "sha1", "listed", "checked")   # per sitemap URL, in meta fresh_sitemap_<name>
+RETRY_MINUTES = 30              # a page that failed while its site answered waits at least this long (or its Retry-After)
+RETRY_TRIES = 6                 # ... and is left to the daily run's audit after this many failed tries
 _sleep, _uniform = time.sleep, random.uniform        # tests replace these
 
 
@@ -31,9 +34,47 @@ def changed(db, sites):
     for site in sites:
         meta = store.get_meta(db, site)
         items = _wp_changes(db, site, meta) if meta.get("wp") else _sitemap_changes(db, site, meta)
+        due, held = _retries(meta)
+        if due or held:
+            items = [x for x in items if x[0] not in held and x[0] not in due] + list(due.values())
         if items:
             out[site] = items          # the watermark moves in acknowledge(), after these are processed
     return out
+
+
+def _retries(meta, now=None):
+    """({url: item} of the pages that failed earlier and may be tried again now, {url} of those still waiting)."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    due, held = {}, set()
+    for x in meta.get("fresh_retry") or []:
+        try:
+            url, kind, modified, published, not_before = x[:5]
+        except (TypeError, ValueError):
+            continue
+        t = parse_ts(not_before)
+        if t and t > now:
+            held.add(url)
+        else:
+            due[url] = (url, kind, modified, published)
+    return due, held
+
+
+def _keep_retries(db, site, done, failed):
+    """Remember the pages that failed while the site answered others: each waits RETRY_MINUTES (or the Retry-After it
+    was given), up to RETRY_TRIES tries; the ones that answered now are forgotten."""
+    old = {x[0]: x for x in (store.get_meta(db, site).get("fresh_retry") or []) if isinstance(x, list) and len(x) >= 6}
+    failing = {item[0] for item, _ in failed}
+    keep = [x for u, x in old.items() if u not in done and u not in failing]
+    now = dt.datetime.now(dt.timezone.utc)
+    for item, hold in failed:
+        tries = int(old[item[0]][5]) + 1 if item[0] in old else 1
+        if tries >= RETRY_TRIES:
+            log(f"[fresh] {site}: {item[0]} failed {tries} times; left to the daily run's audit")
+            continue
+        wait = max(RETRY_MINUTES * 60, int(hold or 0))
+        keep.append(list(item) + [(now + dt.timedelta(seconds=wait)).isoformat(timespec="seconds"), tries])
+    if keep or old:
+        store.set_meta(db, site, fresh_retry=keep or None)
 
 
 # ---------------------------------------------------------------- WordPress: the REST API, since the watermark
@@ -138,16 +179,19 @@ def _read_sitemaps(roots, old):
 
 
 def _read_children(entries, old, new, found, budget):
-    """Read the children an index lists as changed (or new), at most budget[0] of them. True when none was left."""
+    """Read the children an index lists as changed (or new), at most budget[0] of them, the least recently read first:
+    an index without <lastmod> lists every child as a candidate, and reading them in listed order spent the budget on
+    the same first ones at every check (net-5). True when none was left."""
     complete = True
-    for child, listed in entries:
-        if listed and listed == old["listed"].get(child):
-            continue                                   # the index says it has not changed
+    todo = [(c, lm) for c, lm in entries if not (lm and lm == old["listed"].get(c))]   # the index says unchanged
+    todo.sort(key=lambda e: old["checked"].get(e[0]) or "")                          # stable: never read first
+    for child, listed in todo:
         if budget[0] <= 0:
             complete = False
             continue
         budget[0] -= 1
         body = _fetch_changed(child, old, new)
+        new["checked"][child] = now_iso()
         if listed:
             new["listed"][child] = listed
         if body is not None:
@@ -202,18 +246,21 @@ def _new_items(db, site, meta, found, waiting):
 # ---------------------------------------------------------------- processing
 
 def ingest(db, changes):
-    """Record and audit the changed URLs now. Returns the URLs of the sites that answered.
+    """Record and audit the changed URLs now. Returns the URLs that answered.
 
     A page that does not answer (a network error, no status, 429, 5xx, a bot challenge) is tried once more after 5-10 s.
-    If it fails again its site is REMOVED FROM `changes` IN PLACE: the tick's inspection, submission and acknowledge()
-    then see only the sites that answered, so the failed site's watermark (or sitemap state) does not move and the next
-    tick tries it again. Audits already saved for that site stay. Fetch failures never raise; database errors do."""
+    If it fails again it is REMOVED FROM `changes[site]` IN PLACE and waits on its own (meta fresh_retry), while the
+    site's pages that answered go on to inspection, submission and acknowledge(). A site none of whose pages answered is
+    removed from `changes`, so its watermark (or sitemap state) does not move and the next tick tries it again. Audits
+    already saved stay. Fetch failures never raise; database errors do."""
     urls = []
     for site in list(changes):
         got = _ingest_site(db, site, changes[site])
         if got is None:
             del changes[site]
         else:
+            ok = set(got)
+            changes[site] = [x for x in changes[site] if x[0] in ok]
             urls += got
     db.commit()
     return urls
@@ -223,7 +270,7 @@ def _ingest_site(db, site, items):
     meta = store.get_meta(db, site)
     rp = audit.robots_parser(meta.get("robots", ""))
     listed = "in_wp" if meta.get("wp") else "in_sitemap"     # where the change was seen: the REST API or the sitemap
-    done = []
+    done, failed = [], []
     for url, kind, modified, published in items:
         db.execute(f"""INSERT INTO urls(url, site, kind, lastmod, {listed}, first_seen, last_seen, published)
                        VALUES(?,?,?,?,1,?,?,?)
@@ -233,13 +280,19 @@ def _ingest_site(db, site, items):
         rec, cause = _fetch(url, rp)
         if cause:
             # The previous audit is kept: a page that did not answer is not a successful audit.
-            log(f"[fresh] {site}: {url} unavailable ({cause}); this site waits for the next tick")
-            _note_failure(db, site)
-            return None
+            log(f"[fresh] {site}: {url} unavailable ({cause})")
+            failed.append(((url, kind, modified, published), (rec or {}).get("hold")))
+            continue
         audit.save(db, rec, modified)
         done.append(url)
+    if not done:
+        log(f"[fresh] {site}: no page answered; this site waits for the next tick")
+        _note_failure(db, site)
+        return None
+    _keep_retries(db, site, set(done), failed)
     _note_ok(db, site)
-    log(f"[fresh] {site}: {len(items)} new or updated: " + ", ".join(u for u, *_ in items[:5]) + (" ..." if len(items) > 5 else ""))
+    log(f"[fresh] {site}: {len(done)} new or updated: " + ", ".join(done[:5]) + (" ..." if len(done) > 5 else "")
+        + (f"; {len(failed)} did not answer and wait on their own" if failed else ""))
     return done
 
 

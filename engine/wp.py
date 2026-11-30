@@ -4,8 +4,10 @@ credentials.txt (same files and layout the other portfolio scripts use). Credent
 the working login is remembered by hash only (out/wp_auth_hint.json).
 
 Which folder under PORTFOLIO holds a site's credentials.txt (site_dir): SITE_DIRS, then the PC-local wp_sites.json
-(config.WP_SITES_FILE), then a folder whose name ends with the domain's first label ('09-newsite' for newsite.com),
-so a WordPress site added from the dashboard works once its folder exists, with no code change."""
+(config.WP_SITES_FILE), then a folder bound to that exact domain: named after the whole domain ('newsite.com' or
+'09-newsite.com'), or named after its first label ('09-newsite') with a credentials.txt that names the domain (a
+'site: https://newsite.com' line). So a WordPress site added from the dashboard works once its folder exists, with no
+code change, and a login is never sent to a host that only shares a name with the folder (newsite.co, a lookalike)."""
 import base64
 import hashlib
 import json
@@ -49,18 +51,42 @@ def _bare(site):
     return d[4:] if d.startswith("www.") else d
 
 
+def _folder_is(folder, name):
+    """'name' or 'NN-name' / 'NN_name' (a numbered portfolio folder), nothing longer: '12-my-newsite' is not 'newsite'."""
+    return re.fullmatch(r"(?:\d+[-_ ])?" + re.escape(name), folder.lower()) is not None
+
+
+def _file_names(folder, domain):
+    """Does the folder's credentials.txt name this exact domain (newsite.com, not newsite.com.evil.net)?"""
+    try:
+        txt = (config.PORTFOLIO / folder / "credentials.txt").read_text(encoding="utf-8", errors="replace").lower()
+    except OSError:
+        return False
+    return re.search(r"(?<![a-z0-9.-])(?:www\.)?" + re.escape(domain) + r"(?![a-z0-9-]|\.[a-z0-9])", txt) is not None
+
+
+def _bound(folder, domain):
+    """The folder belongs to this exact domain: named after it, or named after its first label and naming it inside."""
+    return _folder_is(folder, domain) or (_folder_is(folder, domain.split(".")[0]) and _file_names(folder, domain))
+
+
 def _scan_dir(site, claimed):
-    """The one PORTFOLIO folder with a credentials.txt whose name ends with the domain's first label or the whole
-    domain ('09-newsite' or '09-newsite.com' for newsite.com). None when there is none, or more than one: a login is
-    never sent to a guessed site."""
-    names = {_bare(site), _bare(site).split(".")[0]}
+    """The one PORTFOLIO folder with a credentials.txt bound to this exact domain (see _bound). None when there is none,
+    more than one, or when the folder is also bound to another configured site: a login is never sent to a guessed
+    site."""
+    d = _bare(site)
     try:
         folders = [p.parent.name for p in config.PORTFOLIO.glob("*/credentials.txt")]
     except OSError:
         return None
-    hits = [f for f in folders if f not in claimed
-            and any(f.lower() == n or re.search(r"[-_.]" + re.escape(n) + "$", f.lower()) for n in names)]
-    return hits[0] if len(hits) == 1 else None
+    hits = [f for f in folders if f not in claimed and _bound(f, d)]
+    if len(hits) != 1:
+        return None
+    others = {_bare(s) for s in config.SITES} - {d}
+    if any(_bound(hits[0], o) for o in others):
+        log(f"[wp] {d}: the folder {hits[0]} also fits another site; it is used for neither (name it in wp_sites.json)")
+        return None
+    return hits[0]
 
 
 def site_dir(site):
@@ -127,6 +153,15 @@ class WPClient:
                     _hints().parent.mkdir(parents=True, exist_ok=True)
                     _hints().write_text(json.dumps(hints), encoding="utf-8")
                 return True
+            if r.status_code not in (401, 403):
+                # Only 401/403 is WordPress refusing this login. A stopped origin behind Cloudflare (521-524), a
+                # maintenance page (503) or a rate limit (429) says nothing about the password, and another saved login
+                # cannot change it: the site is down, not the login (LC-3).
+                log(f"[wp] {self.site}: WordPress answered HTTP {r.status_code} to the login check; WordPress steps "
+                    "skipped this run")
+                self.unreachable = True
+                self.why = f"WordPress answered HTTP {r.status_code} instead of a login answer"
+                return False
         log(f"[wp] {self.site}: no working application-password login")
         return False
 

@@ -10,7 +10,11 @@ function nextTarget(search, hash, origin) {
     const next = new URLSearchParams(search || "").get("next") || "";
     if (next.startsWith("/") && !next.startsWith("//") && !next.includes("\\")) {
       const u = new URL(next, origin);
-      if (u.origin === origin && !/^\/login(\.html)?$/.test(u.pathname)) path = u.pathname + u.search;
+      // Check what the parser made of it: '/.//evil.com' or '/a/..//evil.com' resolve to the path '//evil.com', which
+      // location.replace would read as a protocol-relative address on another host.
+      const ok = u.origin === origin && u.pathname.startsWith("/") && !u.pathname.startsWith("//")
+        && !u.pathname.includes("\\") && !/^\/login(\.html)?$/.test(u.pathname);
+      if (ok) path = u.pathname + u.search;
     }
   } catch { path = "/"; }
   return path + (typeof hash === "string" && hash.startsWith("#") ? hash : "");
@@ -29,7 +33,10 @@ if (typeof document !== "undefined") {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ password: document.getElementById("pw").value }),
       });
-      if (r.ok) return location.replace(nextTarget(location.search, location.hash, location.origin));
+      if (r.ok) {
+        const to = new URL(nextTarget(location.search, location.hash, location.origin), location.origin);
+        return location.replace(to.origin === location.origin ? to.href : "/");
+      }
       err.textContent = (await r.json().catch(() => ({}))).error || "Sign-in failed.";
     } catch {
       err.textContent = "Network error.";

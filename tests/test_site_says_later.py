@@ -118,6 +118,17 @@ class AuditLeavesTheSite(unittest.TestCase):
             away = audit.run(self.db, list(answers))
         return away, fetched
 
+    def test_only_an_audit_read_to_its_end_is_marked_clean(self):
+        """SIG-2: site_failing closes only after an audit of the site that the breaker did not stop."""
+        from engine import store
+        tripped = "tripped.test"
+        self.run_audit({tripped: [200] * config.AUDIT_STOP_MIN_OK + [404] * (config.AUDIT_STOP_AFTER + 5),
+                        "healthy.test": [200] * 25, SITE: [200, ("hold", 3600)]})
+        self.assertIn("site_failing", [k for k, _ in alerts_of(self.db)])
+        self.assertIsNone(store.get_meta(self.db, tripped).get("last_clean_audit_at"))
+        self.assertIsNone(store.get_meta(self.db, SITE).get("last_clean_audit_at"), "a 'come back later' is not clean")
+        self.assertIsNotNone(store.get_meta(self.db, "healthy.test").get("last_clean_audit_at"))
+
     def test_first_such_answer_ends_the_sites_audit_and_stores_nothing_for_it(self):
         other = "healthy.test"
         away, fetched = self.run_audit({SITE: [200, 200, ("hold", 3600)] + [200] * 30, other: [200] * 25})

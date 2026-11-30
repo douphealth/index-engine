@@ -137,3 +137,29 @@ test("week-old data is no evidence, and a fix the owner reopened after it was ve
     assert.equal(f["ff-redirect-tag-author"].status, "done");
   } finally { db.sql.close(); }
 });
+
+test("Reopen on a fix the watchdog verified (through /api/fix) keeps it open after more uploads and cron runs", async () => {
+  // BE-2: /api/fix cleared verified_at on reopen, so the next upload plus two cron runs closed it again, every time.
+  const { runFixChecks } = await lib();
+  const { onRequestPost } = await import("../functions/api/fix.js");
+  const { call } = require("./d1-shim.cjs");
+  const db = database(); try {
+    const sites = { sites: [{ site: "mysticaldigits.com", conflicts: 0 }, { site: "frenchyfab.com", conflicts: 0 }] };
+    const kv = gzipKv({ summary: sites });
+    const env = { DB: db.DB, DATA: kv };
+    let seen = (await runFixChecks(env, Date.now(), {})).seen;
+    kv.set("summary", sites, iso());
+    await runFixChecks(env, Date.now() + 15 * 60 * 1000, seen);
+    assert.equal(fixes(db)["md-3-noindex-in-sitemap"].status, "done", "verified automatically");
+    const post = (body) => call(onRequestPost, db, new Request("https://example.test/api/fix", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }));
+    await post({ id: "md-3-noindex-in-sitemap", status: "open" });
+    assert.equal(fixes(db)["md-3-noindex-in-sitemap"].status, "open");
+    seen = {};
+    for (let i = 0; i < 3; i++) {
+      kv.set("summary", sites, new Date(Date.now() + i * 60000).toISOString());
+      seen = (await runFixChecks(env, Date.now() + (i + 2) * 15 * 60 * 1000, seen)).seen;
+    }
+    assert.equal(fixes(db)["md-3-noindex-in-sitemap"].status, "open", "the owner's reopen stands");
+  } finally { db.sql.close(); }
+});
