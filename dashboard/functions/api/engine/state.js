@@ -35,6 +35,9 @@ export const onRequestGet = handle(async ({ request, env }) => {
   // Strict sites stay out of both unless the owner included them explicitly.
   s.autonomous = s.autonomous === true;
   s.link_autopilot = s.autonomous || s.link_autopilot !== false;
+  // No console window unless the owner switched it off (since 30 Nov 2026): a closed or clicked console window stopped
+  // runs. The engine tests pythonw.exe first and switches back by itself when hidden runs stop (engine/power.py).
+  s.run_hidden = s.run_hidden !== false;
   const excluded = s.autonomous && s.autonomous_strict_sites === true ? [] : STRICT_SITES;
   // Paused sites (and sites whose changes are paused) get no autonomous work at all.
   const skip = JSON.stringify([...excluded, ...list(s.sites_disabled), ...list(s.writes_paused_sites)]);

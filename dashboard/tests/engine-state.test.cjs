@@ -41,6 +41,18 @@ test("the owner's off switch is honoured", async () => {
   } finally { db.sql.close(); }
 });
 
+test("run_hidden is on when never set, so the PC's engine (which reads `run_hidden is True`) starts without a console", async () => {
+  const db = database();
+  try {
+    assert.equal((await state(db)).settings.run_hidden, true);
+    assert.equal(db.sql.prepare("SELECT COUNT(*) AS n FROM settings WHERE key = 'run_hidden'").get().n, 0, "the default is never written");
+    setting(db, "run_hidden", false);
+    assert.equal((await state(db)).settings.run_hidden, false, "the owner's off switch is honoured");
+    setting(db, "run_hidden", true);
+    assert.equal((await state(db)).settings.run_hidden, true);
+  } finally { db.sql.close(); }
+});
+
 test("the heartbeat records a valid engine version and drops anything else; busy is null", async () => {
   const db = database();
   try {

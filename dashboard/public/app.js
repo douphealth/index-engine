@@ -1724,7 +1724,10 @@ function viewAlerts(params) {
     g.alerts.push(a);
     if (a.severity === "high") g.severity = "high";
   }
-  const groups = [...kinds.values()].sort((a, b) => (a.severity === "high" ? 0 : 1) - (b.severity === "high" ? 0 : 1) || b.alerts.length - a.alerts.length);
+  // Urgent first, then warnings, then the routine page changes Today folds under "Worth a look" (IndexGuide.isInfoAlert).
+  for (const g of kinds.values()) g.info = g.alerts.every(IndexGuide.isInfoAlert);
+  const rank = (g) => (g.severity === "high" ? 0 : g.info ? 2 : 1);
+  const groups = [...kinds.values()].sort((a, b) => rank(a) - rank(b) || b.alerts.length - a.alerts.length);
   const alertRow = (a) => {
     const go = alertAction(a);
     return h("div", { class: "alert-row small", style: { padding: "6px 0", borderTop: "1px solid var(--line)" } },
@@ -1752,9 +1755,10 @@ function viewAlerts(params) {
       ...x.alerts.slice(0, v.open[key] === "all" ? x.alerts.length : 10).map(alertRow),
       x.alerts.length > 10 && v.open[key] !== "all" ? h("button", { class: "btn small", type: "button", onclick: () => { v.open[key] = "all"; draw(); } }, `Show all ${x.alerts.length}`) : null]) : []));
     draw();
-    return h("article", { class: `qcard ${g.severity === "high" ? "s-bad" : "s-warn"}`, "data-kind": g.kind },
+    const tone = g.severity === "high" ? "s-bad" : g.info ? "s-info" : "s-warn";
+    return h("article", { class: `qcard ${tone}`, "data-kind": g.kind },
       h("div", { class: "qcard-head" }, h("span", { text: `${(ALERT_TITLE[g.kind] || ((k) => `${plural(k, String(g.kind).replace(/_/g, " "))}`))(n)}${where}` }),
-        h("span", { class: `chip ${g.severity === "high" ? "s-bad" : "s-warn"}`, text: g.severity === "high" ? "Urgent" : "Warning" })),
+        h("span", { class: `chip ${g.severity === "high" ? "s-bad" : g.info ? "s-none" : "s-warn"}`, text: g.severity === "high" ? "Urgent" : g.info ? "Worth a look" : "Warning" })),
       h("div", { class: "qcard-why", text: first.message + (n > 1 ? ` (newest of ${fmt(n)})` : "") }),
       sites.length > 1 ? h("div", { class: "small muted", text: bySite.map((x) => `${x.site || "all"} ${x.alerts.length}`).join(" · ") }) : null,
       h("button", { class: "btn small ghost", type: "button", "aria-expanded": String(Boolean(v.open[key])), style: { justifySelf: "start" },
@@ -2102,7 +2106,7 @@ function viewSettings() {
   const queue = number("manual_queue_per_site", 10, 0, 50);
   const inspect = number("inspect_max_per_site", null, 0, 2000, { placeholder: "no cap" });
   const freshChk = form.input("fresh_check", { type: "checkbox", checked: setting("fresh_check", true) !== false }, chk);
-  const hidden = box("run_hidden", false);
+  const hidden = box("run_hidden", true);          // on unless turned off; the engine reads it the same way (api/engine/state)
   const retry = form.input("google_retry", { type: "checkbox", checked: setting("google_retry", true) !== false }, chk);
   const autonomous = box("autonomous", false);
   const strictSites = box("autonomous_strict_sites", false);
@@ -2150,8 +2154,9 @@ function viewSettings() {
       h("label", { class: "chk" }, freshChk, "Fresh-content autopilot: every 10 minutes, find new or updated posts and get them audited, inspected and submitted within minutes"),
       h("label", { class: "chk" }, retry, "Retry Google inspections that failed for a passing reason (a network error), on quiet checks"),
       h("label", { class: "chk" }, hidden, "Run without a console window"),
-      h("div", { class: "muted tiny", text: "Your PC's scheduled task then starts the engine with pythonw.exe, so no window opens and a stray click cannot pause it. " +
-        "The engine first checks that a hidden start works. If hidden runs stop checking in for 3 hours, it switches the task back to a console window by itself and raises an alert." }),
+      h("div", { class: "muted tiny", text: "On unless you turn it off. Your PC's scheduled task then starts the engine with pythonw.exe, so no console window opens: " +
+        "closing that window, or clicking into it, stopped runs before. The engine first checks that a hidden start works and keeps the console window if it does not. " +
+        "If hidden runs stop checking in for 3 hours, it switches the task back to a console window by itself and raises an alert." }),
       save()),
     h("div", { class: "card stack" }, h("h2", { text: "Autonomous mode" }),
       h("label", { class: "chk" }, autonomous, "Apply proposed internal links and content cleanups without waiting for my approval"),
@@ -2192,40 +2197,34 @@ const STATUS_HOWTO = {
   no_credentials_folder: "No WordPress login on the PC for this site.", waiting: "The engine started setting this up; it finishes on a later run.",
   failed: "Set up once, but it stopped working.",
 };
-const SETUP_LABEL = { cache_purge: "Cache purge", indexnow_key: "IndexNow key file", wp_login: "WordPress login", gsc_access: "Search Console access", bing_access: "Bing access" };
-// The one-time step for each setup gap, when the engine sends none of its own.
-const SETUP_FIX = {
-  cache_purge: "Add Zone > Cache Purge to the Index Engine Cloudflare token, so a page whose links changed is shown fresh at once.",
-  indexnow_key: "Upload <key>.txt, holding only the key, to the site root; or turn IndexNow on in Rank Math or the official IndexNow plugin.",
-  wp_login: "In wp-admin go to Users > Profile > Application Passwords, create one, and save it in the site's credentials.txt on the PC.",
-  gsc_access: "Add the engine's service account as a user of the site's Search Console property (Settings > Users and permissions), or let onboarding verify the domain (needs the DNS token).",
-  bing_access: "Add and verify the site in Bing Webmaster Tools under the account the engine's key belongs to (onboarding does it when the DNS token covers the zone).",
-};
-/** The setup checklist from the engine's own summary (summary.sites[].setup), else from what the summary lacks. */
-function setupRows() {
-  const out = [];
-  for (const s of (S.summary && S.summary.sites) || []) {
-    if (isPaused(s.site)) continue;
-    if (Array.isArray(s.setup)) {
-      for (const r of s.setup) if (r && r.status !== "ok" && r.status !== "done") out.push({ site: s.site, ...r });
-    } else {
-      if (!s.gsc_property) out.push({ site: s.site, kind: "gsc_access", status: "missing", detail: "Not in the last report's Search Console properties" });
-      if (!s.bing_site) out.push({ site: s.site, kind: "bing_access", status: "missing", detail: "Not in the last report's Bing sites" });
-    }
-  }
-  return out;
-}
+/** The setup checklist, one block per action that fixes something (IndexGuide.setupActions, as Today's Setup card
+    counts them): one Cloudflare token change that fixes 8 sites is one action, with the sites it covers. Optional
+    actions and those onboarding is doing are marked and come last. */
 function setupCard() {
-  const rows = setupRows();
-  if (!rows.length) return h("div", { class: "card stack" }, h("h2", { text: "Setup checklist" }), h("p", { class: "small good", style: { margin: 0 }, text: "Nothing left to set up on the enabled sites." }));
-  const byKind = rows.reduce((m, r) => ((m[r.kind] ||= []).push(r), m), {});
-  return h("div", { class: "card stack", id: "setup" }, h("h2", { text: `Setup checklist (${rows.length})` }),
-    h("p", { class: "muted small", style: { margin: 0 }, text: "One-time steps, each with what it costs to leave it. The engine re-checks them on every run." }),
-    ...Object.entries(byKind).map(([kind, list]) => h("div", { class: "stack", style: { gap: "4px" }, "data-setup": kind },
-      h("div", { class: "row small" }, h("b", { text: SETUP_LABEL[kind] || kind.replace(/_/g, " ") }), h("span", { class: "chip s-warn", text: plural(list.length, "site") })),
-      h("div", { class: "small", text: `How: ${(list.find((r) => r.fix) || {}).fix || SETUP_FIX[kind] || "See the connection check below."}` }),
-      h("ul", { class: "plain small" }, ...list.map((r) => h("li", { class: "muted" }, h("b", { text: `${r.site}: ` }), `${r.status === "failed" ? "failed" : r.status === "waiting" ? "in progress" : "missing"}` +
-        (r.detail ? `. ${r.detail}` : "") + (r.path ? ` (${r.path})` : "")))))));
+  const actions = S.summary ? IndexGuide.setupActions(S.summary, S.st, Date.now()) : [];
+  if (!actions.length) return h("div", { class: "card stack" }, h("h2", { text: "Setup checklist" }), h("p", { class: "small good", style: { margin: 0 }, text: "Nothing left to set up on the enabled sites." }));
+  const needed = actions.filter((a) => a.needed).length, optional = actions.filter((a) => a.optional).length, waiting = actions.filter((a) => a.waiting).length;
+  const sentence = (t) => (/[.!?]$/.test(t) ? t : `${t}.`);
+  const cap = (t) => t.charAt(0).toUpperCase() + t.slice(1);
+  const sitesOf = (a) => {
+    // One line when the sites differ in nothing but their name; else one line per site with its own state.
+    if (a.sites.every((r) => !r.path && r.status === a.sites[0].status && (a.detail || !a.needed || !r.detail))) {
+      return h("div", { class: "small muted" }, h("b", { text: `${cap(a.sites[0].status)} on: ` }), a.sites.map((r) => r.site).join(", "));
+    }
+    return h("ul", { class: "plain small" }, ...a.sites.map((r) => h("li", { class: "muted" }, h("b", { text: `${r.site}: ` }), r.status +
+      (a.needed && !a.detail && r.detail ? `. ${r.detail}` : "") + (r.path ? ` (${r.path})` : ""))));
+  };
+  return h("div", { class: "card stack", id: "setup" },
+    h("h2", { text: `Setup checklist: ${[needed ? plural(needed, "action") : "nothing required", optional ? `${fmt(optional)} optional` : "",
+      waiting ? `${fmt(waiting)} in progress` : ""].filter(Boolean).join(", ")}` }),
+    h("p", { class: "muted small", style: { margin: 0 }, text: "One-time steps, one per action: a single change can fix many sites. The engine re-checks them on every run." }),
+    ...actions.map((a) => h("div", { class: "stack", style: { gap: "4px" }, "data-setup": a.key, "data-needed": String(a.needed) },
+      h("div", { class: "row small" }, h("b", { text: a.title }),
+        h("span", { class: `chip ${a.needed ? "s-warn" : "s-none"}`, text: a.needed ? plural(a.count, "site") : a.optional ? "optional" : "in progress" })),
+      a.note ? h("div", { class: "small muted", text: a.note }) : null,
+      a.detail && a.needed ? h("div", { class: "small muted", text: `Why: ${sentence(a.detail)}` }) : null,
+      h("div", { class: "small", text: `How: ${a.fix}` }),
+      sitesOf(a))));
 }
 
 function viewConnections() {

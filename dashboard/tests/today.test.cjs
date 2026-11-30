@@ -93,7 +93,51 @@ function nov30() {
   };
   return { summary, state };
 }
-const fixtures = { nov30, NOW30, MIN };
+
+// The night of 30 Nov (21:16 UTC upload): the engine's setup checklist as published and the 12 alerts then open, on
+// the same portfolio (from the local copy of that night's data). Today said "26 things need you" with them; 10 were
+// routine page changes, and 15 setup rows were 3 actions.
+const CACHE_FIX = "Add Zone > Cache Purge to the Index Engine Cloudflare token";
+const INDEXNOW_FIX = "Upload <key>.txt, holding only the key, to the site root and list the key in D:\\Claude\\SEO-Setup\\index-engine\\indexnow_keys.json; " +
+  "or turn IndexNow on in Rank Math or the official IndexNow plugin.";
+const GAP = {
+  cache_purge: () => ({ kind: "cache_purge", status: "missing", fix: CACHE_FIX,
+    detail: "Cloudflare refused to clear this site's cached pages: not permitted (add Cache Purge to the app token)" }),
+  indexnow_key: (s) => ({ kind: "indexnow_key", status: "missing", fix: INDEXNOW_FIX, path: `https://${s}/<key>.txt`,
+    detail: `No IndexNow key file at https://${s}/<key>.txt, so Bing gets this site's pages only within its daily allowance` }),
+  wp_login: (s) => ({ kind: "wp_login", status: "missing", path: `D:\\Claude\\SEO-Setup\\${s}\\credentials.txt`,
+    detail: "No WordPress login on this PC, so no links, cleanups or fresh-post checks run on this site",
+    fix: `Create D:\\Claude\\SEO-Setup\\${s}\\credentials.txt on the PC with the WordPress user name and an application password ` +
+      "(wp-admin > Users > Profile > Application Passwords). The next run finds it." }),
+};
+const NIGHT_SETUP = {
+  "gearuptofit.com": ["cache_purge", "indexnow_key"], "affiliatemarketingforsuccess.com": ["cache_purge"], "mysticaldigits.com": ["cache_purge", "indexnow_key"],
+  "frenchyfab.com": ["cache_purge"], "micegoneguide.com": ["cache_purge"], "gearuptogrow.com": ["cache_purge", "indexnow_key"],
+  "plantastichaven.com": ["cache_purge"], "efficientgptprompts.com": ["cache_purge"], "openclaw-skillshub.com": ["indexnow_key"],
+  "imagealchemy.app": ["indexnow_key"], "outdoormisting.com": ["indexnow_key", "wp_login"],
+};
+function night() {
+  const { summary, state } = nov30();
+  summary.sites.push(site("imagealchemy.app", 40, { INDEXED: 30, CRAWLED_NOT_INDEXED: 10 }));
+  for (const s of summary.sites) s.setup = (NIGHT_SETUP[s.site] || []).map((k) => GAP[k](s.site));
+  const at = "2026-11-30T19:57:47+00:00";
+  const dropped = (site, n, paths) => ({ site, kind: "pages_dropped", message: `${n} page${n > 1 ? "s" : ""} with little search traffic left Google's index ` +
+    `(${n} Crawled - currently not indexed): ${paths}. Each earned under 10 clicks on Google and Bing, and Google often takes such pages back.` });
+  const blocked = (site, n, paths) => ({ site, kind: "pages_blocked", message: `${n} page${n > 1 ? "s" : ""} with little search traffic (under 10 clicks) ` +
+    `stopped being indexable (${n} noindex (meta)): ${paths}. Usually a deliberate cleanup.` });
+  state.alerts = [
+    { site: "gearuptofit.com", kind: "googlebot_missing", at: "2026-11-28T08:04:52+00:00", message: "1516 of Googlebot's 5570 fetches in the 7 days to 2026-11-27 (27%) were pages that do not exist (404/410)." },
+    { site: null, kind: "engine_run_killed", at: "2026-11-30T19:57:29+00:00", message: "The daily run started 30 Nov 10:30 stopped before finishing (window closed, PC shut down or process killed)." },
+    dropped("mysticaldigits.com", 1, "/about-us/"), dropped("micegoneguide.com", 2, "/mouse-elimination-plan/, /identifying-mouse-nests/"),
+    { site: "affiliatemarketingforsuccess.com", kind: "pages_redirected", message: "3 pages now redirect to another live page on the same site: /a/ (to /b/). Nothing to do if it was planned." },
+    dropped("frenchyfab.com", 3, "/french-bulldog-puppy-nutrition/"), blocked("affiliatemarketingforsuccess.com", 4, "/ai/avoid-ai-detection/"),
+    blocked("gearuptofit.com", 1, "/weight-loss/how-to-lose-10-pounds-in-a-month/"), dropped("efficientgptprompts.com", 1, "/dialogue-driven-scenes/"),
+    dropped("gearuptogrow.com", 1, "/focus-habit-reset/"), dropped("openclaw-skillshub.com", 1, "/skills/devops-cloud/vercel-deploy/"),
+    blocked("micegoneguide.com", 1, "/verified-mouse-control-tools-safety-gear/"),
+  ].map((a, i) => ({ id: i + 1, at, severity: "warn", acked: 0, resolved_at: null, url: null, ...a }));
+  return { summary, state };
+}
+const fixtures = { nov30, night, NOW30, MIN, CACHE_FIX, INDEXNOW_FIX };
 module.exports = { fixtures };
 
 // Loaded by tests/guide.test.cjs for the fixture only: register the tests when this file is the one being run.
@@ -204,12 +248,110 @@ if (require.main === module) {
     assert.deepEqual(undo.groups, { link: ["l1"], cleanup: ["c9"], prune: ["p1"] });
     assert.equal(undo.cta.action, "retry_undo");
     const setup = byKind("setup");
-    assert.equal(setup.title, "Setup: 3 one-time steps");
-    assert.match(setup.why, /WordPress login failed on a\.com · Cache purge missing on a\.com · Add b\.com to Search Console/);
+    assert.equal(setup.title, "Setup: 3 one-time actions");
+    assert.equal(setup.why, "Search Console access for b.com · WordPress application password for a.com · Add Cache Purge to the Cloudflare token (a.com)");
     const resolved = byKind("resolved");
     assert.deepEqual([resolved.title, resolved.optional, resolved.cta.action, resolved.id], ["Looks resolved: Noindex in sitemap", true, "confirm_fix", "x"]);
     assert.ok(!cards.some((c) => c.kind === "fixes"), "a fix whose check passes is offered for confirmation, not as open work");
     assert.equal(G.badges({ sites }, state, NOW30, cards).approvals, 2);
+  });
+
+  test("30 Nov night: routine page changes go under 'Worth a look' and count nowhere; urgent ones and engine trouble still need you", () => {
+    const { summary, state } = night();
+    const cards = G.needsYou(summary, state, null, NOW30);
+    const look = cards.filter((c) => c.look), need = cards.filter((c) => !c.optional);
+    assert.deepEqual(look.map((c) => c.key).sort(), [
+      "alert:affiliatemarketingforsuccess.com:pages_blocked", "alert:affiliatemarketingforsuccess.com:pages_redirected",
+      "alert:efficientgptprompts.com:pages_dropped", "alert:frenchyfab.com:pages_dropped", "alert:gearuptofit.com:pages_blocked",
+      "alert:gearuptogrow.com:pages_dropped", "alert:micegoneguide.com:pages_blocked", "alert:micegoneguide.com:pages_dropped",
+      "alert:mysticaldigits.com:pages_dropped", "alert:openclaw-skillshub.com:pages_dropped"]);
+    assert.ok(look.every((c) => c.optional && c.severity === "info" && c.kind === "alert" && c.cta.href && c.secondary.href.startsWith("#/alerts")));
+    assert.ok(!need.some((c) => /Pages (left Google|became blocked|now redirect)/.test(c.title)));
+    assert.ok(need.some((c) => c.key === "alert::engine_run_killed" && c.severity === "warn"), "a run that died is engine trouble: it needs you");
+    const n = need.length;
+    assert.equal(G.verdict(summary, state, NOW30, cards).text, `${n} things need you.`);
+    assert.equal(G.verdict(summary, state, NOW30, cards).short, `${n} need you`);
+    assert.equal(G.badges(summary, state, NOW30, cards).today, n);
+    assert.equal(G.badges(summary, state, NOW30, cards).alerts, 12, "the Alerts count still holds every open alert");
+    assert.equal(n + look.length, cards.filter((c) => !c.optional || c.look).length);
+    // The same kinds rated high (a page that earns clicks) stay urgent; text that shrank stays a warning that needs you.
+    state.alerts.push({ id: 50, site: "frenchyfab.com", kind: "became_blocked", severity: "high", acked: 0, at: "2026-11-30T20:00:00Z", message: "Earns clicks." },
+      { id: 51, site: "frenchyfab.com", kind: "content_shrank", severity: "warn", acked: 0, at: "2026-11-30T20:00:00Z", message: "1,800 to 300 words." });
+    const again = G.needsYou(summary, state, null, NOW30);
+    assert.ok(again.some((c) => c.key === "alert:frenchyfab.com:became_blocked" && c.severity === "bad" && !c.optional));
+    assert.ok(again.some((c) => c.key === "alert:frenchyfab.com:content_shrank" && c.severity === "warn" && !c.optional));
+    assert.deepEqual([G.isInfoAlert({ kind: "pages_dropped", severity: "warn" }), G.isInfoAlert({ kind: "pages_dropped", severity: "high" }),
+      G.isInfoAlert({ kind: "content_shrank", severity: "warn" }), G.isInfoAlert(null)], [true, false, false, false]);
+  });
+
+  test("30 Nov night: 15 setup gaps are 3 actions, one of them optional, and the Setup card counts 2", () => {
+    const { summary, state } = night();
+    const acts = G.setupActions(summary, state, NOW30);
+    assert.deepEqual(acts.map((a) => [a.key, a.count, a.needed, a.optional]),
+      [["wp_login", 1, true, false], ["cache_purge", 8, true, false], ["indexnow_key", 6, false, true]]);
+    const [wp, cache, indexnow] = acts;
+    assert.equal(cache.title, "Add Cache Purge to the Cloudflare token (8 sites)");
+    assert.equal(cache.fix, CACHE_FIX, "one fix text for the action: the engine's own, the same on every site");
+    assert.equal(cache.note, "One change covers all 8 sites.");
+    assert.match(cache.detail, /^Cloudflare refused/);
+    assert.deepEqual(cache.sites.map((r) => r.site).sort(), ["affiliatemarketingforsuccess.com", "efficientgptprompts.com", "frenchyfab.com",
+      "gearuptofit.com", "gearuptogrow.com", "micegoneguide.com", "mysticaldigits.com", "plantastichaven.com"]);
+    assert.equal(wp.title, "WordPress application password for outdoormisting.com");
+    assert.match(wp.fix, /outdoormisting\.com\\credentials\.txt/, "one site: the engine's fix with its own folder");
+    assert.equal(indexnow.fix, INDEXNOW_FIX);
+    assert.match(indexnow.note, /^Optional: Bing already gets every URL through its own API .*Yandex, Seznam and Naver\.$/);
+    const card = G.needsYou(summary, state, null, NOW30).find((c) => c.kind === "setup");
+    assert.deepEqual([card.title, card.count, card.optional, card.severity], ["Setup: 2 one-time actions", 2, false, "warn"]);
+    assert.equal(card.why, "WordPress application password for outdoormisting.com · Add Cache Purge to the Cloudflare token (8 sites) · " +
+      "optional: IndexNow key file on 6 sites");
+    assert.equal(card.actions.length, 3);
+
+    // A paused site's gaps are left out.
+    state.settings.sites_disabled = { value: ["outdoormisting.com"] };
+    assert.deepEqual(G.setupActions(summary, state, NOW30).map((a) => [a.key, a.count]), [["cache_purge", 8], ["indexnow_key", 5]]);
+    // Only the optional action left: the card moves under "When you have a minute" and counts nowhere.
+    state.settings.sites_disabled = { value: [] };
+    for (const s of summary.sites) s.setup = s.setup.filter((r) => r.kind === "indexnow_key");
+    const cards = G.needsYou(summary, state, null, NOW30);
+    const only = cards.find((c) => c.kind === "setup");
+    assert.deepEqual([only.title, only.optional, only.severity, only.count], ["Optional setup: IndexNow key file on 6 sites", true, "info", 1]);
+    assert.equal(G.badges(summary, state, NOW30, cards).today, cards.filter((c) => !c.optional).length);
+    assert.ok(!cards.filter((c) => !c.optional).some((c) => c.kind === "setup"));
+  });
+
+  test("the setup grouping copes with whatever gap rows the engine sends", () => {
+    const sites = [
+      site("a.com", 10, { INDEXED: 10 }, { setup: [null, "text", { kind: "cache_purge", status: "ok" }, { kind: "bing_access", status: "done" },
+        { status: "missing", detail: "no kind" },
+        { kind: "dns_token", status: "failed", detail: "Cloudflare refused the DNS token", fix: "Renew the DNS token." },
+        { kind: "gsc_access", status: "waiting", detail: "Onboarding waiting: TXT record set" },
+        { kind: "indexnow_key", status: "missing", optional: false, fix: "Upload the key." },
+        { kind: "cache_purge", status: "missing", action: "cloudflare_token", fix: "Edit the token." },
+        { kind: "cf_analytics", status: "missing", action: "cloudflare_token", fix: "Edit the token." },
+        { kind: "wp_login", status: "login_failed", detail: "401", fix: "Folder A", path: "A" }] }),
+      site("b.com", 10, { INDEXED: 10 }, { setup: [{ kind: "wp_login", status: "missing", detail: "No login", fix: "Folder B", path: "B" },
+        { kind: "gsc_access", status: "waiting", detail: "Onboarding waiting" }] }),
+      site("c.com", 10, { INDEXED: 10 }, { gsc_property: null, bing_site: null }),       // an engine from before setup[]
+    ];
+    const acts = G.setupActions({ sites }, healthy(), NOW30);
+    const by = Object.fromEntries(acts.map((a) => [a.key, a]));
+    assert.deepEqual(Object.keys(by).sort(), ["bing_access", "cloudflare_token", "dns_token", "gsc_access", "indexnow_key", "other", "wp_login"]);
+    assert.deepEqual([by.dns_token.label, by.dns_token.title, by.dns_token.fix, by.dns_token.sites[0].status], ["Dns token", "Dns token for a.com", "Renew the DNS token.", "failed"]);
+    assert.deepEqual([by.other.count, by.other.needed], [1, true]);
+    assert.deepEqual([by.cloudflare_token.count, by.cloudflare_token.sites.length, by.cloudflare_token.fix], [1, 2, "Edit the token."], "one action named by the rows");
+    assert.equal(by.indexnow_key.needed, true, "the engine may say an IndexNow key is needed after all");
+    assert.deepEqual([by.wp_login.count, by.wp_login.sites.map((r) => `${r.site} ${r.status} ${r.path}`), by.wp_login.detail],
+      [2, ["a.com failed A", "b.com missing B"], ""]);
+    assert.match(by.wp_login.fix, /^In each site's wp-admin/, "different folders: the dashboard's one text, each site's folder in its row");
+    // gsc_access: waiting on a.com and b.com, plus missing on c.com: still needed
+    assert.deepEqual([by.gsc_access.count, by.gsc_access.needed], [3, true]);
+    assert.deepEqual([by.bing_access.count, by.bing_access.sites[0].site], [1, "c.com"]);
+    assert.ok(acts.every((a) => a.title && a.fix && Array.isArray(a.sites) && a.sites.length), "every action has a title, a fix and its sites");
+    // Onboarding doing it everywhere: in progress, not needed
+    const waiting = G.setupActions({ sites: [sites[1]].map((s) => ({ ...s, setup: [s.setup[1]] })) }, healthy(), NOW30);
+    assert.deepEqual(waiting.map((a) => [a.key, a.waiting, a.needed, a.note]), [["gsc_access", true, false, "The engine started this itself and finishes it on a later run."]]);
+    const card = G.needsYou({ sites: [{ ...sites[1], setup: [sites[1].setup[1]] }] }, healthy(), null, NOW30).find((c) => c.kind === "setup");
+    assert.deepEqual([card.title, card.optional], ["Setup in progress: Search Console access on b.com", true]);
   });
 
   test("What the engine did: rebuilt from the queues and runs when /api/activity is not there", () => {
