@@ -12,21 +12,34 @@ import time
 import requests
 
 from . import config, store
-from .util import days_since, fetched, log, norm, now_iso
+from .util import days_since, err_text, fetched, log, norm, now_iso, retrying, retrying_write
 
 BASE = "https://ssl.bing.com/webmaster/api.svc/json/"
+# GetUrlInfo is never tried again: its limit is per account, and a ThrottleUser answer must end the check at once.
+NO_RETRY = {"GetUrlInfo"}
 
 
 class BingClient:
-    def __init__(self, key):
-        self.key = key
+    def __init__(self, key, http=None):
+        self.key, self.http = key, http or requests
 
     def _get(self, method, **params):
+        """A read. A dropped connection, a timeout or a 5xx is tried again (util.retrying); a 4xx never is."""
         params["apikey"] = self.key
-        r = requests.get(BASE + method, params=params, headers={"User-Agent": config.UA}, timeout=90)
+
+        def call():
+            return self.http.get(BASE + method, params=params, headers={"User-Agent": config.UA}, timeout=90)
+
+        r = call() if method in NO_RETRY else retrying(call, what=f"[bing] {method}")
         if r.status_code != 200:
             raise RuntimeError(f"{method} HTTP {r.status_code}: {r.text[:160]}")
         return r.json().get("d")
+
+    def _send(self, method, body, timeout=90):
+        """A write: tried again only when the request never reached Bing, so nothing is sent twice."""
+        return retrying_write(lambda: self.http.post(BASE + method, params={"apikey": self.key}, json=body,
+                                                     headers={"User-Agent": config.UA}, timeout=timeout),
+                              what=f"[bing] {method}")
 
     def user_sites(self):
         return self._get("GetUserSites") or []
@@ -36,12 +49,11 @@ class BingClient:
         return int(d.get("DailyQuota") or 0), int(d.get("MonthlyQuota") or 0)
 
     def submit(self, site_url, urls):
-        r = requests.post(BASE + "SubmitUrlBatch", params={"apikey": self.key}, json={"siteUrl": site_url, "urlList": urls},
-                          headers={"User-Agent": config.UA}, timeout=120)
+        r = self._send("SubmitUrlBatch", {"siteUrl": site_url, "urlList": urls}, timeout=120)
         return r.status_code, r.text[:200]
 
     def _post(self, method, body):
-        r = requests.post(BASE + method, params={"apikey": self.key}, json=body, headers={"User-Agent": config.UA}, timeout=90)
+        r = self._send(method, body)
         if r.status_code != 200:
             raise RuntimeError(f"{method} HTTP {r.status_code}: {r.text[:160]}")
         return r.json().get("d")
@@ -60,8 +72,7 @@ class BingClient:
 
     def submit_feed(self, site_url, feed_url):
         """Register a sitemap or feed, or ask Bing to re-read one already registered (SubmitFeed)."""
-        r = requests.post(BASE + "SubmitFeed", params={"apikey": self.key}, json={"siteUrl": site_url, "feedUrl": feed_url},
-                          headers={"User-Agent": config.UA}, timeout=60)
+        r = self._send("SubmitFeed", {"siteUrl": site_url, "feedUrl": feed_url}, timeout=60)
         return r.status_code, r.text[:200]
 
     def page_stats(self, site_url):
@@ -116,23 +127,51 @@ def bing_date(s):
     return (dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc) + dt.timedelta(milliseconds=int(m.group(1)))).date().isoformat()
 
 
+def stored_sites(db, sites):
+    """{site: Bing site URL} from earlier runs, for when GetUserSites cannot be read; each one is remembered as known."""
+    out = {}
+    for site in sites:
+        meta = store.get_meta(db, site)
+        if meta.get("bing_site"):
+            out[site] = meta["bing_site"]
+            if not meta.get("bing_known"):
+                store.set_meta(db, site, bing_known=meta["bing_site"])
+    return out
+
+
 def resolve_sites(db, client, sites):
+    """{site: Bing site URL} in the key's account. When GetUserSites fails (after util.retrying), the sites stored by
+    earlier runs are used and meta __engine__.bing_lookup says so, so onboarding leaves Bing alone."""
     try:
         entries = client.user_sites()
     except Exception as e:
-        log(f"[bing] GetUserSites failed: {e}")
-        return {}
+        log(f"[bing] GetUserSites failed ({err_text(e)}); using the Bing sites stored by earlier runs")
+        store.set_meta(db, "__engine__", bing_lookup={"ok": False, "at": now_iso()})
+        return stored_sites(db, sites)
+    store.set_meta(db, "__engine__", bing_lookup={"ok": True, "at": now_iso()})
     out = {}
     for site in sites:
         dom = site.split("://")[-1].rstrip("/")
         match = [e for e in entries if re.search(r"(^|//|\.)" + re.escape(dom) + r"(/|$)", e.get("Url", ""))]
         if match:
             out[site] = match[0]["Url"]
-            store.set_meta(db, site, bing_site=match[0]["Url"], bing_verified=match[0].get("IsVerified"))
+            store.set_meta(db, site, bing_site=match[0]["Url"], bing_verified=match[0].get("IsVerified"),
+                           bing_known=match[0]["Url"], bing_lost_at=None)
         else:
-            store.set_meta(db, site, bing_site=None)
-            log(f"[bing] {site}: not in the Bing Webmaster account")
+            _not_in_account(db, site)
     return out
+
+
+def _not_in_account(db, site):
+    meta = store.get_meta(db, site)
+    known = meta.get("bing_known") or meta.get("bing_site")
+    if not known:
+        store.set_meta(db, site, bing_site=None)
+        log(f"[bing] {site}: not in the Bing Webmaster account")
+        return
+    store.set_meta(db, site, bing_site=None, bing_known=known, bing_lost_at=meta.get("bing_lost_at") or now_iso())
+    log(f"[bing] {site}: no longer in the Bing Webmaster account ({known} was); onboarding leaves it alone "
+        "(a site that was there is never set up again automatically)")
 
 
 def sync_feeds(db, client, bsites, dry_run=False, only=None):

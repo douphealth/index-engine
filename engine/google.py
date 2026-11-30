@@ -10,14 +10,16 @@ module never calls it. What it does instead:
   * submit a sitemap only when it is unregistered or has gained URLs since the last submission.
 """
 import datetime as dt
+import random
 import threading
 import time
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from urllib.parse import quote
 
 from . import alerts, config, store
-from .util import days_since, fetched, log, norm, now_iso, pacific_day, parse_ts
+from .util import (connect_phase, days_since, err_text, fetched, is_transient, log, norm, now_iso, pacific_day, parse_ts,
+                   retrying, retrying_write)
 
 API = "https://www.googleapis.com/webmasters/v3"
 INSPECT_API = "https://searchconsole.googleapis.com/v1/urlInspection/index:inspect"
@@ -62,8 +64,12 @@ class GSCClient:
             s = self._tls.s = AuthorizedSession(self._credentials())
         return s
 
+    def _read(self, method, url, what, **kw):
+        """A read call, tried again on a dropped connection, a timeout or a 5xx (util.retrying)."""
+        return retrying(lambda: self._s().request(method, url, **kw), what=f"[google] {what}")
+
     def list_sites(self):
-        r = self._s().get(API + "/sites", timeout=60)
+        r = self._read("GET", API + "/sites", "sites.list", timeout=60)
         r.raise_for_status()
         return r.json().get("siteEntry", [])
 
@@ -73,7 +79,7 @@ class GSCClient:
         while True:
             body = {"startDate": str(start), "endDate": str(end), "dimensions": ["page"], "dataState": "all",
                     "rowLimit": 25000, "startRow": start_row}
-            r = self._s().post(url, json=body, timeout=180)
+            r = self._read("POST", url, "searchAnalytics", json=body, timeout=180)
             if r.status_code != 200:
                 raise RuntimeError(f"searchAnalytics HTTP {r.status_code}: {r.text[:160]}")
             got = r.json().get("rows", [])
@@ -89,7 +95,7 @@ class GSCClient:
         while True:
             body = {"startDate": str(start), "endDate": str(end), "dimensions": ["query", "page"], "dataState": "final",
                     "rowLimit": 25000, "startRow": start_row}
-            r = self._s().post(url, json=body, timeout=180)
+            r = self._read("POST", url, "searchAnalytics(query)", json=body, timeout=180)
             if r.status_code != 200:
                 raise RuntimeError(f"searchAnalytics(query) HTTP {r.status_code}: {r.text[:160]}")
             got = r.json().get("rows", [])
@@ -100,10 +106,10 @@ class GSCClient:
 
     def search_page_queries(self, prop, page, start, end):
         """{query: (clicks, impressions, position)} for one page in a date range (all data, final and fresh)."""
-        r = self._s().post(f"{API}/sites/{quote(prop, safe='')}/searchAnalytics/query",
-                           json={"startDate": str(start), "endDate": str(end), "dimensions": ["query"], "rowLimit": 5000,
-                                 "dimensionFilterGroups": [{"filters": [{"dimension": "page", "operator": "equals",
-                                                                         "expression": page}]}]}, timeout=180)
+        r = self._read("POST", f"{API}/sites/{quote(prop, safe='')}/searchAnalytics/query", "searchAnalytics(page queries)",
+                       json={"startDate": str(start), "endDate": str(end), "dimensions": ["query"], "rowLimit": 5000,
+                             "dimensionFilterGroups": [{"filters": [{"dimension": "page", "operator": "equals",
+                                                                     "expression": page}]}]}, timeout=180)
         if r.status_code != 200:
             raise RuntimeError(f"searchAnalytics(page queries) HTTP {r.status_code}: {r.text[:160]}")
         return {row["keys"][0].lower(): (int(row.get("clicks", 0)), int(row.get("impressions", 0)), float(row.get("position") or 0))
@@ -111,9 +117,9 @@ class GSCClient:
 
     def search_dates(self, prop, start, end):
         """Daily clicks and impressions for the whole property, final data only."""
-        r = self._s().post(f"{API}/sites/{quote(prop, safe='')}/searchAnalytics/query",
-                           json={"startDate": str(start), "endDate": str(end), "dimensions": ["date"], "dataState": "final",
-                                 "rowLimit": 25000}, timeout=180)
+        r = self._read("POST", f"{API}/sites/{quote(prop, safe='')}/searchAnalytics/query", "searchAnalytics(date)",
+                       json={"startDate": str(start), "endDate": str(end), "dimensions": ["date"], "dataState": "final",
+                             "rowLimit": 25000}, timeout=180)
         if r.status_code != 200:
             raise RuntimeError(f"searchAnalytics(date) HTTP {r.status_code}: {r.text[:160]}")
         return r.json().get("rows", [])
@@ -134,12 +140,13 @@ class GSCClient:
                 "google_canonical": res.get("googleCanonical"), "user_canonical": res.get("userCanonical")}
 
     def list_sitemaps(self, prop):
-        r = self._s().get(f"{API}/sites/{quote(prop, safe='')}/sitemaps", timeout=60)
+        r = self._read("GET", f"{API}/sites/{quote(prop, safe='')}/sitemaps", "sitemaps.list", timeout=60)
         r.raise_for_status()
         return r.json().get("sitemap", [])
 
     def submit_sitemap(self, prop, feed):
-        r = self._s().put(f"{API}/sites/{quote(prop, safe='')}/sitemaps/{quote(feed, safe='')}", timeout=60)
+        r = retrying_write(lambda: self._s().put(f"{API}/sites/{quote(prop, safe='')}/sitemaps/{quote(feed, safe='')}",
+                                                 timeout=60), what="[google] sitemaps.submit")
         return r.status_code
 
 
@@ -158,12 +165,30 @@ def state_of(coverage, verdict=None):
     return "other"
 
 
+def stored_properties(db, sites):
+    """{site: property} from earlier runs, for when Search Console's site list cannot be read. A site that had a property
+    is remembered as known (gsc_known), so a failed lookup can never make it look new to onboarding."""
+    out = {}
+    for site in sites:
+        meta = store.get_meta(db, site)
+        if meta.get("gsc_property"):
+            out[site] = meta["gsc_property"]
+            if not meta.get("gsc_known"):
+                store.set_meta(db, site, gsc_known=meta["gsc_property"])
+    return out
+
+
 def resolve_properties(db, client, sites):
+    """{site: Search Console property} the service account can use. When sites.list fails (after util.retrying), the
+    properties stored by earlier runs are used and meta __engine__.google_lookup says so: onboarding then leaves Google
+    alone, because 'the lookup failed' is not 'this site has no access'."""
     try:
         entries = client.list_sites()
     except Exception as e:
-        log(f"[google] sites.list failed: {e}")
-        return {}
+        log(f"[google] sites.list failed ({err_text(e)}); using the properties stored by earlier runs")
+        store.set_meta(db, "__engine__", google_lookup={"ok": False, "at": now_iso()})
+        return stored_properties(db, sites)
+    store.set_meta(db, "__engine__", google_lookup={"ok": True, "at": now_iso()})
     perms = {e.get("siteUrl"): e.get("permissionLevel") for e in entries}
     out = {}
     for site in sites:
@@ -171,12 +196,23 @@ def resolve_properties(db, client, sites):
         for cand in (f"sc-domain:{dom}", f"https://{dom}/", f"https://www.{dom}/", f"http://{dom}/", f"http://www.{dom}/"):
             if cand in perms and perms[cand] != "siteUnverifiedUser":
                 out[site] = cand
-                store.set_meta(db, site, gsc_property=cand, gsc_permission=perms[cand])
+                store.set_meta(db, site, gsc_property=cand, gsc_permission=perms[cand], gsc_known=cand, gsc_lost_at=None)
                 break
         else:
-            store.set_meta(db, site, gsc_property=None)
-            log(f"[google] {site}: the service account has no access to a Search Console property")
+            _no_access(db, site)
     return out
+
+
+def _no_access(db, site):
+    meta = store.get_meta(db, site)
+    known = meta.get("gsc_known") or meta.get("gsc_property")
+    if not known:
+        store.set_meta(db, site, gsc_property=None)
+        log(f"[google] {site}: the service account has no access to a Search Console property")
+        return
+    store.set_meta(db, site, gsc_property=None, gsc_known=known, gsc_lost_at=meta.get("gsc_lost_at") or now_iso())
+    log(f"[google] {site}: the service account no longer has access to {known} in Search Console; onboarding leaves "
+        "it alone (a site that had access is never set up again automatically)")
 
 
 def read_page_trend(client, prop, end):
@@ -263,6 +299,22 @@ def pull_performance(db, client, props):
             f"{sum(1 for v in agg.values() if v[2])} in the last {config.EVIDENCE_DAYS}d (counted as indexed, not inspected)")
 
 
+TRANSIENT_PREFIXES = ("SSLError", "ConnectionError", "ConnectTimeout", "ReadTimeout", "Timeout", "ChunkedEncodingError",
+                      "RemoteDisconnected", "ProtocolError", "TransportError", "HTTP 429", "HTTP 5")
+
+
+def error_is_transient(text):
+    """True for a stored gsc.error that came from the network or Google's server, not from the URL itself."""
+    return str(text or "").startswith(TRANSIENT_PREFIXES)
+
+
+def error_due(text, last_attempt_at):
+    """Whether a URL whose last inspection failed with `text` may be tried again now."""
+    age = days_since(last_attempt_at)
+    wait_days = config.ERROR_RETRY_MINUTES / 1440 if error_is_transient(text) else 1
+    return age is None or age >= wait_days
+
+
 def inspection_candidates(db, site, include_taxonomy=False):
     """URLs worth an inspection today, best first."""
     from .triage import value_score
@@ -286,8 +338,9 @@ def inspection_candidates(db, site, include_taxonomy=False):
                                         or r["canonical_state"] == "other"):
             continue                                   # a technical blocker: fix first, inspecting tells us nothing new
         st = state_of(r["coverage"], r["verdict"])
-        # Retry transient API errors later rather than overwriting the last valid verdict.
-        if r["gerr"] and days_since(r["last_attempt_at"]) is not None and days_since(r["last_attempt_at"]) < 1:
+        # A failed call is tried again later, never over the last valid verdict: after 30 minutes when the network or
+        # Google's server failed, after a day when Google refused the URL itself.
+        if r["gerr"] and not error_due(r["gerr"], r["last_attempt_at"]):
             continue
         age = days_since(r["inspected_at"])
         if st is not None and age is not None and age < config.REINSPECT_DAYS.get(st, 10):
@@ -304,8 +357,9 @@ def inspection_candidates(db, site, include_taxonomy=False):
     return [u for _, _, u in out]
 
 
-def inspect_due(db, client, props, max_per_site=None, include_taxonomy=False, only_urls=None):
-    """Inspect what is due per property (or exactly `only_urls`, e.g. pages published minutes ago), within quota."""
+def inspect_due(db, client, props, max_per_site=None, include_taxonomy=False, only_urls=None, max_workers=None):
+    """Inspect what is due per property (or exactly `only_urls`, e.g. pages published minutes ago), within quota.
+    max_workers caps the calls in flight across all properties. Returns what happened (see _Inspection.finish)."""
     day = pacific_day()
     queues, budget = {}, {}
     for site, prop in props.items():
@@ -321,90 +375,290 @@ def inspect_due(db, client, props, max_per_site=None, include_taxonomy=False, on
         else:
             cands = inspection_candidates(db, site, include_taxonomy)
         budget[site] = max(0, left)
-        queues[site] = deque(cands[:budget[site]])
+        queues[site] = cands[:budget[site]]
         log(f"[google] {site}: {len(cands)} URLs need an inspection; quota left today {left}; inspecting {len(queues[site])}")
     total = sum(len(q) for q in queues.values())
     if not total:
-        return
+        return {"at": now_iso(), "attempted": 0, "answered": 0, "transient_errors": 0, "retried_ok": 0, "left": 0}
+    workers = max(1, min(total, config.INSPECT_WORKERS_PER_PROPERTY * len(queues), config.INSPECT_WORKERS_MAX,
+                         max_workers or total))
+    return _Inspection(db, client, {s: props[s] for s in queues}, queues, budget, day, workers).run()
 
-    pace = {p: [threading.Lock(), 0.0] for p in props.values()}
 
-    def call(prop, url):
-        lock, _ = pace[prop]
-        with lock:                                     # <= ~9/s per property, under the 600/minute cap
-            wait_s = pace[prop][1] - time.time()
-            pace[prop][1] = max(time.time(), pace[prop][1]) + 0.11
+TRANSIENT_HTTP = frozenset({500, 502, 503, 504})
+MAX_ATTEMPTS = 3                 # per URL in one batch; what still fails is tried again by retry_transient
+RAMP_AFTER = 10                  # answers in a row that earn a property one more call in flight
+BREAKER_ERRORS, BREAKER_WINDOW_S = 8, 10            # this many network errors within this many seconds ...
+BREAKER_PAUSE_S, BREAKER_PAUSE_MAX_S = 20, 120      # ... pause new calls this long, doubling each time up to the max
+MIN_GAP_S = 0.11                 # between two calls to one property: under 9 a second, below the 600-a-minute cap
+_clock, _sleep, _uniform = time.monotonic, time.sleep, random.uniform     # tests replace these
+
+
+class Pace:
+    """How many calls one property may have in flight: start low, one more per RAMP_AFTER answers in a row, halve on a
+    network error (additive increase, multiplicative decrease, as audit.Pace does for the sites)."""
+
+    def __init__(self, start, top):
+        self.top = max(1, top)
+        self.limit, self.streak = max(1, min(start, self.top)), 0
+
+    def ok(self):
+        self.streak += 1
+        if self.streak >= RAMP_AFTER:
+            self.limit, self.streak = min(self.top, self.limit + 1), 0
+
+    def fail(self):
+        self.limit, self.streak = max(1, self.limit // 2), 0
+
+
+class Breaker:
+    """A burst of network errors across all properties pauses new calls: 20 s, then 40, 80 and at most 120."""
+
+    def __init__(self):
+        self.hits, self.until, self.pause, self.times = deque(), 0.0, BREAKER_PAUSE_S, 0
+
+    def hit(self, now):
+        self.hits.append(now)
+        while self.hits and now - self.hits[0] > BREAKER_WINDOW_S:
+            self.hits.popleft()
+        if len(self.hits) < BREAKER_ERRORS or now < self.until:
+            return
+        self.until, self.times = now + self.pause, self.times + 1
+        if self.times == 1:
+            log(f"[google] {len(self.hits)} network errors within {BREAKER_WINDOW_S} s: new inspections pause for "
+                f"{self.pause} s (longer if it happens again)")
+        self.pause = min(BREAKER_PAUSE_MAX_S, self.pause * 2)
+        self.hits.clear()
+
+
+def _pop_due(q, now):
+    for i, entry in enumerate(q):
+        if entry[2] <= now:
+            del q[i]
+            return entry
+    return None
+
+
+class _Inspection:
+    """One inspect_due batch. Queue entries are (url, attempt, not_before). A URL that fails on the network goes back
+    to its property's queue with a growing delay, up to MAX_ATTEMPTS; its error is stored only when it is given up.
+    Worker threads only call Google; this (calling) thread does all the database writes."""
+
+    def __init__(self, db, client, props, queues, budget, day, workers):
+        self.db, self.client, self.props, self.budget, self.day, self.workers = db, client, props, budget, day, workers
+        self.queues = {s: deque((u, 0, 0.0) for u in urls) for s, urls in queues.items()}
+        self.total = sum(len(q) for q in self.queues.values())
+        self.pace = {s: Pace(config.INSPECT_WORKERS_START, config.INSPECT_WORKERS_PER_PROPERTY) for s in queues}
+        self.active, self.spent, self.inflight, self.stopped = Counter(), Counter(), {}, set()
+        self.breaker, self.stats, self.causes, self.left_causes = Breaker(), Counter(), Counter(), Counter()
+        self.retried, self.last_err, self.counts = set(), {}, defaultdict(Counter)
+        self.done_n, self.t0 = 0, time.time()
+        self.gap = {p: [threading.Lock(), 0.0] for p in props.values()}
+
+    def _call(self, prop, url):
+        gap = self.gap[prop]
+        with gap[0]:
+            wait_s = gap[1] - time.time()
+            gap[1] = max(time.time(), gap[1]) + MIN_GAP_S
         if wait_s > 0:
             time.sleep(wait_s)
-        return client.inspect(prop, url)
+        return self.client.inspect(prop, url)
 
-    inflight, active, stopped = {}, defaultdict(int), set()
-    done_n, t0 = 0, time.time()
-    counts = defaultdict(lambda: defaultdict(int))
-    workers = max(1, min(total, config.INSPECT_WORKERS_PER_PROPERTY * len(queues), config.INSPECT_WORKERS_MAX))
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        while True:
-            for site, q in queues.items():
-                while q and site not in stopped and active[site] < config.INSPECT_WORKERS_PER_PROPERTY:
-                    url = q.popleft()
-                    inflight[ex.submit(call, props[site], url)] = (site, url)
-                    active[site] += 1
-            if not inflight:
-                break
-            finished, _ = wait(inflight, return_when=FIRST_COMPLETED)
-            for f in finished:
-                site, url = inflight.pop(f)
-                active[site] -= 1
-                prop = props[site]
-                try:
-                    res = f.result()
-                except QuotaExceeded:
-                    store.quota_add(db, day, prop, 0, exhausted=True)
-                    if site not in stopped:
-                        log(f"[google] {site}: inspection quota exhausted for today")
-                    stopped.add(site)
-                    continue
-                except Exception as e:
-                    res = {"error": f"{type(e).__name__}: {str(e)[:150]}"}
-                store.quota_add(db, day, prop, 1)
-                if res.get("http") in (401, 403):
-                    log(f"[google] {site}: {res['error']} - stopping this property")
-                    stopped.add(site)
-                now = now_iso()
-                prev = db.execute("SELECT coverage, verdict FROM gsc WHERE url=?", (url,)).fetchone()
-                if prev and not res.get("error"):
-                    was, is_ = state_of(prev["coverage"], prev["verdict"]), state_of(res.get("coverage"), res.get("verdict"))
-                    if was == "indexed" and is_ in ("crawled", "discovered", "unknown"):
-                        alerts.add(db, site, url, "dropped_from_google", "high",
-                                   f"Google no longer indexes this page: {res.get('coverage')}.")
-                    elif was in ("crawled", "discovered", "unknown") and is_ == "indexed":
-                        alerts.add(db, site, url, "newly_indexed", "good", f"Google indexed this page (was: {prev['coverage']}).")
-                if res.get("error"):
-                    # Preserve the last successful inspection and its crawl/indexation evidence.
-                    db.execute("""INSERT INTO gsc(url, property, error, last_attempt_at)
-                                  VALUES(?,?,?,?)
-                                  ON CONFLICT(url) DO UPDATE SET error=excluded.error,
-                                    last_attempt_at=excluded.last_attempt_at""",
-                               (url, prop, res["error"], now))
+    def run(self):
+        with ThreadPoolExecutor(max_workers=self.workers) as ex:
+            while True:
+                now = _clock()
+                self._submit_due(ex, now)
+                wake = self._next_wake(now)
+                if self.inflight:
+                    timeout = None if wake is None else max(0.01, wake - now)
+                    finished, _ = wait(self.inflight, timeout=timeout, return_when=FIRST_COMPLETED)
+                    for f in finished:
+                        self._handle(f)
+                elif wake is not None:
+                    _sleep(max(0.0, wake - now))       # nothing in flight: wait for the earliest retry
                 else:
-                    db.execute("""INSERT OR REPLACE INTO gsc(url, property, inspected_at, verdict, coverage, indexing_state,
-                                  fetch_state, robots_state, last_crawl, google_canonical, user_canonical, error, last_attempt_at,
-                                  result_link)
-                                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                               (url, prop, now, res.get("verdict"), res.get("coverage"), res.get("indexing_state"),
-                                res.get("fetch_state"), res.get("robots_state"), res.get("last_crawl"),
-                                res.get("google_canonical"), res.get("user_canonical"), None, now, res.get("link")))
-                if not res.get("error"):             # a failed call is not a verdict; it would hide real transitions
-                    db.execute("INSERT INTO gsc_history(url, inspected_at, coverage) VALUES(?,?,?)",
-                               (url, now, res.get("coverage")))
-                counts[site][res.get("coverage") or "error"] += 1
-                done_n += 1
-                if done_n % 100 == 0 or done_n == total:
-                    db.commit()
-                    log(f"  inspected {done_n}/{total} ({done_n / max(1e-6, time.time() - t0):.1f}/s)")
-    db.commit()
-    for site, c in counts.items():
-        log(f"[google] {site}: " + ", ".join(f"{v}x {k}" for k, v in sorted(c.items(), key=lambda kv: -kv[1])))
+                    break
+        for site in self.queues:
+            self._flush(site)
+        return self.finish()
+
+    def _submit_due(self, ex, now):
+        if now < self.breaker.until:
+            return
+        for site, q in self.queues.items():
+            if site in self.stopped:
+                self._flush(site)
+                continue
+            while q and len(self.inflight) < self.workers and self.active[site] < self.pace[site].limit:
+                if self.spent[site] + self.active[site] >= self.budget[site]:
+                    if not self.active[site]:
+                        self._flush(site)              # today's quota for this property is spent
+                    break
+                entry = _pop_due(q, now)
+                if entry is None:
+                    break
+                url, attempt, _ = entry
+                self.stats["attempted"] += attempt == 0
+                self.inflight[ex.submit(self._call, self.props[site], url)] = (site, url, attempt)
+                self.active[site] += 1
+
+    def _next_wake(self, now):
+        """When a queued retry becomes due or the pause ends; None when only a finished call can change anything."""
+        pending = [nb for s, q in self.queues.items() if s not in self.stopped for _, _, nb in q]
+        if not pending:
+            return None
+        later = [nb for nb in pending if nb > now] + ([self.breaker.until] if self.breaker.until > now else [])
+        return min(later) if later else None
+
+    def _handle(self, f):
+        site, url, attempt = self.inflight.pop(f)
+        self.active[site] -= 1
+        prop = self.props[site]
+        try:
+            res, sent = f.result(), True
+            cause = f"HTTP {res['http']}" if res.get("http") in TRANSIENT_HTTP else None
+        except QuotaExceeded:
+            store.quota_add(self.db, self.day, prop, 0, exhausted=True)
+            if site not in self.stopped:
+                log(f"[google] {site}: inspection quota exhausted for today")
+            self.stopped.add(site)
+            self.stats["attempted"] -= attempt == 0
+            self.queues[site].appendleft((url, attempt, 0.0))
+            return
+        except Exception as e:
+            res, sent = {"error": err_text(e)}, not connect_phase(e)
+            cause = type(e).__name__ if is_transient(e) else None
+        if sent:                                       # a call that never reached Google costs no quota
+            store.quota_add(self.db, self.day, prop, 1)
+            self.spent[site] += 1
+        if cause:
+            self._network_error(site, url, attempt, cause, res["error"])
+            return
+        self.pace[site].ok()
+        if res.get("http") in (401, 403):
+            log(f"[google] {site}: {res['error']} - stopping this property")
+            self.stopped.add(site)
+        self._store(site, url, res)
+
+    def _network_error(self, site, url, attempt, cause, text):
+        now = _clock()
+        self.stats["transient_errors"] += 1
+        self.causes[cause] += 1
+        self.pace[site].fail()
+        self.breaker.hit(now)
+        self.retried.add(url)
+        self.last_err[url] = (cause, text)
+        if attempt + 1 < MAX_ATTEMPTS and site not in self.stopped:
+            delay = min(60, 2 * 2 ** attempt) * _uniform(0.5, 1.5)
+            self.queues[site].append((url, attempt + 1, now + delay))
+        else:
+            self._give_up(site, url)
+
+    def _give_up(self, site, url):
+        cause, text = self.last_err[url]
+        self.stats["left"] += 1
+        self.left_causes[cause] += 1
+        self._store(site, url, {"error": text})
+
+    def _flush(self, site):
+        """Drop what is still queued for a property that cannot go on; a URL that already failed keeps its error."""
+        q = self.queues[site]
+        while q:
+            url, attempt, _ = q.popleft()
+            if attempt:
+                self._give_up(site, url)
+
+    def _store(self, site, url, res):
+        db, prop, now = self.db, self.props[site], now_iso()
+        prev = db.execute("SELECT coverage, verdict FROM gsc WHERE url=?", (url,)).fetchone()
+        if prev and not res.get("error"):
+            was, is_ = state_of(prev["coverage"], prev["verdict"]), state_of(res.get("coverage"), res.get("verdict"))
+            if was == "indexed" and is_ in ("crawled", "discovered", "unknown"):
+                alerts.add(db, site, url, "dropped_from_google", "high",
+                           f"Google no longer indexes this page: {res.get('coverage')}.")
+            elif was in ("crawled", "discovered", "unknown") and is_ == "indexed":
+                alerts.add(db, site, url, "newly_indexed", "good", f"Google indexed this page (was: {prev['coverage']}).")
+        if res.get("error"):
+            # Preserve the last successful inspection and its crawl/indexation evidence.
+            db.execute("""INSERT INTO gsc(url, property, error, last_attempt_at)
+                          VALUES(?,?,?,?)
+                          ON CONFLICT(url) DO UPDATE SET error=excluded.error,
+                            last_attempt_at=excluded.last_attempt_at""",
+                       (url, prop, res["error"], now))
+        else:
+            db.execute("""INSERT OR REPLACE INTO gsc(url, property, inspected_at, verdict, coverage, indexing_state,
+                          fetch_state, robots_state, last_crawl, google_canonical, user_canonical, error, last_attempt_at,
+                          result_link)
+                          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       (url, prop, now, res.get("verdict"), res.get("coverage"), res.get("indexing_state"),
+                        res.get("fetch_state"), res.get("robots_state"), res.get("last_crawl"),
+                        res.get("google_canonical"), res.get("user_canonical"), None, now, res.get("link")))
+            # A failed call is not a verdict: only answers go into the history, so they cannot hide real transitions.
+            db.execute("INSERT INTO gsc_history(url, inspected_at, coverage) VALUES(?,?,?)", (url, now, res.get("coverage")))
+            self.stats["answered"] += 1
+            self.stats["retried_ok"] += url in self.retried
+        self.counts[site][res.get("coverage") or "error"] += 1
+        self.done_n += 1
+        if self.done_n % 100 == 0 or self.done_n == self.total:
+            db.commit()
+            log(f"  inspected {self.done_n}/{self.total} ({self.done_n / max(1e-6, time.time() - self.t0):.1f}/s)")
+
+    def finish(self):
+        """Log what happened, keep it in meta __engine__.last_inspection and warn when many calls failed."""
+        db, st = self.db, self.stats
+        for site, c in self.counts.items():
+            log(f"[google] {site}: " + ", ".join(f"{v}x {k}" for k, v in sorted(c.items(), key=lambda kv: -kv[1])))
+        out = {"at": now_iso(), "attempted": st["attempted"], "answered": st["answered"],
+               "transient_errors": st["transient_errors"], "retried_ok": st["retried_ok"], "left": st["left"]}
+        if out["transient_errors"]:
+            kinds = ", ".join(f"{k} {v}" for k, v in self.causes.most_common())
+            log(f"[google] {out['transient_errors']} network errors ({kinds}): {out['retried_ok']} answered on retry, "
+                f"{out['left']} left for the next tick")
+        if out["attempted"]:
+            store.set_meta(db, "__engine__", last_inspection=out)
+        if out["attempted"] >= 50 and out["left"] >= 0.1 * out["attempted"]:
+            top = self.left_causes.most_common(1)[0][0]
+            alerts.add(db, "", None, "inspection_errors", "warn",
+                       f"{out['left']} of {out['attempted']} Google inspections failed ({top}); they are retried within "
+                       f"{config.ERROR_RETRY_MINUTES} minutes.")
+        db.commit()
+        return out
+
+
+def _transient_rows(db, sites):
+    marks = ",".join("?" * len(sites))
+    rows = db.execute(f"""
+        SELECT g.url, g.error, g.last_attempt_at, g.inspected_at, u.site, u.kind, u.lastmod, a.words,
+               COALESCE(p.gsc_clicks,0) AS gsc_clicks, COALESCE(p.gsc_impr,0) AS gsc_impr,
+               COALESCE(p.bing_clicks,0) AS bing_clicks, COALESCE(p.bing_impr,0) AS bing_impr
+        FROM gsc g JOIN urls u ON u.url=g.url LEFT JOIN audits a ON a.url=g.url LEFT JOIN perf p ON p.url=g.url
+        WHERE g.error IS NOT NULL AND u.site IN ({marks}) AND (u.in_sitemap=1 OR u.in_wp=1)""", list(sites)).fetchall()
+    return [r for r in rows if error_is_transient(r["error"])]
+
+
+def retry_transient(db, client, sites, max_total=40, workers=4):
+    """Between daily runs: inspect again the URLs whose last inspection failed on the network or Google's server, at
+    least ERROR_RETRY_MINUTES ago, on sites with a stored property. Never-inspected pages first, then by value; at most
+    max_total URLs and `workers` calls in flight, within today's quota. Returns {attempted, answered, still_failing}."""
+    from .triage import value_score
+    props = {s: store.get_meta(db, s).get("gsc_property") for s in sites}
+    props = {s: p for s, p in props.items() if p}
+    rows = [r for r in _transient_rows(db, list(props)) if error_due(r["error"], r["last_attempt_at"])] if props else []
+    rows.sort(key=lambda r: (r["inspected_at"] is not None, -value_score(r), r["url"]))
+    urls = [r["url"] for r in rows[:max_total]]
+    if not urls:
+        return {"attempted": 0, "answered": 0, "still_failing": 0}
+    log(f"[google] trying {len(urls)} inspections again that failed on the network")
+    picked = {r["site"] for r in rows[:max_total]}
+    got = inspect_due(db, client, {s: p for s, p in props.items() if s in picked}, only_urls=urls, max_workers=workers)
+    return {"attempted": got["attempted"], "answered": got["answered"],
+            "still_failing": got["attempted"] - got["answered"]}
+
+
+def pending_retries(db):
+    """How many URLs wait for another inspection after a network or server error."""
+    return sum(1 for (e,) in db.execute("SELECT error FROM gsc WHERE error IS NOT NULL") if error_is_transient(e))
 
 
 def sync_sitemaps(db, client, props, dry_run=False, only=None):

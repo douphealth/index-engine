@@ -1,18 +1,22 @@
 # -*- coding: utf-8 -*-
 """WordPress REST client for the link autopilot. Logs in with an application password from the site's
 credentials.txt (same files and layout the other portfolio scripts use). Credentials are never printed;
-the working login is remembered by hash only (out/wp_auth_hint.json)."""
+the working login is remembered by hash only (out/wp_auth_hint.json).
+
+Which folder under PORTFOLIO holds a site's credentials.txt (site_dir): SITE_DIRS, then the PC-local wp_sites.json
+(config.WP_SITES_FILE), then a folder whose name ends with the domain's first label ('09-newsite' for newsite.com),
+so a WordPress site added from the dashboard works once its folder exists, with no code change."""
 import base64
 import hashlib
 import json
 import re
-import time
+import time  # noqa: F401  util.retrying sleeps through time.sleep; tests patch it as wp.time.sleep
 from urllib.parse import urlsplit
 
 import requests
 
 from . import config
-from .util import SECRETS, log, norm, same_page
+from .util import SECRETS, log, norm, retrying, retrying_write, same_page
 
 SITE_DIRS = {
     "gearuptofit.com": "01-gearuptofit", "affiliatemarketingforsuccess.com": "02-affiliatemarketingforsuccess",
@@ -29,9 +33,57 @@ def _hints():
     return config.OUT / "wp_auth_hint.json"
 
 
+def _local_dirs():
+    """{domain: folder} from the PC-local wp_sites.json; {} when it is missing or unreadable."""
+    try:
+        data = json.loads(config.WP_SITES_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k).lower(): v for k, v in data.items() if isinstance(v, str) and v.strip()}
+
+
+def _bare(site):
+    d = site.split("://")[-1].strip("/").lower()
+    return d[4:] if d.startswith("www.") else d
+
+
+def _scan_dir(site, claimed):
+    """The one PORTFOLIO folder with a credentials.txt whose name ends with the domain's first label or the whole
+    domain ('09-newsite' or '09-newsite.com' for newsite.com). None when there is none, or more than one: a login is
+    never sent to a guessed site."""
+    names = {_bare(site), _bare(site).split(".")[0]}
+    try:
+        folders = [p.parent.name for p in config.PORTFOLIO.glob("*/credentials.txt")]
+    except OSError:
+        return None
+    hits = [f for f in folders if f not in claimed
+            and any(f.lower() == n or re.search(r"[-_.]" + re.escape(n) + "$", f.lower()) for n in names)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def site_dir(site):
+    """The folder under PORTFOLIO that holds this WordPress site's credentials.txt, or None."""
+    d = _bare(site)
+    if d in SITE_DIRS:
+        return SITE_DIRS[d]
+    local = _local_dirs()
+    if d in local:
+        return local[d]
+    claimed = set(SITE_DIRS.values()) | set(local.values())
+    return _scan_dir(site, claimed)
+
+
+def wp_sites(sites):
+    """The sites that have a WordPress credentials folder on this PC, in their order: the ones WordPress steps run on."""
+    return [s for s in sites if site_dir(s)]
+
+
 def _candidates(site):
-    path = config.PORTFOLIO / SITE_DIRS.get(site, "-") / "credentials.txt"
-    if not path.exists():
+    folder = site_dir(site)
+    path = config.PORTFOLIO / folder / "credentials.txt" if folder else None
+    if not path or not path.exists():
         return []
     txt = path.read_text(encoding="utf-8", errors="replace")
     pws = APP_PW.findall(txt) + [m.strip() for m in re.findall(r"(?im)password\s*[:=]\s*([^\r\n]+)", txt)]
@@ -79,7 +131,13 @@ class WPClient:
         return False
 
     def _call(self, method, path, **kw):
-        r = self.s.request(method, f"{self.base}/wp-json/wp/v2/{path}", timeout=90, **kw)
+        """A REST call. A read is tried again on a dropped connection, a timeout or a 5xx; a change only when it never
+        reached the server, so a post is never written twice."""
+        def call():
+            return self.s.request(method, f"{self.base}/wp-json/wp/v2/{path}", timeout=90, **kw)
+
+        what = f"[wp] {getattr(self, 'site', self.base)}: {method} {path.split('?')[0]}"
+        r = retrying(call, what=what) if method == "GET" else retrying_write(call, what=what)
         if r.status_code >= 300:
             raise RuntimeError(f"{method} {path} -> HTTP {r.status_code}: {r.text[:160]}")
         return r.json()
@@ -109,7 +167,7 @@ class WPClient:
                           "_fields": "id,link,modified_gmt,content"}
                 if after:
                     params["modified_after"] = after
-                r = self.s.get(f"{self.base}/wp-json/wp/v2/{typ}", params=params, timeout=180)
+                r = self._get(typ, params, timeout=180)
                 if r.status_code == 400 and page > 1:
                     break                                   # past the last page
                 if r.status_code >= 300:
@@ -123,14 +181,10 @@ class WPClient:
                 page += 1
 
     def _get(self, typ, params, timeout=120):
-        """One page of a collection, tried twice: a server that drops one connection usually answers the next."""
-        for attempt in (1, 2):
-            try:
-                return self.s.get(f"{self.base}/wp-json/wp/v2/{typ}", params=params, timeout=timeout)
-            except (requests.ConnectionError, requests.Timeout):
-                if attempt == 2:
-                    raise
-                time.sleep(3)
+        """One page of a collection, tried up to three times: a server that drops one connection (RemoteDisconnected)
+        or answers one 5xx usually answers the next."""
+        return retrying(lambda: self.s.get(f"{self.base}/wp-json/wp/v2/{typ}", params=params, timeout=timeout),
+                        what=f"[wp] {getattr(self, 'site', self.base)}: GET {typ}")
 
     def listing(self, per_page=100):
         """Every published post and page without its content: {"url", "id", "type", "modified"}. A few kilobytes per

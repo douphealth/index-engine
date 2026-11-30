@@ -11,7 +11,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from engine import config, onboard, store, util
+import requests
+
+from engine import bing, config, google, onboard, store, util
 
 CODE = "0123456789ABCDEF0123456789ABCDEF"
 TXT = "google-site-verification=abcDEF123"
@@ -337,6 +339,148 @@ class Tokens(Base):
         self.assertEqual(onboard.settings(), {})
         config.ONBOARDING_FILE.write_text("[1]", encoding="utf-8")
         self.assertEqual(onboard.settings(), {})
+
+
+class FlakySession:
+    """A session for GSCClient whose first `fails` requests raise `error`; then it lists `entries`."""
+
+    def __init__(self, fails, error, entries=()):
+        self.fails, self.error, self.entries, self.calls = fails, error, list(entries), 0
+
+    def request(self, method, url, **kw):
+        self.calls += 1
+        if self.calls <= self.fails:
+            raise self.error
+        return Resp(200, {"siteEntry": self.entries})
+
+
+class FlakyBing:
+    def __init__(self, fails, entries=()):
+        self.fails, self.entries, self.calls = fails, list(entries), 0
+
+    def get(self, url, params=None, headers=None, timeout=None):
+        self.calls += 1
+        if self.calls <= self.fails:
+            raise requests.exceptions.ConnectionError("Connection aborted.")
+        return Resp(200, {"d": self.entries})
+
+
+class CountingCloudflare(FakeCloudflare):
+    def __init__(self, tokens):
+        super().__init__(tokens)
+        self.reads = 0
+
+    def get(self, *a, **k):
+        self.reads += 1
+        return super().get(*a, **k)
+
+
+class SafeOnboarding(Base):
+    """A failed or empty site lookup must never start onboarding writes (audit, 30 Nov 2026)."""
+
+    def setUp(self):
+        super().setUp()
+        keep = lambda *a, **k: self.logs.append(" ".join(map(str, a)))  # noqa: E731
+        for p in (patch.object(util.time, "sleep"), patch.object(google, "log", keep), patch.object(bing, "log", keep),
+                  patch.object(util, "log", keep)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.cf = CountingCloudflare({"cfat_writer000000000000000000000000": {"zones": {"new.shop": "z1", "old.com": "z2"},
+                                                                             "write": True}})
+        self.dns = onboard.CloudflareDNS(list(self.cf.tokens), http=self.cf)
+        store.set_meta(self.db, "old.com", gsc_property="sc-domain:old.com", bing_site="https://old.com/")
+
+    def gsc(self, fails, error=None, entries=()):
+        client = google.GSCClient({"type": "service_account"})
+        session = FlakySession(fails, error or requests.exceptions.SSLError("EOF occurred in violation of protocol"), entries)
+        client._s = lambda: session
+        return client, session
+
+    def test_a_failed_lookup_uses_stored_properties_and_onboards_nothing(self):
+        client, session = self.gsc(fails=3)
+        props = google.resolve_properties(self.db, client, ["old.com", "new.shop"])
+        self.assertEqual(session.calls, 3, "sites.list is tried three times")
+        self.assertEqual(props, {"old.com": "sc-domain:old.com"})
+        self.assertTrue([x for x in self.logs if "sites.list failed (SSLError" in x and "stored by earlier runs" in x])
+        self.assertIs(store.get_meta(self.db, "__engine__")["google_lookup"]["ok"], False)
+        bclient = bing.BingClient("k" * 32, http=FlakyBing(fails=3))
+        bsites = bing.resolve_sites(self.db, bclient, ["old.com", "new.shop"])
+        self.assertEqual((bsites, bclient.http.calls), ({"old.com": "https://old.com/"}, 3))
+        self.assertTrue([x for x in self.logs if "GetUserSites failed (ConnectionError" in x])
+        g = FakeGoogle()
+        got = onboard.run(self.db, ["old.com", "new.shop"], sa={"x": 1}, bclient=FakeBing(), props=props, bsites=bsites,
+                          g=g, dns=self.dns, force=True)
+        self.assertEqual(got, ({}, {}))
+        self.assertEqual((g.calls, self.cf.writes, self.cf.reads), ([], [], 0))
+        self.assertIn("[onboard] skipped: Search Console site list unavailable", self.logs)
+        self.assertIn("[onboard] skipped: Bing site list unavailable", self.logs)
+
+    def test_a_lookup_that_answers_on_the_third_try_is_used(self):
+        client, session = self.gsc(fails=2, entries=[{"siteUrl": "sc-domain:old.com", "permissionLevel": "siteOwner"}])
+        props = google.resolve_properties(self.db, client, ["old.com"])
+        self.assertEqual((props, session.calls), ({"old.com": "sc-domain:old.com"}, 3))
+        meta = store.get_meta(self.db, "old.com")
+        self.assertEqual((meta["gsc_known"], meta["gsc_lost_at"]), ("sc-domain:old.com", None))
+        self.assertIs(store.get_meta(self.db, "__engine__")["google_lookup"]["ok"], True)
+
+    def test_an_empty_list_while_sites_are_known_skips_the_half(self):
+        g = FakeGoogle()
+        got, _ = onboard.run(self.db, ["new.shop"], sa={"x": 1}, props={}, g=g, dns=self.dns)
+        self.assertEqual((got, g.calls), ({}, []))
+        self.assertIn("[onboard] skipped: Search Console site list unavailable", self.logs)
+
+    def test_gearuptofit_is_never_onboarded(self):
+        for meta in ({}, {"gsc_property": None, "bing_site": None}):
+            with self.subTest(meta=meta):
+                store.set_meta(self.db, "gearuptofit.com", **meta)
+                self.db.execute("DELETE FROM site_meta WHERE site='old.com'")
+                want_g, want_b = onboard.wanted(self.db, ["gearuptofit.com", "www.gearuptofit.com", "new.shop"],
+                                                sa={"x": 1}, bclient=FakeBing(), force=True)
+                self.assertEqual((want_g, want_b), (["new.shop"], ["new.shop"]))
+        g = FakeGoogle()
+        got, _ = onboard.run(self.db, ["gearuptofit.com"], sa={"x": 1}, g=g, dns=self.dns, force=True)
+        self.assertEqual((got, g.calls, self.cf.writes), ({}, [], []))
+
+    def test_a_known_site_that_loses_access_is_recorded_and_not_onboarded(self):
+        client, _ = self.gsc(fails=0, entries=[{"siteUrl": "sc-domain:other.org", "permissionLevel": "siteOwner"}])
+        store.set_meta(self.db, "other.org", gsc_property="sc-domain:other.org")
+        props = google.resolve_properties(self.db, client, ["old.com", "other.org"])
+        self.assertEqual(props, {"other.org": "sc-domain:other.org"})
+        meta = store.get_meta(self.db, "old.com")
+        self.assertEqual((meta["gsc_property"], meta["gsc_known"]), (None, "sc-domain:old.com"))
+        self.assertTrue(meta["gsc_lost_at"])
+        self.assertTrue([x for x in self.logs if "old.com" in x and "no longer has access" in x])
+        g = FakeGoogle()
+        got, _ = onboard.run(self.db, ["old.com", "other.org"], sa={"x": 1}, props=props, g=g, dns=self.dns, force=True)
+        self.assertEqual((got, g.calls, self.cf.writes), ({}, [], []))
+        first = meta["gsc_lost_at"]
+        google.resolve_properties(self.db, client, ["old.com"])
+        self.assertEqual(store.get_meta(self.db, "old.com")["gsc_lost_at"], first, "the first loss is kept")
+
+    def test_a_brand_new_site_still_onboards(self):
+        client, _ = self.gsc(fails=0, entries=[{"siteUrl": "sc-domain:old.com", "permissionLevel": "siteOwner"}])
+        props = google.resolve_properties(self.db, client, ["old.com", "new.shop"])
+        g = FakeGoogle()
+        got, _ = onboard.run(self.db, ["old.com", "new.shop"], sa={"x": 1}, props=props, g=g, dns=self.dns)
+        self.assertEqual(got, {"new.shop": "sc-domain:new.shop"})
+        self.assertEqual([c[1] for c in g.calls if c[0] == "token"], ["new.shop"])
+
+    def test_known_is_backfilled_from_the_stored_property(self):
+        client, _ = self.gsc(fails=3)
+        google.resolve_properties(self.db, client, ["old.com"])
+        self.assertEqual(store.get_meta(self.db, "old.com")["gsc_known"], "sc-domain:old.com")
+        bing.resolve_sites(self.db, bing.BingClient("k" * 32, http=FlakyBing(fails=3)), ["old.com"])
+        self.assertEqual(store.get_meta(self.db, "old.com")["bing_known"], "https://old.com/")
+
+    def test_bing_finishes_only_a_verification_the_engine_started(self):
+        self.owners_file(bing_code=CODE)
+        store.set_meta(self.db, "new.shop", bing_site="https://new.shop/", bing_known="https://new.shop/", bing_verified=False)
+        bsites = {"old.com": "https://old.com/", "new.shop": "https://new.shop/"}
+        _, want_b = onboard.wanted(self.db, ["new.shop"], bclient=FakeBing(), bsites=bsites, force=True)
+        self.assertEqual(want_b, [], "held unverified, but not by the engine: left alone")
+        onboard._record(self.db, "new.shop", "bing", "waiting", "Bing does not see the CNAME record yet")
+        _, want_b = onboard.wanted(self.db, ["new.shop"], bclient=FakeBing(), bsites=bsites, force=True)
+        self.assertEqual(want_b, ["new.shop"])
 
 
 class Wiring(unittest.TestCase):

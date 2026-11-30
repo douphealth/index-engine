@@ -1,15 +1,20 @@
 # -*- coding: utf-8 -*-
-"""Logging with secret scrubbing, credential loading, HTTP sessions, URL and time helpers."""
+"""Logging with secret scrubbing, credential loading, HTTP sessions, network retries, URL and time helpers."""
 import datetime as dt
 import json
+import random
 import re
+import socket
+import ssl
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from http.client import RemoteDisconnected
 from urllib.parse import urlsplit, urlunsplit
 
 import requests
+import urllib3
 
 from . import config
 
@@ -209,6 +214,107 @@ def http():
 
 def get(url, timeout=None, **kw):
     return http().get(url, timeout=timeout or (config.CONNECT_TIMEOUT, config.READ_TIMEOUT), **kw)
+
+
+# ---------------------------------------------------------------- network errors and retries
+# A dropped connection, a TLS handshake that fails or a 5xx from Google or Bing usually passes within seconds. Reads are
+# tried again a few times; writes only when the request never left the PC, so nothing is ever sent twice.
+
+TRANSIENT = (requests.exceptions.ConnectionError, requests.exceptions.SSLError, requests.exceptions.Timeout,
+             requests.exceptions.ChunkedEncodingError)
+RETRY_STATUS = frozenset({500, 502, 503, 504})
+# The same failures as they appear further down an exception's chain (urllib3, http.client, ssl, the socket).
+NETWORK = TRANSIENT + (urllib3.exceptions.ProtocolError, urllib3.exceptions.TimeoutError, urllib3.exceptions.SSLError,
+                       RemoteDisconnected, ssl.SSLError, ConnectionError, TimeoutError)
+# Failures before the request reached the server: no connection, a connect timeout, a TLS handshake that failed.
+CONNECT_PHASE = (requests.exceptions.ConnectTimeout, requests.exceptions.SSLError, urllib3.exceptions.NewConnectionError,
+                 urllib3.exceptions.ConnectTimeoutError, urllib3.exceptions.SSLError, ssl.SSLError, ConnectionRefusedError,
+                 socket.gaierror)
+_SECRET_PARAM = re.compile(r"(?i)\b(apikey|api_key|key|token|access_token)=[^&\s'\")]+")
+
+
+def causes(e):
+    """The exception and what it wraps, outermost first: urllib3's MaxRetryError.reason, an exception among the args
+    (requests and urllib3 wrap that way), then __cause__ / __context__."""
+    out, seen = [], set()
+    while isinstance(e, BaseException) and id(e) not in seen and len(out) < 12:
+        seen.add(id(e))
+        out.append(e)
+        nxt = getattr(e, "reason", None)
+        if not isinstance(nxt, BaseException):
+            nxt = next((a for a in reversed(e.args) if isinstance(a, BaseException)), None)
+        if nxt is None:
+            nxt = e.__cause__ or (None if e.__suppress_context__ else e.__context__)
+        e = nxt
+    return out
+
+
+def _reason(e):
+    r = getattr(e, "reason", None)
+    if isinstance(r, str) and r:
+        return r                                       # ssl errors: 'UNEXPECTED_EOF_WHILE_READING'
+    text = str(e)
+    m = re.search(r"\[SSL: ([A-Z0-9_]+)\]", text)
+    if m:
+        return m.group(1)
+    text = re.sub(r"\w*ConnectionPool\([^()]*\):\s*", "", re.sub(r"<[^<>]* at 0x[0-9a-fA-F]+>:?\s*", "", text))
+    return " ".join(text.split())
+
+
+def err_text(e, limit=200):
+    """'SSLError/SSLEOFError: UNEXPECTED_EOF_WHILE_READING': the outer type, then the innermost cause and its reason.
+    str(e) of a requests error is mostly the pool and URL, and its real reason sits at the end, where cutting it lost it."""
+    inner = causes(e)[-1]
+    head = type(e).__name__ if inner is e else f"{type(e).__name__}/{type(inner).__name__}"
+    msg = _reason(inner)
+    return scrub(_SECRET_PARAM.sub(r"\1=***", f"{head}: {msg}" if msg else head))[:limit]
+
+
+def is_transient(e):
+    """A network failure that usually passes: a dropped or refused connection, a timeout, a TLS failure."""
+    return any(isinstance(x, NETWORK) for x in causes(e))
+
+
+def connect_phase(e):
+    """True when the request never reached the server (no connection, connect timeout, TLS handshake). Repeating such a
+    request cannot send anything twice, and it costs no API quota."""
+    return any(isinstance(x, CONNECT_PHASE) for x in causes(e))
+
+
+def _retryable(e, retry_on):
+    if isinstance(retry_on, (tuple, type)):
+        return isinstance(e, retry_on)
+    return bool(retry_on(e))
+
+
+def retrying(fn, attempts=3, base=2.0, cap=20.0, retry_on=TRANSIENT, retry_status=RETRY_STATUS, what=None):
+    """fn() up to `attempts` times. A retry_on exception or a response whose status is in retry_status is tried again
+    after a random pause of up to base * 2**attempt seconds (full jitter, at most cap). The last attempt's response is
+    returned, or its exception raised. retry_on is exception types or a predicate (connect_phase for writes)."""
+    for i in range(attempts):
+        last = i == attempts - 1
+        try:
+            r = fn()
+        except Exception as e:
+            if not _retryable(e, retry_on):
+                raise
+            if last:
+                if what and attempts > 1:
+                    log(f"{what}: no answer after {attempts} attempts ({err_text(e)})")
+                raise
+        else:
+            if getattr(r, "status_code", None) not in retry_status:
+                return r
+            if last:
+                if what and attempts > 1:
+                    log(f"{what}: HTTP {r.status_code} after {attempts} attempts")
+                return r
+        time.sleep(random.uniform(0, min(cap, base * 2 ** i)))
+
+
+def retrying_write(fn, what=None):
+    """For requests that change something: tried again only when it never reached the server."""
+    return retrying(fn, retry_on=connect_phase, retry_status=(), what=what)
 
 
 # ---------------------------------------------------------------- URLs

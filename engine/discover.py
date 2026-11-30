@@ -11,7 +11,7 @@ import xml.etree.ElementTree as ET
 from urllib.parse import urlsplit
 
 from . import alerts, audit, config, sitemaps, store
-from .util import fetched, get, log, norm, now_iso, parse_ts, same_site
+from .util import days_since, fetched, get, log, norm, now_iso, parse_ts, same_site
 
 SM = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
 ASSET_RE = re.compile(r"\.(jpe?g|png|webp|gif|svg|avif|pdf|mp4|webm|zip|css|js)$", re.I)
@@ -49,10 +49,27 @@ def _xml(url):
     r = get(url, timeout=(10, 60))
     if r.status_code != 200:
         raise RuntimeError(f"HTTP {r.status_code}")
-    body = r.content
-    if url.endswith(".gz") or body[:2] == b"\x1f\x8b":
-        body = gzip.decompress(body)
-    return ET.fromstring(body)
+    return ET.fromstring(unzip(url, r.content))
+
+
+def unzip(url, body):
+    return gzip.decompress(body) if url.endswith(".gz") or body[:2] == b"\x1f\x8b" else body
+
+
+def parse_sitemap(body):
+    """('index', [(child sitemap, lastmod)]) or ('urlset', [(page url, lastmod)]) from a sitemap's XML.
+    Only <url><loc>, never <image:loc>. Raises ValueError for anything else."""
+    tree = ET.fromstring(body)
+    if tree.tag not in (SM + "sitemapindex", SM + "urlset", "sitemapindex", "urlset"):
+        raise ValueError(f"unexpected XML root {tree.tag}")
+    ns = SM if tree.tag.startswith(SM) else ""
+    index = tree.tag.endswith("sitemapindex")
+    out = []
+    for el in tree.iter(ns + ("sitemap" if index else "url")):
+        loc = (el.findtext(ns + "loc") or "").strip()
+        if loc:
+            out.append((loc, (el.findtext(ns + "lastmod") or "").strip() or None))
+    return ("index" if index else "urlset"), out
 
 
 def walk_sitemaps(base, roots, site_host, cap=300):
@@ -242,9 +259,10 @@ def judge_sitemap(db, site, before, found, removed, history, robots=""):
     return None
 
 
-def read_site(site, use_wp=True, was_wp=False):
+def read_site(site, use_wp=True, was_wp=False, wp_base=None):
     """Everything discovery reads from one site, with no database access: robots.txt, every sitemap, the WordPress
-    inventory and the feed. Sites are read side by side (util.fetched); run() stores each one in turn."""
+    inventory and the feed. Sites are read side by side (util.fetched); run() stores each one in turn.
+    wp_base: where the REST API answered last time, when that is not the site's own address (www.)."""
     base = config.site_base(site)
     host = urlsplit(base).netloc
     robots = fetch_robots(base)
@@ -259,16 +277,64 @@ def read_site(site, use_wp=True, was_wp=False):
             except Exception:
                 pass
     found, read, errors = walk_sitemaps(base, roots, host)
-    wp, wp_complete = _wp_published_scan(base, host) if use_wp else (None, False)
-    feed = sitemaps.feed_meta(sitemaps.detect_feed(base, host)) if use_wp and (wp is not None or was_wp) else None
+    rest = wp_base or base
+    wp, wp_complete = _wp_published_scan(rest, host) if use_wp else (None, False)
+    if use_wp and wp is None:
+        # The sitemaps may be served from www. (outdoormisting.com), and its REST API answer only there.
+        alt = base if rest != base else _www_base(base, roots + read)
+        if alt:
+            log(f"  WP REST: no answer at {urlsplit(rest).netloc}; trying {urlsplit(alt).netloc}")
+            rest = alt
+            wp, wp_complete = _wp_published_scan(rest, host)
+    found_base = rest if wp is not None and rest != base else None
+    feed = sitemaps.feed_meta(sitemaps.detect_feed(found_base or base, host)) if use_wp and (wp is not None or was_wp) else None
     return {"base": base, "robots": robots, "roots": roots, "found": found, "read": read, "errors": errors,
-            "wp": wp, "wp_complete": wp_complete, "feed": feed}
+            "wp": wp, "wp_complete": wp_complete, "feed": feed, "wp_base": found_base}
+
+
+def _www_base(base, sitemap_urls):
+    """https://www.<domain> when the site's sitemaps are served from www. and the site's own address is the bare one."""
+    p = urlsplit(base)
+    host = p.netloc.lower()
+    if host.startswith("www."):
+        return None
+    www = "www." + host
+    return f"{p.scheme}://{www}" if any(urlsplit(u).netloc.lower() == www for u in sitemap_urls) else None
+
+
+WP_RECHECK_DAYS = 7         # a site never seen as WordPress has its /wp-json probed again this often
+
+
+def _probe_wp(meta):
+    """Probe /wp-json this run? Always for a known WordPress site; weekly for one never seen as WordPress."""
+    if meta.get("wp"):
+        return True
+    age = days_since(meta.get("wp_checked_at"))
+    return age is None or age >= WP_RECHECK_DAYS
+
+
+def _wp_status(use_wp, is_wp, wp, complete, counts):
+    """'(incomplete)' only for a WordPress site whose scan was cut short; a site never seen as WordPress says so."""
+    if not use_wp:
+        return "WP disabled"
+    if not is_wp:
+        return "not WordPress (no /wp-json)"
+    _sitemap_count, wp_count, missing = counts
+    return (f"WP observed={len(wp or {})}, inventory={wp_count}, in no sitemap={missing}"
+            + ("" if complete else " (incomplete)"))
 
 
 def run(db, sites, use_wp=True):
-    was_wp = {site: bool(store.get_meta(db, site).get("wp")) for site in sites}
-    for site, got, err in fetched(sites, lambda s: read_site(s, use_wp, was_wp[s])):
-        log(f"[discover] {site}")
+    metas = {site: store.get_meta(db, site) for site in sites}
+    was_wp = {site: bool(m.get("wp")) for site, m in metas.items()}
+    probe = {site: use_wp and _probe_wp(m) for site, m in metas.items()}
+
+    def read_one(s):
+        log(f"[discover] {s}")                 # the first held line: util.fetched prints the site's lines after it
+        stored = metas[s].get("wp_base")
+        return read_site(s, probe[s], was_wp[s], **({"wp_base": stored} if stored else {}))
+
+    for site, got, err in fetched(sites, read_one):
         if err:
             log(f"  discovery failed ({type(err).__name__}: {str(err)[:120]}); what is stored for this site is kept")
             continue
@@ -318,14 +384,16 @@ def run(db, sites, use_wp=True):
             extra["lastmod_health"] = sitemaps.lastmod_health(found, wp)
         if got["feed"] is not None:
             extra["feed"] = got["feed"]
+        if wp is not None:
+            extra["wp_base"] = got.get("wp_base")     # where the REST API answered (None: the site's own address)
+        elif probe[site] and not is_wp:
+            extra["wp_checked_at"] = now               # not WordPress: probed again in WP_RECHECK_DAYS
         store.set_meta(db, site, **extra, base=base, robots=robots, sitemap_roots=roots, sitemaps_read=read,
                        sitemap_errors=errors[:20], sitemap_complete=sitemap_complete, sitemap_history=history,
                        wp=is_wp, wp_complete=wp_complete, wp_count=wp_count,
                        sitemap_count=sitemap_count, missing_from_sitemap=missing, discovered_at=now)
-        wp_status = (f"WP observed={len(wp or {})}, inventory={wp_count}, in no sitemap={missing}"
-                     + ("" if wp_complete else " (incomplete)") if use_wp else "WP disabled")
         log(f"  sitemaps read={len(read)} urls={len(found)} errors={len(errors)}"
-            + (" (incomplete)" if not sitemap_complete else "") + f" | {wp_status}")
+            + (" (incomplete)" if not sitemap_complete else "") + f" | {_wp_status(use_wp, is_wp, wp, wp_complete, counts)}")
         feed, health = extra.get("feed"), extra.get("lastmod_health")
         if feed:
             log(f"  feed {feed['url']}: " + (f"{feed['items']} posts, WebSub hubs: {len(feed['hubs'])}" if feed["ok"] else f"not usable ({feed['why']})"))

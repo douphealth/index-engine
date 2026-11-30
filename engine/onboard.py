@@ -17,6 +17,11 @@ Needs a Cloudflare token with DNS Write on the zone (any token in the files list
 Site Verification API enabled in the service account's Google Cloud project. Nothing is printed: tokens go to SECRETS.
 Every step checks before it writes, so a run that stops half-way is finished by a later one; a site is tried at most
 every ONBOARD_RETRY_HOURS. What is missing is said in one line per site and kept in site_meta["onboarding"].
+
+Only genuinely new sites are onboarded. A site that ever had a property or a Bing site (gsc_known / bing_known, kept by
+google.resolve_properties and bing.resolve_sites) is never set up again, and when the account's site list could not be
+read this run, that half is skipped for every site: a network blip must never start DNS or property writes.
+EXCLUDED sites are never touched (gearuptofit.com: its AGENTS.md requires the owner's click).
 """
 import json
 import re
@@ -35,6 +40,8 @@ BING_TARGET = "verify.bing.com"
 TOKEN_RE = re.compile(r"\bcf[a-z]t_[A-Za-z0-9_-]{20,}")
 LEGACY_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{40}(?![A-Za-z0-9_-])")
 BING_CODE_RE = re.compile(r"^[0-9A-F]{32}$")
+# Never onboarded, even with --force: gearuptofit.com's own rules (AGENTS.md) require the owner's click for any change.
+EXCLUDED = {"gearuptofit.com"}
 
 
 class Missing(Exception):
@@ -307,13 +314,63 @@ def _domain(site):
     return site.split("://")[-1].strip("/").lower()
 
 
-def run(db, sites, sa=None, bclient=None, props=None, bsites=None, dry_run=False, force=False, g=None, dns=None):
-    """Onboard every site the engine has no Google property or no verified Bing site for.
-    Returns (google {site: property}, bing {site: url}) for the sites that are now ready."""
+def excluded(site):
+    d = _domain(site)
+    return d in EXCLUDED or (d[4:] if d.startswith("www.") else d) in EXCLUDED
+
+
+def known(meta, engine_name):
+    """The property or Bing site this site had in an earlier run (also read from the stored one, for rows written before
+    gsc_known / bing_known existed)."""
+    if engine_name == "google":
+        return meta.get("gsc_known") or meta.get("gsc_property")
+    return meta.get("bing_known") or meta.get("bing_site")
+
+
+def _lookup_failed(db, engine_name):
+    return (store.get_meta(db, "__engine__").get(f"{engine_name}_lookup") or {}).get("ok") is False
+
+
+def _half_unavailable(db, sites, engine_name, found):
+    """True when this half must be skipped: the account's site list could not be read this run, or it came back empty
+    while sites are known to have access (a failed lookup, not sites that lost access all at once)."""
+    if _lookup_failed(db, engine_name):
+        return True
+    return not found and any(known(store.get_meta(db, s), engine_name) for s in set(sites) | set(config.SITES))
+
+
+def wanted(db, sites, sa=None, bclient=None, props=None, bsites=None, force=False):
+    """(sites to onboard on Google, sites to onboard on Bing). Logs why a whole half is skipped."""
     props, bsites = props or {}, bsites or {}
-    want_g = [s for s in sites if s not in props and sa and (force or _due(db, s, "google"))]
-    want_b = [s for s in sites if bclient and (s not in bsites or store.get_meta(db, s).get("bing_verified") is False)
-              and (force or _due(db, s, "bing"))]
+    want_g, want_b = [], []
+    if sa:
+        if _half_unavailable(db, sites, "google", props):
+            log("[onboard] skipped: Search Console site list unavailable")
+        else:
+            want_g = [s for s in sites if s not in props and not excluded(s) and not known(store.get_meta(db, s), "google")
+                      and (force or _due(db, s, "google"))]
+    if bclient:
+        if _half_unavailable(db, sites, "bing", bsites):
+            log("[onboard] skipped: Bing site list unavailable")
+        else:
+            want_b = [s for s in sites if not excluded(s) and _bing_open(db, s, bsites) and (force or _due(db, s, "bing"))]
+    return want_g, want_b
+
+
+def _bing_open(db, site, bsites):
+    """A site Bing has not got (or holds unverified), and that was never in the account unless the engine itself started
+    verifying it (onboarding state 'waiting')."""
+    meta = store.get_meta(db, site)
+    if site in bsites and meta.get("bing_verified") is not False:
+        return False
+    waiting = ((meta.get("onboarding") or {}).get("bing") or {}).get("state") == "waiting"
+    return waiting or not known(meta, "bing")
+
+
+def run(db, sites, sa=None, bclient=None, props=None, bsites=None, dry_run=False, force=False, g=None, dns=None):
+    """Onboard every new site the engine has no Google property or no verified Bing site for.
+    Returns (google {site: property}, bing {site: url}) for the sites that are now ready."""
+    want_g, want_b = wanted(db, sites, sa, bclient, props, bsites, force)
     if not want_g and not want_b:
         return {}, {}
     dns = dns or CloudflareDNS(dns_tokens())

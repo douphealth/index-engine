@@ -27,6 +27,9 @@ INDEXNOW_KEYS_FILE = APP_DIR / "indexnow_keys.json"
 DNS_TOKEN_FILES = [Path(p) for p in os.environ.get("INDEX_ENGINE_DNS_TOKEN_FILES", "").split(os.pathsep) if p] or [
     PORTFOLIO / "Index-Engine-Cloudflare-DNS-Token.txt", PORTFOLIO / "Cloudflare_API-Token.txt", CF_TOKEN_FILE]
 ONBOARDING_FILE = APP_DIR / "onboarding.json"
+# Optional, PC-local and not in git: {"newsite.com": "09-newsite"}, the folder under PORTFOLIO that holds a WordPress
+# site's credentials.txt, for a site added from the dashboard whose folder name does not end with its name.
+WP_SITES_FILE = APP_DIR / "wp_sites.json"
 ONBOARD_RETRY_HOURS = 6         # a site that could not be onboarded is tried again after this long
 HOLDOUT_PCT = 10                # randomized control group (engine/holdout.py): share of eligible pages held back; 0 = off
 
@@ -74,6 +77,9 @@ AUDIT_MAX_AGE_DAYS = 7          # re-fetch a page after this, or sooner if its s
 # the first audit of tenderatlas.shop fetched 3,313 pages in ten minutes; every page costs that site database reads,
 # its daily allowance ran out part-way, and 2,102 pages then answered 404. A large site is now read over several runs.
 AUDIT_MAX_PER_SITE = 500
+# Sites without WordPress get their new pages between daily runs from their sitemaps: one conditional request (ETag /
+# Last-Modified) per site at most this often (engine/fresh.py).
+FRESH_SITEMAP_MINUTES = 60
 # Sites read at the same time by the stages that ask one question per site (sitemaps, search data, crawler access).
 # Each site is still asked one thing at a time; only different sites overlap. Bing's API is asked more gently.
 FETCH_WORKERS = 6
@@ -104,9 +110,16 @@ INSPECT_SAFETY_MARGIN = 50
 # second (11 s a call: Google slows each call as they pile up, so more than this buys little). The pacing in
 # google.inspect_due still keeps every property under 600 a minute whatever this is.
 INSPECT_WORKERS_PER_PROPERTY = 12
-INSPECT_WORKERS_MAX = 64        # threads in total, however many properties have work
+# Each property starts with this many calls in flight and earns one more per 10 answers in a row (up to the number
+# above); a network error halves it. On 26-30 Nov 2026, 64 threads opening TLS connections at once failed in bursts
+# (703 of 9,200 inspections in 7 days) while batches of 48 or fewer never did.
+INSPECT_WORKERS_START = 3
+INSPECT_WORKERS_MAX = 32        # threads in total, however many properties have work
 # Re-inspect a URL only after this many days in its last state.
-REINSPECT_DAYS = {"indexed": 45, "crawled": 14, "discovered": 7, "unknown": 7, "other": 10, "error": 2}
+REINSPECT_DAYS = {"indexed": 45, "crawled": 14, "discovered": 7, "unknown": 7, "other": 10}
+# A failed inspection is tried again after this many minutes when the failure was the network or Google's server
+# (SSLError, timeouts, HTTP 5xx), and after a day when Google refused the URL itself (HTTP 400/404).
+ERROR_RETRY_MINUTES = 30
 EVIDENCE_DAYS = 14              # a page with Search impressions in this window is indexed; skip inspecting it
 PERF_DAYS = 90
 
