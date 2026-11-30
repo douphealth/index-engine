@@ -9,12 +9,10 @@ export const onRequestPost = handle(async ({ request, env }) => {
   if (!Array.isArray(proposals) || proposals.length > 1000) throw new HttpError(400, "proposals must be an array of at most 1000");
   if (!Array.isArray(sites) || !sites.every((x) => SITE_RE.test(x))) throw new HttpError(400, "invalid sites");
   const t = now();
-  const ids = new Set(proposals.map((p) => String(p.id)));
-  const stmts = [];
-  for (const site of sites) {
-    const open = await env.DB.prepare("SELECT id FROM link_proposals WHERE site = ? AND status = 'proposed'").bind(site).all();
-    for (const r of open.results) if (!ids.has(r.id)) stmts.push(env.DB.prepare("DELETE FROM link_proposals WHERE id = ?").bind(r.id));
-  }
+  // One statement per site, with the status check in the DELETE itself: a row the owner approved a moment ago is kept.
+  const stmts = sites.map((site) => env.DB.prepare(
+    "DELETE FROM link_proposals WHERE site = ? AND status = 'proposed' AND id NOT IN (SELECT value FROM json_each(?))"
+  ).bind(site, JSON.stringify(proposals.filter((p) => p && p.site === site).map((p) => String(p.id)))));
   for (const p of proposals) {
     if (!/^[0-9a-f]{16}$/.test(String(p.id)) || !SITE_RE.test(String(p.site))) continue;
     if (!/^https?:\/\//i.test(String(p.source)) || !/^https?:\/\//i.test(String(p.target))) continue;     // real pages only
