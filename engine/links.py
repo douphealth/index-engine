@@ -789,14 +789,26 @@ def _site_guard_check():
         return "site_guard not found"
     try:
         r = subprocess.run([sys.executable, str(gate), "check"], cwd=str(Path(gate).parent.parent), capture_output=True,
-                           text=True, encoding="utf-8", errors="replace", timeout=1800)
+                           text=True, encoding="utf-8", errors="replace", timeout=1800,
+                           creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)   # no console flash
         return {0: "CLEAN", 1: "ALERT", 2: "BLOCK"}.get(r.returncode, f"exit {r.returncode}")
     except Exception as e:
         return f"not run ({type(e).__name__})"
 
 
-def apply(db, links, settings, clients, report):
-    """Apply approved links and undo requested ones. report(id, status, result, applied_at) mirrors to the dashboard."""
+def _resync(db, lk, report):
+    """A link this PC already added whose report did not arrive: report it again instead of adding it twice."""
+    op = db.execute("SELECT status, result, applied_at FROM link_ops WHERE id=?", (lk["id"],)).fetchone()
+    if not op or op["status"] != "applied":
+        return False
+    report(lk["id"], "applied", op["result"], op["applied_at"])
+    log(f"[links] {lk['source']} -> {lk['target']}: already applied on this PC; the result was reported again")
+    return True
+
+
+def apply(db, links, settings, clients, report, undo_only=False):
+    """Apply approved links and undo requested ones. report(id, status, result, applied_at) mirrors to the dashboard.
+    undo_only: process the undo requests and nothing else (changes are paused, but taking one back only lowers the risk)."""
     cap = max(0, min(MAX_PER_DAY, int(settings.get("links_per_site_per_day", 5) or 0)))
     autopilot = settings.get("link_autopilot", True) is not False or bool(settings.get("autonomous"))   # Autonomous mode implies it
     done = defaultdict(int)
@@ -805,9 +817,13 @@ def apply(db, links, settings, clients, report):
     touched = set()
     for lk in links:
         site, status = lk["site"], lk["status"]
+        if undo_only and status != "undo":
+            continue
         wpc = clients.get(site)
         if status == "undo":
             _undo(db, lk, wpc, report)
+            continue
+        if status in ("approved", "proposed") and _resync(db, lk, report):
             continue
         auto = status == "proposed"
         if auto and (not autopilot or (site in STRICT_SITES and not (settings.get("autonomous") and settings.get("autonomous_strict_sites")))):
@@ -880,9 +896,17 @@ def _apply_one(db, lk, wpc):
 
 
 def _undo(db, lk, wpc, report):
+    """Remove the link. 'failed' only when this PC has nothing to undo; when the link is recorded but could not be taken
+    out, 'undo_failed': it is still live, and link_ops keeps it as 'applied'."""
     op = db.execute("SELECT * FROM link_ops WHERE id=?", (lk["id"],)).fetchone()
-    if not op or not wpc:
+    if not op:
         report(lk["id"], "failed", "nothing recorded to undo on this PC", None)
+        return
+    if op["status"] == "undone":                    # undone earlier, but that report did not arrive
+        report(lk["id"], "undone", "already undone on this PC; the link was removed", None)
+        return
+    if not wpc:
+        report(lk["id"], "undo_failed", "no WordPress login for this site; the link is still live", None)
         return
     try:
         raw, _ = wpc.raw(op["post_id"], op["post_type"])
@@ -896,4 +920,4 @@ def _undo(db, lk, wpc, report):
         db.execute("UPDATE link_ops SET status='undone' WHERE id=?", (lk["id"],))
         _log_change(lk["site"], f"- {now_iso()[:16]}Z | Index Engine link autopilot | UNDO: removed the link {op['source']} -> {op['target']}")
     except Exception as e:
-        report(lk["id"], "failed", f"undo failed: {type(e).__name__}: {str(e)[:120]}", None)
+        report(lk["id"], "undo_failed", f"undo failed, the link is still live: {type(e).__name__}: {str(e)[:120]}", None)

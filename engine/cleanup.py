@@ -60,6 +60,52 @@ def _text(fragment):
     return re.sub(r"\s+", " ", htmlmod.unescape(re.sub(r"<[^>]+>", " ", fragment or ""))).strip()
 
 
+EXCERPT_CHARS = 180
+CODE_BLOCK = re.compile(r"<(script|style)\b[^>]*>.*?</\1\s*>|<!--.*?-->", re.I | re.S)
+TAG_TEXT = re.compile(r"</?[a-zA-Z][^<>]*>")              # markup left in the text after unescaping (&lt;p&gt;)
+JSON_START = re.compile(r'\{\s*"[^"\n]{1,80}"\s*:')         # {"@type": ... or { "name": ...
+
+
+def _json_end(text, start):
+    """Index just past the JSON object that opens at text[start], or the end of the text when it never closes."""
+    depth, in_str, esc = 0, False, False
+    for k in range(start, len(text)):
+        c = text[k]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+        elif c == '"':
+            in_str = True
+        elif c in "{[":
+            depth += 1
+        elif c in "}]":
+            depth -= 1
+            if depth <= 0:
+                return k + 1
+    return len(text)
+
+
+def _drop_json(text):
+    """The text without runs of JSON (structured data pasted as text, or a script tag the editor escaped)."""
+    out, i = [], 0
+    while (m := JSON_START.search(text, i)):
+        out.append(text[i:m.start()])
+        i = _json_end(text, m.start())
+    out.append(text[i:])
+    return re.sub(r"\[[\s,]*\]", " ", " ".join(out))           # the brackets of an array whose objects were dropped
+
+
+def excerpt(fragment):
+    """The first EXCERPT_CHARS characters a reader sees in a section: no JSON-LD, scripts, styles, markup or JSON."""
+    text = _text(CODE_BLOCK.sub(" ", fragment or ""))
+    text = TAG_TEXT.sub(" ", CODE_BLOCK.sub(" ", text))
+    return re.sub(r"\s+", " ", _drop_json(text)).strip()[:EXCERPT_CHARS]
+
+
 def _norm_heading(t):
     return re.sub(r"[^\w\s&-]", "", t.lower()).strip()
 
@@ -177,8 +223,7 @@ def find_cuts(raw, boiler=None, secs=None):
         if not ok or not balanced(raw[sec["start"]:sec["end"]]):
             continue
         taken.append((sec["start"], sec["end"]))
-        cuts.append({"heading": sec["heading"], "kind": kind, "words": words,
-                     "excerpt": _text(sec["body"])[:180]})
+        cuts.append({"heading": sec["heading"], "kind": kind, "words": words, "excerpt": excerpt(sec["body"])})
     return cuts
 
 
@@ -201,7 +246,7 @@ def cleanup_id(url):
     return hashlib.sha1(f"cleanup|{url}".encode()).hexdigest()[:16]
 
 
-SITE_CUTS_VERSION = "site-cuts-2"     # change it whenever what find_cuts decides changes: cached site scans are redone
+SITE_CUTS_VERSION = "site-cuts-3"     # change it whenever what find_cuts returns changes: cached site scans are redone
 
 
 def site_cuts(posts):
@@ -235,8 +280,10 @@ def propose(db, results, sites):
             if (b and "IGNORED" in b[1]) or url in held:
                 continue
             n += 1
-            out.append({"id": cleanup_id(url), "site": site, "url": url, "title": titles.get(url) or "",
-                        "sections": cuts, "words": sum(c["words"] for c in cuts)})
+            item = {"id": cleanup_id(url), "site": site, "url": url, "title": titles.get(url) or "",
+                    "sections": cuts, "words": sum(c["words"] for c in cuts)}
+            item["owner_only"] = owner_only(item)     # the dashboard keeps these out of the Autonomous mode work list
+            out.append(item)
         if n or held:
             log(f"[cleanup] {site}: {n} posts with automated-content scaffolding to cut ({len(held)} held back as the control group)")
     out.sort(key=lambda x: -x["words"])
@@ -294,7 +341,9 @@ BREAKER_HOURS = 24
 
 # Sections that carry trust or safety even when the same text repeats on many posts: cited sources, disclosures,
 # disclaimers, safety steps, responsible-use notes. Autonomous mode leaves a post with any of them for the owner's
-# click (dashboard/public/app.js has the same pattern, so such a post stays on the owner's to-do list).
+# click. Each proposal carries the answer as "owner_only" (see propose). The regex is mirrored in
+# dashboard/functions/api/engine/cleanups.js (used when a proposal has no owner_only field) and in
+# dashboard/public/app.js (so such a post stays on the owner's to-do list): change all three together.
 OWNER_ONLY = re.compile(r"source|reference|resource|further reading|citation|disclos|disclaim|safe|warning|caution|"
                         r"medical|legal|affiliate|checklist|responsib|grounded|prove", re.I)
 
@@ -336,24 +385,54 @@ def _verified_before(db, site):
                       (site,)).fetchone() is not None
 
 
-def apply(db, items, settings, clients, report):
+def _op(db, cid):
+    return db.execute("SELECT status, result, applied_at FROM cleanup_ops WHERE id=?", (cid,)).fetchone()
+
+
+def _resync(db, it, report):
+    """A cleanup this PC already applied whose report did not arrive: report it again instead of cutting twice."""
+    op = _op(db, it["id"])
+    if not op or op["status"] != "applied":
+        return False
+    report(it["id"], "applied", op["result"], op["applied_at"])
+    log(f"[cleanup] {it['url']}: already applied on this PC; the result was reported again")
+    return True
+
+
+def _blocked_alerts(db, blocked):
+    """One warning per site and week when Autonomous mode has work waiting for a WordPress login that failed."""
+    for site, n in blocked.items():
+        alerts.add(db, site, None, "autonomous_blocked_no_login", "warn",
+                   f"{n} automatic cleanup{'s' if n != 1 else ''} on {site} {'are' if n != 1 else 'is'} waiting "
+                   f"because the WordPress login failed.")
+
+
+def apply(db, items, settings, clients, report, undo_only=False):
     """Apply approved cleanups (and, in Autonomous mode, proposed ones) and process undo requests.
-    report(id, status, result, applied_at) mirrors to the dashboard."""
+    report(id, status, result, applied_at) mirrors to the dashboard. undo_only: process the undo requests and nothing
+    else (changes are paused, but taking one back only lowers the risk)."""
     cap = max(0, min(MAX_PER_DAY, int(settings.get("cleanups_per_site_per_day", DEFAULT_PER_DAY) or 0)))
     done, auto_done = defaultdict(int), defaultdict(int)
     for r in db.execute("SELECT site, auto FROM cleanup_ops WHERE status='applied' AND julianday('now') - julianday(applied_at) < 1"):
         done[r["site"]] += 1
         auto_done[r["site"]] += 1 if r["auto"] else 0
-    fails = defaultdict(int)
+    fails, blocked = defaultdict(int), defaultdict(int)
     touched = set()
     for it in items:
         site, wpc = it["site"], clients.get(it["site"])
+        if undo_only and it["status"] != "undo":
+            continue
         if it["status"] == "undo":
             _undo(db, it, wpc, report)
+            continue
+        if it["status"] in ("approved", "proposed") and _resync(db, it, report):
             continue
         auto = it["status"] == "proposed"
         if auto:
             if not autonomous_for(settings, site) or breaker(db, site) or owner_only(it):
+                continue
+            if not wpc:
+                blocked[site] += 1
                 continue
             if not _verified_before(db, site) and auto_done[site] >= 1:      # canary: one a day until one is verified live
                 continue
@@ -362,8 +441,7 @@ def apply(db, items, settings, clients, report):
         if done[site] >= cap:
             continue
         if not wpc:
-            if not auto:
-                report(it["id"], "failed", "no WordPress login for this site", None)
+            report(it["id"], "failed", "no WordPress login for this site", None)
             continue
         ok, msg = _apply_one(db, it, wpc, auto)
         report(it["id"], "applied" if ok else "failed", msg, now_iso() if ok else None)
@@ -379,6 +457,7 @@ def apply(db, items, settings, clients, report):
             fails[site] += 1
             if fails[site] >= BREAKER_FAILS:
                 _trip(db, site, msg)
+    _blocked_alerts(db, blocked)
     if "gearuptofit.com" in touched:
         res = _site_guard_check()
         _log_change("gearuptofit.com", f"- {now_iso()[:16]}Z | Index Engine | site_guard.py check after the cleanup batch: {res}")
@@ -454,20 +533,33 @@ def recheck(db, report):
 
 
 def _undo(db, it, wpc, report):
+    """Restore the backup. 'failed' only when this PC has nothing to undo; when the cleanup is recorded but could not be
+    taken back, 'undo_failed': the cut is still live, and cleanup_ops keeps it as 'applied'."""
     op = db.execute("SELECT * FROM cleanup_ops WHERE id=?", (it["id"],)).fetchone()
-    if not op or not wpc:
+    if not op:
         report(it["id"], "failed", "nothing recorded to undo on this PC", None)
         return
+    if op["status"] == "undone":                    # undone earlier, but that report did not arrive
+        report(it["id"], "undone", "already undone on this PC; the original content is on the post", None)
+        return
+    if not wpc:
+        report(it["id"], "undo_failed", "no WordPress login for this site; the cleanup is still live", None)
+        return
     try:
-        before = json.loads(open(op["backup"], encoding="utf-8").read())["raw_before"]
+        with open(op["backup"], encoding="utf-8") as fh:
+            before = json.load(fh)["raw_before"]
         raw, _ = wpc.raw(op["post_id"], op["post_type"])
-        if _digest(raw) != op["after_hash"]:
-            report(it["id"], "failed", "the post was edited after the cleanup; restore it by hand from the backup " + op["backup"], None)
+        restored = raw == before                    # a save that timed out after WordPress stored it, retried
+        if not restored and _digest(raw) != op["after_hash"]:
+            report(it["id"], "undo_failed", "the post was edited after the cleanup; restore it by hand from the backup "
+                   + op["backup"], None)
             return
-        wpc.update(op["post_id"], op["post_type"], before)
+        if not restored:
+            wpc.update(op["post_id"], op["post_type"], before)
         purged = purge(db, it["site"], [op["url"]])
         db.execute("UPDATE cleanup_ops SET status='undone' WHERE id=?", (it["id"],))
-        report(it["id"], "undone", f"original content restored (cache purge: {purged})", None)
+        report(it["id"], "undone", f"original content {'was already back' if restored else 'restored'} (cache purge: {purged})",
+               None)
         _log_change(it["site"], f"- {now_iso()[:16]}Z | Index Engine cleanup queue | UNDO: restored {op['url']} from {op['backup']}")
     except Exception as e:
-        report(it["id"], "failed", f"undo failed: {type(e).__name__}: {str(e)[:120]}", None)
+        report(it["id"], "undo_failed", f"undo failed, the cleanup is still live: {type(e).__name__}: {str(e)[:120]}", None)
