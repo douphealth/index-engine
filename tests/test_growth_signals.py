@@ -119,8 +119,49 @@ class AiAccessTests(unittest.TestCase):
         self.assertEqual(aiaccess.state_of(False, None, False, True), "blocked_robots")
         self.assertEqual(aiaccess.state_of(True, 403, False, True), "blocked_edge")
         self.assertEqual(aiaccess.state_of(True, 200, True, True), "blocked_edge")       # a challenge page answered
-        self.assertEqual(aiaccess.state_of(True, 403, False, False), "allowed")           # the site was down: do not blame the bot
+        self.assertEqual(aiaccess.state_of(True, 403, False, False), "unknown")           # the site was down: no evidence
+        self.assertEqual(aiaccess.state_of(True, None, False, True), "unknown")
+        self.assertEqual(aiaccess.state_of(True, 404, False, True), "unknown")
+        self.assertEqual(aiaccess.state_of(None, 200, False, True), "unknown")
+        self.assertEqual(aiaccess.state_of(True, None, False, True, False), "robots_only")
         self.assertEqual(aiaccess.state_of(True, 200, False, True), "allowed")
+
+    def test_failed_robots_and_html_fallback_are_unknown_not_allowed(self):
+        class Resp:
+            def __init__(self, code, text="", headers=None):
+                self.status_code, self.text, self.content, self.headers = code, text, text.encode(), headers or {}
+
+        class Session:
+            def __init__(self, robots, home):
+                self.robots, self.home = robots, home
+
+            def get(self, url, **kwargs):
+                response = self.robots if url.endswith("/robots.txt") else self.home
+                if isinstance(response, Exception):
+                    raise response
+                return response
+
+        home = Resp(200, "<html>ok</html>")
+        for robots in (Resp(503), Resp(429), Resp(200, "<html>challenge</html>"),
+                       Resp(200, "", {"cf-mitigated": "challenge"}), aiaccess.requests.Timeout()):
+            with self.subTest(robots=robots):
+                rows, healthy = aiaccess.check_site("site.example", Session(robots, home))
+                self.assertTrue(healthy)
+                self.assertTrue(all(r["state"] == "unknown" and r["robots_ok"] is None for r in rows))
+
+        db = db_with([])
+        with patch.object(aiaccess, "PAUSE_S", 0):
+            aiaccess.run(db, ["site.example"], Session(Resp(404), home))
+            evidence = aiaccess.summary(db, "site.example")
+            self.assertIn("Googlebot", evidence["search_robots_only"])
+            self.assertEqual(evidence["search_unknown"], [])
+            aiaccess.run(db, ["site.example"], Session(Resp(503), home))
+            failed = aiaccess.summary(db, "site.example")
+            self.assertIn("Googlebot", failed["search_unknown"])
+            self.assertEqual(failed["search_blocked"], [])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM alerts").fetchone()[0], 0)
+            aiaccess.run(db, ["site.example"], Session(Resp(404), Resp(200, "", {"cf-mitigated": "challenge"})))
+            self.assertIn("Googlebot", aiaccess.summary(db, "site.example")["search_unknown"])
 
     def test_robots_and_edge_are_read_and_a_change_raises_one_grouped_alert(self):
         class Resp:

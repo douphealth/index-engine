@@ -236,6 +236,33 @@ class Submitting(KeysFile):
         self.assertTrue([line for line in self.logs if "Bing quota check failed" in line])
         self.assertTrue([line for line in self.logs if "12 URLs wait: Bing's allowance could not be read" in line], self.logs)
 
+    def test_monthly_allowance_caps_submission_and_is_reported(self):
+        add_pages(self.db, 40)
+        bing = FakeBing(daily=100, monthly=7)
+        summary, _ = self.run_submit({}, bing=bing)
+        self.assertEqual(summary[SITE], {"bing": 7})
+        self.assertEqual(len(bing.sent), 7)
+        self.assertTrue(any("this month's Bing allowance is used; 33 URLs wait" in line for line in self.logs))
+        bing = FakeBing(daily=100, monthly=0)
+        summary, _ = self.run_submit({}, bing=bing)
+        self.assertEqual(bing.sent, [])
+        self.assertEqual(summary[SITE], {})
+
+    def test_negative_owner_cap_sends_nothing(self):
+        add_pages(self.db, 5)
+        bing = FakeBing()
+        self.run_submit({}, bing=bing, max_per_site=-1)
+        self.assertEqual(bing.sent, [])
+
+    def test_failed_gate_cannot_pass_urls_via_partial_output(self):
+        url = BASE + "/p0000/"
+        items = [(url, None)]
+        result = submit.subprocess.CompletedProcess([], 1, stdout="PASS " + url + "\n")
+        with patch.dict(config.SITE_GATES, {SITE: Path(__file__)}), patch.object(submit.subprocess, "run", return_value=result):
+            self.assertEqual(submit.site_gate(SITE, items), [])
+            result.returncode = 0
+            self.assertEqual(submit.site_gate(SITE, items), items)
+
     def test_nothing_waiting_asks_bing_nothing_and_says_so(self):
         add_pages(self.db, 5)
         bing = FakeBing(daily=100)

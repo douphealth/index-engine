@@ -1002,43 +1002,68 @@ const OPP_KIND = {
   split: ["Your pages compete with each other", "Two or more of your pages share one search's impressions and none reaches the top 3."],
   engine_gap: ["Ranks on Bing, missing on Google", "Bing shows the page in its top 8 for a search. Google has not indexed the page, or has it indexed and reports it far lower or not at all for that search. One engine already ranks it, so the page can rank."],
 };
-const SEARCH_BOTS = [["Googlebot", "Google"], ["bingbot", "Bing (also feeds Copilot and ChatGPT search)"], ["OAI-SearchBot", "ChatGPT search"],
-  ["ChatGPT-User", "ChatGPT browsing"], ["Claude-SearchBot", "Claude search"], ["PerplexityBot", "Perplexity"]];
+const SEARCH_BOTS = [["Googlebot", "Google"], ["bingbot", "Bing"], ["OAI-SearchBot", "ChatGPT search"],
+  ["ChatGPT-User", "ChatGPT browsing"], ["Claude-SearchBot", "Claude search"], ["Claude-User", "Claude browsing"],
+  ["PerplexityBot", "Perplexity search"], ["Perplexity-User", "Perplexity browsing"]];
 const httpUrl = (u) => typeof u === "string" && /^https?:\/\//i.test(u);
 const shortPath = (u) => { try { return new URL(u).pathname; } catch { return u || ""; } };
 
 function aiAccessCard(sites) {
   const checked = sites.filter((s) => s.ai_access);
-  const head = h("div", { class: "stack" }, h("h2", { text: "Can AI and search engines read your sites?" }),
-    h("p", { class: "muted small", text: "Search crawlers decide whether a site can be found and cited in Google, Bing, ChatGPT, Claude and Perplexity answers. " +
-      "Training crawlers only collect text for model training: blocking them is a legitimate choice and does not remove a site from answers. " +
-      "Checked daily from robots.txt and from what each site's edge answers when asked in the crawler's name." }));
+  const head = h("div", { class: "stack" }, h("h2", { text: "Crawler access evidence" }),
+    h("p", { class: "muted small", text: "Home-page checks, not verified crawler visits or AI citations. Search and user-requested crawlers are distinct from training preferences." }));
   if (!checked.length) return h("div", { class: "card stack" }, head, h("div", { class: "empty", text: "Not checked yet: the next daily run does it." }));
-  const cell = (s, bot) => {
-    const b = (s.ai_access.bots || []).find((x) => x.bot === bot);
-    if (!b) return h("td", { class: "n muted", text: "–" });
-    if (b.state === "allowed") return h("td", { class: "n good", title: b.http ? `HTTP ${b.http} when asked as ${bot}` : "allowed by robots.txt", text: "✓" });
-    return h("td", { class: "n bad", title: b.state === "blocked_robots" ? "blocked by robots.txt" : `the site's edge answered HTTP ${b.http || "?"} or a challenge`,
-      text: b.state === "blocked_robots" ? "✗ robots" : "✗ edge" });
+  const stale = (s) => {
+    const age = Date.now() - Date.parse(s.ai_access.checked_at || "");
+    return !Number.isFinite(age) || age < -300000 || age > 48 * 3600000;
   };
-  const anyBlocked = checked.filter((s) => (s.ai_access.search_blocked || []).length);
-  // On a phone: one line per site instead of a seven-column grid.
+  const botState = (s, bot) => {
+    if (stale(s)) return "stale";
+    const b = (s.ai_access.bots || []).find((x) => x.bot === bot);
+    if (!b || (b.state === "allowed" && b.http !== 200)) return "unknown";
+    return b.state;
+  };
+  const describe = (state) => ({
+    allowed: ["HTTP 200", "good", "A request using this user-agent received HTTP 200; not proof of a real crawler visit."],
+    robots_only: ["Robots only", "muted", "Robots rules allow the home page; no live user-agent probe."],
+    blocked_robots: ["Robots block", "bad", "The observed robots.txt disallows the home page."],
+    blocked_edge: ["Edge suspect", "bad", "The user-agent probe was challenged or refused; verify real crawler access."],
+    stale: ["Stale", "muted", "Evidence is more than 48 hours old or has no valid check time."],
+    unknown: ["Unknown", "muted", "Missing or inconclusive evidence; recheck before changing settings."]
+  }[state] || ["Unknown", "muted", "Unrecognized evidence state."]);
+  const cell = (s, bot) => {
+    const [label, tone, title] = describe(botState(s, bot));
+    return h("td", { class: "n small " + tone, title, text: label });
+  };
+  const stats = (s) => {
+    const states = SEARCH_BOTS.map(([bot]) => botState(s, bot));
+    return { blocks: states.filter((x) => x === "blocked_robots" || x === "blocked_edge").length,
+      probes: states.filter((x) => x === "allowed").length,
+      rules: states.filter((x) => x === "robots_only").length,
+      unknown: states.filter((x) => x === "unknown" || x === "stale").length };
+  };
+  const anyBlocked = checked.filter((s) => stats(s).blocks);
+  const anyUnknown = checked.some((s) => stats(s).unknown) || checked.length !== sites.length;
   const lines = h("ul", { class: "plain small show-sm" }, ...checked.map((s) => {
-    const blocked = s.ai_access.search_blocked || [];
-    return h("li", {}, h("b", { text: `${s.site}: ` }), blocked.length ? h("span", { class: "bad", text: `blocked: ${blocked.join(", ")}` })
-      : h("span", { class: "good", text: "every search crawler can read it" }));
+    const n = stats(s);
+    const blocked = SEARCH_BOTS.filter(([bot]) => ["blocked_robots", "blocked_edge"].includes(botState(s, bot))).map(([bot]) => bot);
+    return h("li", {}, h("b", { text: s.site + ": " }), h("span", { class: n.blocks ? "bad" : "muted",
+      text: (blocked.length ? "Restrictions: " + blocked.join(", ") + "; " : "") + n.probes + " HTTP 200, " + n.rules + " robots only, " + n.unknown + " unknown/stale" }));
   }));
   return h("div", { class: "card stack" }, head,
-    anyBlocked.length
-      ? h("div", { class: "note small bad", text: `Search crawlers are blocked on ${anyBlocked.map((s) => s.site).join(", ")}. Check robots.txt, then Cloudflare → Security → Bots / AI Crawl Control.` })
-      : h("div", { class: "note small good", text: "Every search and AI search crawler can read every site." }),
+    h("div", { class: "note small " + (anyBlocked.length ? "bad" : "muted"), text: anyBlocked.length
+      ? "Restrictions or suspected edge blocks: " + anyBlocked.map((s) => s.site).join(", ") + ". Verify robots.txt and Cloudflare bot settings."
+      : "No restrictions detected in the available home-page evidence." }),
+    anyUnknown ? h("p", { class: "muted small", text: "Some checks are missing, inconclusive or stale; absence of a detected block is not proof of access." }) : null,
+    checked.length < sites.length ? h("p", { class: "muted small", text: (sites.length - checked.length) + " sites have not been checked." }) : null,
     lines,
     h("div", { class: "tablewrap hide-sm" }, h("table", {},
       h("thead", {}, h("tr", {}, h("th", { text: "Site" }), ...SEARCH_BOTS.map(([bot, what]) => h("th", { class: "n", title: what, text: bot })),
-        h("th", { text: "Training crawlers blocked" }))),
+        h("th", { text: "Training restrictions" }))),
       h("tbody", {}, ...checked.map((s) => h("tr", {}, h("td", { text: s.site }), ...SEARCH_BOTS.map(([bot]) => cell(s, bot)),
-        h("td", { class: "small muted", text: (s.ai_access.training_blocked || []).join(", ") || "none" })))))),
-    h("div", { class: "muted tiny", text: "A ✓ from a live request is conclusive. A block at the edge is evidence, not proof: the request comes from your PC, not from the crawler's own network." }));
+        h("td", { class: "small muted", text: stale(s) ? "Stale" : ((s.ai_access.training_blocked || []).join(", ") || "None detected") }))))))
+    ,
+    h("div", { class: "muted tiny", text: "HTTP 200 is a simulated probe; robots-only is a policy observation. Real crawling and citations need separate evidence." }));
 }
 
 /* ------------------------------------------------------------------ measured results of the engine's links */

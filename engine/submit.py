@@ -105,9 +105,13 @@ def site_gate(site, items):
         fh.write("\n".join(u for u, _ in items) + "\n")
         listfile = fh.name
     try:
-        out = subprocess.run([sys.executable, str(gate), "gate", "--file", listfile], cwd=str(Path(gate).parent.parent),
-                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3600,
-                             creationflags=NO_WINDOW).stdout
+        result = subprocess.run([sys.executable, str(gate), "gate", "--file", listfile], cwd=str(Path(gate).parent.parent),
+                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3600,
+                                creationflags=NO_WINDOW)
+        if result.returncode != 0:
+            log(f"[submit] {site}: site gate exited {result.returncode} - submitting nothing")
+            return []
+        out = result.stdout
     except Exception as e:
         log(f"[submit] {site}: site gate failed to run ({type(e).__name__}) - submitting nothing")
         return []
@@ -136,10 +140,13 @@ def _bing_sent_today(db, site):
 
 def bing_wait_note(left, sent_today, daily, monthly):
     """One sentence on the URLs the Bing API could not take: how many wait, why, and for how long."""
-    if daily is None:
+    if daily is None or monthly is None:
         return f"{left} URLs wait: Bing's allowance could not be read"
-    why = (f"today's Bing allowance is used ({sent_today} sent today)" if sent_today
-           else "Bing gives this site no URL allowance today")
+    if monthly == 0 and daily > 0:
+        why = "this month's Bing allowance is used"
+    else:
+        why = (f"today's Bing allowance is used ({sent_today} sent today)" if sent_today
+               else "Bing gives this site no URL allowance today")
     note = f"{why}; {left} URLs wait"
     if monthly is not None and left > monthly:
         note += f", more than the {monthly} left in this month's allowance"
@@ -153,7 +160,7 @@ def run(db, sites, bing_client=None, bing_sites=None, indexnow_client=None, dry_
         include_taxonomy=False, max_per_site=None):
     bing_sites = bing_sites or {}
     indexnow_client = indexnow_client or indexnow.IndexNowClient()
-    cap = max_per_site if max_per_site is not None else 10**9
+    cap = max(0, max_per_site) if max_per_site is not None else 10**9
     summary = {}
     for site in sites:
         rows = indexable_rows(db, site, include_taxonomy)
@@ -201,7 +208,9 @@ def run(db, sites, bing_client=None, bing_sites=None, indexnow_client=None, dry_
                     daily, monthly = bing_client.quota(burl)
                 except Exception as e:
                     log(f"[submit] {site}: Bing quota check failed: {e}")
-            items = waiting[: min(daily or 0, cap)]
+            # Both quota fields are remaining allowances; neither may be exceeded.
+            allowance = min(max(0, daily), max(0, monthly)) if daily is not None and monthly is not None else 0
+            items = waiting[: min(allowance, cap)]
             n_ok = 0
             if not waiting:
                 log(f"[submit] {site}: Bing API - nothing new or changed to send")
@@ -219,7 +228,9 @@ def run(db, sites, bing_client=None, bing_sites=None, indexnow_client=None, dry_
                 log(f"[submit] {site}: Bing API accepted {n_ok} URLs (daily quota {daily})")
                 sent["bing"] = n_ok
             # Say what is left behind and why, unless the owner's own per-site limit is what held it back.
-            if waiting and not dry_run and len(waiting) > len(items) and (daily is None or daily < min(len(waiting), cap)):
-                log(f"[submit] {site}: {bing_wait_note(len(waiting) - n_ok, _bing_sent_today(db, site), daily, monthly)}")
+            if waiting and not dry_run and allowance < min(len(waiting), cap):
+                daily_left = max(0, daily - n_ok) if daily is not None else None
+                monthly_left = max(0, monthly - n_ok) if monthly is not None else None
+                log(f"[submit] {site}: {bing_wait_note(len(waiting) - n_ok, _bing_sent_today(db, site), daily_left, monthly_left)}")
         summary[site] = sent
     return summary

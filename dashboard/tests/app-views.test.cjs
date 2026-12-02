@@ -276,6 +276,26 @@ test("the badges: Approvals and Today from IndexGuide, links from /api/status, p
   assert.ok(document.getElementById("status-chip").className.startsWith("status-chip s-"));
 });
 
+test("crawler access distinguishes observed probes, robots rules, unknown and stale evidence", () => {
+  const card = vm.runInThisContext("aiAccessCard");
+  const evidence = { checked_at: new Date().toISOString(), bots: [
+    { bot: "Googlebot", state: "robots_only", http: null },
+    { bot: "OAI-SearchBot", state: "allowed", http: 200 },
+    { bot: "ChatGPT-User", state: "blocked_edge", http: 403 },
+    { bot: "bingbot", state: "allowed", http: null }
+  ] };
+  const fresh = card([{ site: "example.test", ai_access: evidence }]).textContent;
+  assert.match(fresh, /HTTP 200/);
+  assert.match(fresh, /Robots only/);
+  assert.match(fresh, /Edge suspect/);
+  assert.match(fresh, /Unknown/);
+  assert.match(fresh, /not proof of access/);
+  assert.doesNotMatch(fresh, /Every search and AI search crawler can read/);
+  const old = card([{ site: "example.test", ai_access: { ...evidence, checked_at: "2000-01-01T00:00:00Z" } }]).textContent;
+  assert.match(old, /Stale/);
+  assert.doesNotMatch(old, /Restrictions or suspected edge blocks:/);
+});
+
 test("every alert kind in the data and the new ones has one next step", () => {
   const kinds = ["became_blocked", "pages_blocked", "unblocked", "pages_unblocked", "dropped_from_google", "newly_indexed", "content_shrank", "site_unavailable",
     "site_failing", "fetch_errors", "googlebot_errors", "googlebot_missing", "sitemap_shrank", "sitemap_unstable", "sitemap_grew", "sitemap_pruned",
