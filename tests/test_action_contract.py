@@ -23,7 +23,7 @@ def memory_db():
 
 
 def day(n, hour=8):
-    """ISO time n days after day 0 (ten days ago, so inside the 120-day window)."""
+    """ISO time n days after day 0 (ten days ago, so inside the 30-day window)."""
     base = dt.datetime.now(dt.timezone.utc).replace(hour=hour, minute=0, second=0, microsecond=0) - dt.timedelta(days=10)
     return (base + dt.timedelta(days=n)).isoformat()
 
@@ -106,6 +106,20 @@ class Verification(unittest.TestCase):
         self.assertEqual(len(ver["rows"]), 6)
         capped = actioncards.verification(self.db, cap=3)
         self.assertEqual([r[1] for r in capped["rows"]], ["l4", "l3", None])     # newest first
+
+    def test_the_summary_keeps_the_last_30_days_and_at_most_400_changes(self):
+        """PF3: 120 days and 3,000 rows put 97 KB in every summary on 3 Dec 2026, growing ~25 rows a day to ~588 KB."""
+        now = dt.datetime.now(dt.timezone.utc)
+        for i, days in enumerate((29, 31, 60)):
+            self.db.execute("INSERT INTO link_ops(id, site, target, status, applied_at) VALUES(?, ?, ?, 'applied', ?)",
+                            (f"d{days}", SITE, f"https://{SITE}/d{i}/", (now - dt.timedelta(days=days)).isoformat()))
+        self.assertEqual([r[1] for r in actioncards.verification(self.db)["rows"]], ["d29"])
+        for i in range(450):
+            self.db.execute("INSERT INTO cleanup_ops(id, site, url, status, applied_at) VALUES(?, ?, ?, 'applied', ?)",
+                            (f"c{i:03d}", SITE, f"https://{SITE}/c{i}/", (now - dt.timedelta(minutes=i + 1)).isoformat()))
+        rows = actioncards.verification(self.db)["rows"]
+        self.assertEqual(len(rows), 400)
+        self.assertEqual((rows[0][1], rows[-1][1]), ("c000", "c399"), "the newest 400")
 
 
 def decision(**kw):

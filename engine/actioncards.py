@@ -38,8 +38,12 @@ QUEUE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 CURRENCY = re.compile(r"^[A-Z]{3}$")
 
 VERIFICATION_COLS = ["kind", "id", "site", "url", "applied_at", "status", "live", "inspected_at", "google"]
-VERIFICATION_DAYS = 120
-VERIFICATION_CAP = 3000
+# summary.verification is re-sent with every summary: the changes of the last 30 days, at most the 400 newest. That
+# covers the 14 days the dashboard waits for a later inspection (actions-model.js VERIFY_DAYS) at the measured pace
+# (24.7 changes a day, 3 Dec 2026) and keeps the summary bounded: 400 rows are about 70 KB (120 days and 3,000 rows
+# would have reached about 588 KB at that pace).
+VERIFICATION_DAYS = 30
+VERIFICATION_CAP = 400
 REVENUE_FOLDER = "Index-Engine-Revenue"
 REVENUE_STATES = ("unknown", "too_little_traffic", "zero", "ok")
 REVENUE_MONEY = ("per_click", "lo", "hi", "revenue")
