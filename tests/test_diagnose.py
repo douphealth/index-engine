@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import requests
 
-from engine import config, crawl, diagnose, store, triage
+from engine import actioncards, brain, crawl, diagnose, store, triage
 
 NOW = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
 
@@ -359,6 +359,109 @@ class DecidePure(unittest.TestCase):
         later = dict(ctx, now=NOW + dt.timedelta(days=40))
         self.assertNotEqual(diagnose.decide(row, res["buckets"][u][1], ctx["extra"][u], later)["cause"], "TOO_NEW",
                             "the age comes from ctx['now'], not the clock")
+
+
+
+class SiteRollupAndDecisions(unittest.TestCase):
+    """X3: the site diagnosis gains what the per-URL causes add up to, and the owner decisions they call for."""
+
+    def setUp(self):
+        self.f = Fixture(self)
+
+    def covered(self, s, fetched, listed=100):
+        f = self.f
+        urls = [f.page(s, coverage=INDEXED, verdict="PASS") for _ in range(listed)]
+        f.telemetry(s, days=12, hits=[(u, 2, 200) for u in urls[:fetched]])
+        for k in range(3):                                       # missing plugin files answer most of the errors
+            f.db.execute("INSERT INTO crawl_hits(site, day, bot, path, status, hits) VALUES(?,?,'google',?,404,5)",
+                         (s, day(2 + k), f"/wp-content/plugins/old/x{k}.js"))
+        f.db.execute("INSERT INTO crawl_hits(site, day, bot, path, status, hits) VALUES(?,?,'google','/gone/',410,1)", (s, day(3)))
+
+    def test_googlebot_coverage_of_the_listed_pages(self):
+        self.covered("few.test", 10)
+        self.covered("most.test", 90)
+        self.f.run("few.test", "most.test")
+        out = diagnose.site_rollup(self.f.db, self.f.results, self.f.tallies)
+        few = [m for k, m in out["few.test"] if m.startswith("Verified Googlebot")]
+        self.assertEqual(len(few), 1)
+        self.assertTrue(few[0].startswith("Verified Googlebot fetched 10 of 100 listed pages in 12 days; "
+                                          "62% of its fetches answered errors (mostly plugin or theme files)"), few[0])
+        self.assertEqual([m for k, m in out["most.test"] if m.startswith("Verified Googlebot")], [])
+        self.assertEqual(set(out), {"few.test", "most.test"}, "every diagnosed site has an entry")
+
+    def test_coverage_is_over_the_last_30_days_read(self):
+        f, s = self.f, "long.test"
+        urls = [f.page(s, coverage=INDEXED, verdict="PASS") for _ in range(100)]
+        f.telemetry(s, days=35, hits=[(u, 33, 200) for u in urls[:50]] + [(u, 2, 200) for u in urls[50:60]] + [(urls[0], 34, 404)])
+        f.run(s)
+        got = [m for k, m in diagnose.site_rollup(f.db, f.results, f.tallies)[s] if m.startswith("Verified Googlebot")]
+        self.assertEqual(len(got), 1)
+        self.assertTrue(got[0].startswith("Verified Googlebot fetched 10 of 100 listed pages in 30 days; 0% of its fetches "
+                                          "answered errors. "), got[0])
+
+    def recent_noindex(self, s, n):
+        for _ in range(n):
+            u = self.f.page(s, noindex=1, in_sitemap=0, coverage=INDEXED, verdict="PASS", inspected=12)
+            self.f.db.execute("INSERT INTO alerts(at, site, url, kind, severity, message) VALUES(?,?,?,?,?,?)",
+                              (ago(5), s, u, "became_blocked", "high", "Was indexable, now noindex"))
+
+    def test_a_burst_of_unexplained_noindexes_is_a_message_and_a_decision(self):
+        self.recent_noindex("six.test", 6)
+        self.recent_noindex("four.test", 4)
+        self.f.run("six.test", "four.test")
+        out = diagnose.site_rollup(self.f.db, self.f.results, self.f.tallies)
+        self.assertEqual([k for k, m in out["six.test"] if "became noindex" in m], ["fix"])
+        self.assertTrue(any(m.startswith("6 pages became noindex in the last 30 days with nothing on record saying it was "
+                                         "deliberate") for k, m in out["six.test"]))
+        self.assertFalse(any("became noindex" in m for k, m in out["four.test"]))
+        six = diagnose.decisions("six.test", self.f.tallies["six.test"])
+        self.assertEqual([d["id"] for d in six], ["diagnose:six.test:NOINDEX_RECENT_CHANGE"])
+        self.assertEqual(diagnose.decisions("four.test", self.f.tallies["four.test"]), [])
+        d = six[0]
+        self.assertEqual((d["kind"], d["tier"], d["risk"], d["reversible"], d["execution"], d["queue_ids"], d["href"]),
+                         ("technical", 2, "medium", True, "manual", [], "#/site/six.test"))
+        self.assertEqual((d["impact"]["value"], d["impact"]["basis"]), (None, "not estimated: confirm intent first"))
+        self.assertEqual([(e["source"], e["at"]) for e in d["evidence"]],
+                         [("audit", ago(5)[:19]), ("gsc_inspection", ago(12)[:19])])
+        clean = actioncards.clean(six, ["six.test", "four.test"])
+        self.assertEqual([c["id"] for c in clean], [d["id"]])
+        self.assertFalse(clean[0]["owner_only"])
+
+    def test_listed_noindex_redirect_and_failing_pages_each_ask_the_owner_never_queue(self):
+        f, s = self.f, "one.test"
+        f.page(s, noindex=1)
+        f.page(s, hops=1, final_url=f"https://{s}/new/")
+        broken = f.page(s, status=404)
+        f.run(s)
+        got = {d["id"]: d for d in diagnose.decisions(s, f.tallies[s])}
+        self.assertEqual(sorted(got), [f"diagnose:{s}:NOINDEX_IN_SITEMAP", f"diagnose:{s}:PAGE_FAILS",
+                                       f"diagnose:{s}:SITEMAP_LISTS_REDIRECT"])
+        self.assertEqual([got[f"diagnose:{s}:{c}"]["tier"] for c in ("PAGE_FAILS", "NOINDEX_IN_SITEMAP", "SITEMAP_LISTS_REDIRECT")],
+                         [1, 2, 3])
+        self.assertEqual(got[f"diagnose:{s}:PAGE_FAILS"]["url"], broken, "one page: the decision names it")
+        self.assertEqual(got[f"diagnose:{s}:SITEMAP_LISTS_REDIRECT"]["impact"]["basis"], "not estimated")
+        for d in got.values():
+            self.assertEqual((d["execution"], d["queue_ids"]), ("manual", []))
+        self.assertEqual(len(actioncards.clean(list(got.values()), [s])), 3)
+
+    def test_a_gearuptofit_decision_is_the_owner_s_alone(self):
+        f, s = self.f, "gearuptofit.com"
+        f.page(s, noindex=1)
+        quiet = f.page(s, noindex=1, in_sitemap=0)
+        f.run(s)
+        clean = actioncards.clean(diagnose.decisions(s, f.tallies[s]), [s])
+        self.assertEqual([(c["id"], c["owner_only"]) for c in clean], [(f"diagnose:{s}:NOINDEX_IN_SITEMAP", True)])
+        out = diagnose.site_rollup(f.db, f.results, f.tallies)[s]
+        self.assertIn(("info", "1 page excluded on purpose (1 noindexed by your own prune) needs no action."), out)
+        self.assertEqual(f.row(quiet)["cause"], "OWNER_NOINDEX")
+
+    def test_brain_puts_the_messages_in_the_site_diagnosis_and_the_decisions_in_the_intel(self):
+        self.recent_noindex("six.test", 6)
+        self.f.db.commit()
+        with patch.object(brain, "_wp_sites", lambda sites: set()):
+            results, intel = brain.analyze(self.f.db, ["six.test"])
+        self.assertTrue(any(k == "fix" and "6 pages became noindex" in m for k, m in results["six.test"]["diagnosis"]))
+        self.assertIn("diagnose:six.test:NOINDEX_RECENT_CHANGE", [d["id"] for d in intel["decisions"]])
 
 
 if __name__ == "__main__":

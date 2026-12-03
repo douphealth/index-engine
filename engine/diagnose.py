@@ -78,6 +78,7 @@ MISSING_WORDS = {"plugin or theme file": "plugin or theme files", "image or file
                  "archive page past the end": "archive pages past the end", "page": "pages"}
 COVER_SHARE = 0.20         # site rollup: verified Googlebot fetched under this share of the listed pages ...
 COVER_MIN_LISTED = 50      # ... of at least this many
+COVER_DAYS = 30            # ... over the last this many days of telemetry (the crawler keeps a few more)
 RECENT_NOINDEX_MIN = 5     # site rollup and decision: this many recent unexplained noindexes
 
 
@@ -145,22 +146,25 @@ def extras(db, site):
 
 
 def crawl_cover(db, site, rows, fetched=None, span=None):
-    """How much of the site verified Googlebot reads: {listed, fetched, days, hits, errors, error_kind}, or None
-    without telemetry. listed: the pages triage reads; errors: fetches answered 400 or more, any path; error_kind: the
+    """How much of the site verified Googlebot reads in the last COVER_DAYS days read: {listed, fetched, days, last,
+    hits, errors, error_kind}, or None without telemetry. listed: the pages triage reads; fetched: those Googlebot
+    fetched in the window (crawl.pages g_last); errors: its fetches answered 400 or more, any path; error_kind: the
     kind of address most of those errors were for (crawl.missing_kind)."""
     last, days = span or crawl.telemetry_span(db, site)
     if not days:
         return None
     fetched = crawl.pages(db, site) if fetched is None else fetched
+    since = (dt.date.fromisoformat(last) - dt.timedelta(days=COVER_DAYS - 1)).isoformat()
+    days = db.execute("SELECT COUNT(*) FROM crawl_days WHERE site=? AND day>=?", (site, since)).fetchone()[0]
     hits = errors = 0
     kinds = Counter()
     for path, n, bad in db.execute("""SELECT path, SUM(hits), SUM(CASE WHEN status>=400 THEN hits ELSE 0 END)
-                                      FROM crawl_hits WHERE site=? AND bot='google' GROUP BY path""", (site,)):
+                                      FROM crawl_hits WHERE site=? AND bot='google' AND day>=? GROUP BY path""", (site, since)):
         hits += n or 0
         errors += bad or 0
         if bad:
             kinds[crawl.missing_kind(path)] += bad
-    return {"listed": len(rows), "fetched": sum(1 for r in rows if (fetched.get(r["url"]) or {}).get("g_30d")),
+    return {"listed": len(rows), "fetched": sum(1 for r in rows if ((fetched.get(r["url"]) or {}).get("g_last") or "") >= since),
             "days": days, "last": last, "hits": hits, "errors": errors,
             "error_kind": kinds.most_common(1)[0][0] if kinds else None}
 
@@ -523,14 +527,102 @@ def run(db, results, now=None):
 
 # ---------------------------------------------------------------- the site: messages and decisions
 
-DECISIONS = {}                 # cause -> how a decision names it (X3)
-
-
 def site_rollup(db, results, diag):
-    """{site: [(kind, message)]} for the site diagnosis; every diagnosed site has an entry (X3 fills it)."""
-    return {site: [] for site in results if site in (diag or {})}
+    """{site: [(kind, message)]} for the site diagnosis: how little of the site verified Googlebot reads, the pages
+    excluded on purpose (no action), and a burst of unexplained noindexes. Every diagnosed site has an entry (an empty
+    list when there is nothing to say), so brain.analyze gathers each site's decisions in the same loop."""
+    out = {}
+    for site, res in results.items():
+        t = (diag or {}).get(site)
+        if t is None:
+            continue
+        msgs = []
+        cover = getattr(t, "cover", None)
+        if cover is None and not isinstance(t, Tally):
+            cover = crawl_cover(db, site, res["rows"])
+        if cover and cover["listed"] >= COVER_MIN_LISTED and cover["fetched"] < COVER_SHARE * cover["listed"]:
+            msg = f"Verified Googlebot fetched {cover['fetched']:,} of {cover['listed']:,} listed pages in {cover['days']} days"
+            if cover["hits"]:
+                msg += f"; {cover['errors'] / cover['hits']:.0%} of its fetches answered errors"
+                if cover["errors"] and cover["error_kind"]:
+                    msg += f" (mostly {MISSING_WORDS.get(cover['error_kind'], cover['error_kind'])})"
+            msgs.append(("site", msg + ". Google spends little time on this site: links from the pages it already "
+                                       "reads, and fewer missing files, help it reach the rest."))
+        quiet = getattr(t, "quiet", None)
+        if quiet is None:
+            quiet = Counter()
+            for (cls, cause, conf), n in t.items():
+                if cls == "intentional" and conf != "low":
+                    quiet[cause] += n
+        n_quiet = sum(quiet.values())
+        if n_quiet:
+            parts = ", ".join(f"{n:,} {QUIET_WORDS.get(cause, cause.replace('_', ' ').lower())}" for cause, n in quiet.most_common())
+            msgs.append(("info", f"{n_quiet:,} {'page' if n_quiet == 1 else 'pages'} excluded on purpose ({parts}) "
+                                 f"{'needs' if n_quiet == 1 else 'need'} no action."))
+        recent = sum(n for (cls, cause, conf), n in t.items() if cause == "NOINDEX_RECENT_CHANGE")
+        if recent >= RECENT_NOINDEX_MIN:
+            msgs.append(("fix", f"{recent:,} pages became noindex in the last {RECENT_BLOCK_DAYS} days with nothing on record saying "
+                                "it was deliberate. Confirm it was on purpose; if not, remove the noindex (check each page's "
+                                "clicks first)."))
+        out[site] = msgs
+    return out
+
+
+# cause -> (minimum pages, tier, risk, impact basis, title(n), why(n))
+DECISIONS = {
+    "NOINDEX_RECENT_CHANGE": (RECENT_NOINDEX_MIN, 2, "medium", "not estimated: confirm intent first",
+                              lambda n: f"{n:,} pages were recently hidden from Google (noindex)",
+                              lambda n: f"These pages could be found on Google before and were switched to noindex in the last "
+                                        f"{RECENT_BLOCK_DAYS} days. Nothing on record (no approved prune) says it was on purpose. "
+                                        "Confirm it was deliberate; if not, remove the noindex, checking each page's clicks first."),
+    "NOINDEX_IN_SITEMAP": (1, 2, "medium", "not estimated: confirm intent first",
+                           lambda n: f"{n:,} {'page is' if n == 1 else 'pages are'} hidden from Google (noindex) but listed in the sitemap",
+                           lambda n: "A noindex tells Google to leave the page out, while the sitemap asks it to index the "
+                                     "page: mixed signals. Decide per page: remove the noindex if it should rank, otherwise "
+                                     "take it out of the sitemap."),
+    "SITEMAP_LISTS_REDIRECT": (1, 3, "low", "not estimated",
+                               lambda n: f"The sitemap lists {n:,} {'address' if n == 1 else 'addresses'} that redirect elsewhere",
+                               lambda n: "The sitemap names addresses that forward visitors to another page. List the final "
+                                         "address instead, so search engines read the page you want found."),
+    "PAGE_FAILS": (1, 1, "medium", "not estimated",
+                   lambda n: f"{n:,} listed {'page fails' if n == 1 else 'pages fail'} to load",
+                   lambda n: "These pages answered an error when the engine last checked, and nothing points to a passing "
+                             "outage. Restore each page, or redirect it to its closest live page after checking its clicks "
+                             "on both search engines, then take it out of the sitemap."),
+}
 
 
 def decisions(site, counter):
-    """The owner decisions for one site's diagnosis (X3)."""
-    return []
+    """The owner decisions (shared contracts section 5) for one site's diagnosis: a burst of recent unexplained noindexes,
+    noindexed pages a sitemap lists, sitemap entries that redirect and pages that fail. Each is manual: it never queues
+    or submits anything."""
+    if not counter:
+        return []
+    causes = getattr(counter, "causes", {}) or {}
+    out = []
+    for cause, (least, tier, risk, basis, title, why) in DECISIONS.items():
+        n = sum(k for (cls, c, conf), k in counter.items() if c == cause)
+        if n < least:
+            continue
+        x = causes.get(cause) or {}
+        evidence = []
+        if x.get("first"):
+            evidence.append({"label": "First seen noindexed" if cause.startswith("NOINDEX") else "First seen blocked",
+                             "value": f"{n:,} pages, the first on {_day(x['first'])}", "source": "audit",
+                             "at": str(x["first"])[:19], "href": f"#/site/{site}"})
+        elif x.get("audit"):
+            evidence.append({"label": "Latest audit", "value": f"{n:,} {'page' if n == 1 else 'pages'}, read {_day(x['audit'])}",
+                             "source": "audit", "at": str(x["audit"])[:19], "href": f"#/site/{site}"})
+        if x.get("inspected"):
+            evidence.append({"label": "Latest Google inspection", "value": (x.get("coverage") or "inspected")[:120],
+                             "source": "gsc_inspection", "at": str(x["inspected"])[:19], "href": None})
+        if not evidence:
+            evidence.append({"label": "Pages", "value": f"{n:,}", "source": "audit", "at": None, "href": f"#/site/{site}"})
+        urls = x.get("urls") or []
+        url = urls[0] if n == 1 and urls and str(urls[0]).startswith("https://") else None
+        out.append({"id": f"diagnose:{site}:{cause}", "producer": "diagnose", "kind": "technical", "tier": tier, "site": site,
+                    "url": url, "title": title(n), "why": why(n), "evidence": evidence,
+                    "impact": {"value": None, "unit": None, "low": None, "high": None, "confidence": "low", "basis": basis},
+                    "revenue": None, "effort_minutes": None, "risk": risk, "reversible": True, "execution": "manual",
+                    "queue_ids": [], "href": f"#/site/{site}"})
+    return out
