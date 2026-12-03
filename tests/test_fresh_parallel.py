@@ -237,6 +237,24 @@ class FreshParallel(unittest.TestCase):
         self.assertIn("[fresh] down.test: sitemap check failed (ConnectionError: refused); tried again at the next check",
                       self.lines)
 
+    def test_an_unexpected_wordpress_error_is_raised_after_the_other_sites_results_are_kept(self):
+        """EC10: the due sitemap sites are stamped when planned; a WordPress result that re-raised (a non-dict item in
+        the REST list) dropped the later sites' results, so their new pages waited FRESH_SITEMAP_MINUTES for nothing."""
+        db = self.new_db()
+        bad = self.wp_sites(db, 1)[0]
+        site, root = "maps.test", "https://maps.test/sitemap.xml"
+        store.set_meta(db, site, wp=False, base=f"https://{site}", sitemap_roots=[root], fresh_sitemap_at="2026-12-01T00:00:00+00:00")
+        web = Web({(bad, "posts"): Resp(data=["not a post"]),
+                   (site, "sitemap"): Resp(body=urlset("https://maps.test/new-page/"))})
+        with self.assertRaises(AttributeError):
+            self.changed(db, [bad, site], web, 4)
+        meta = store.get_meta(db, site)
+        self.assertEqual(meta["fresh_sitemap_at"], NOW)
+        self.assertEqual([x[0] for x in (meta.get("fresh_sitemap_pending") or {}).get("items") or []],
+                         ["https://maps.test/new-page/"], "the sitemap site's new page is kept for the next check")
+        with patch.object(fresh, "get", web.get):
+            self.assertEqual([x[0] for x in fresh.changed(db, [site])[site]], ["https://maps.test/new-page/"])
+
 
 if __name__ == "__main__":
     unittest.main()

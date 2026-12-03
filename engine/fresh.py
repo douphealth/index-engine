@@ -35,7 +35,9 @@ def changed(db, sites):
     The sites are read side by side and the database is used on this thread only: (a) each site's look is planned
     here, in the sites' order; (b) the reads run on util.fetched's workers, at most config.WP_WORKERS sites at once and
     one request per site in flight, without the database; (c) each result is applied here, in the sites' order, right
-    after the log lines its read held."""
+    after the log lines its read held. A WordPress read that failed in an unexpected way (not a failed listing) is
+    raised, but only after every other site's result is applied: the due sitemap sites were stamped when planned, so a
+    result dropped here would wait out FRESH_SITEMAP_MINUTES for nothing."""
     metas, found, jobs = {}, {}, {}
     for site in sites:
         meta = metas[site] = store.get_meta(db, site)
@@ -44,8 +46,14 @@ def changed(db, sites):
             found[site] = job[1]
         else:
             jobs[site] = job
+    raised = None
     for site, result, error in fetched(list(jobs), lambda s: _read(s, jobs[s]), config.WP_WORKERS):
-        found[site] = _apply(db, site, metas[site], jobs[site], result, error)
+        try:
+            found[site] = _apply(db, site, metas[site], jobs[site], result, error)
+        except Exception as e:
+            raised = raised or e
+    if raised is not None:
+        raise raised
     out = {}
     for site in sites:
         items = found[site]
