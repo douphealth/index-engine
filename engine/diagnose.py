@@ -430,7 +430,8 @@ def decide(r, flags, x, ctx):
     contra = []
     if seen_after:
         contra.append(("crawler", c["g_ok_last"], f"Verified Googlebot fetched it on {c['g_ok_last']}, after the inspection of {insp_day}"))
-    if st in ("unknown", "discovered") and r["gsc_impr"] and impressions_after(r, x, r["inspected_at"])             and not repeated(hist, r["inspected_at"], st):
+    if (st in ("unknown", "discovered") and r["gsc_impr"] and impressions_after(r, x, r["inspected_at"])
+            and not repeated(hist, r["inspected_at"], st)):
         contra.append(("google_search", x.get("gsc_at") or r["impr_end"],
                        f"{r['gsc_impr']} Google impressions in {config.PERF_DAYS} days, up to "
                        f"{last_impression_day(r, x)}, contradict '{r['coverage']}'"))
