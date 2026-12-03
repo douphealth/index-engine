@@ -25,7 +25,7 @@ from collections import defaultdict
 
 import numpy as np
 
-from . import model
+from . import config, model
 from .google import state_of
 from .util import days_since, parse_ts
 
@@ -220,9 +220,36 @@ def decide(live, cand, boot):
 # unknown ones were re-read on 3 Dec, so that split trained on "all indexed" and tested on "none indexed").
 # The forecast split instead fits on what was known at the cut (each page's last verdict before it) and tests on the
 # verdicts Google gave after it: pages first judged after the cut ("new") and pages not indexed at the cut that were
-# judged again ("transition"). Which pages get a later verdict depends only on what was known at the cut.
+# judged again ("transition"). Which pages get a later verdict depends on what was known at the cut, with one exception:
+# a page that starts getting Search impressions is never inspected again, so its positive transition had no verdict
+# (on 3 Dec 2026, 83 of the 224 pages not re-read after the 26 Nov cut had impressions, against 184 indexed transitions
+# that were read). Such a page counts as indexed on the day Google would have looked again (its last verdict + the
+# re-inspection interval for its state, config.REINSPECT_DAYS), when that day falls inside the window and inside the
+# 16 days the impressions were read over (the engine's latest Search read: perf.gsc_recent_impr, gsc_at).
 LABEL = {"indexed": 1.0, "crawled": 0.0, "discovered": 0.0, "unknown": 0.0}
 SPLIT_SHARE = 0.40                   # the cut leaves the newest 40% of first verdicts after it
+IMPR_SPAN = config.EVIDENCE_DAYS + 2    # Search impressions are read over the 14 days ending 2 days before the read
+
+
+def impressions(db):
+    """{url: when the engine last read Search impressions for it} for pages that had some in that read."""
+    try:
+        cur = db.execute("SELECT url, gsc_at FROM perf WHERE gsc_recent_impr > 0 AND gsc_at IS NOT NULL")
+    except Exception:                   # an older database without the table
+        return {}
+    return {r[0]: r[1] for r in cur}
+
+
+def _impr_look(h, read_at, cut, end):
+    """The day a page not indexed at its last verdict (all before the cut) would have been looked at again, when its
+    Search impressions (read at read_at) stood in for that look inside [cut, end), else None."""
+    t_v, state = h[-1]
+    due = parse_ts(t_v) + dt.timedelta(days=config.REINSPECT_DAYS.get(state, 10))
+    read = parse_ts(read_at)
+    if read is None or not (read - dt.timedelta(days=IMPR_SPAN) <= due <= read):
+        return None
+    at = _ts(due)
+    return at if at >= cut and (end is None or at < end) else None
 
 
 def history(db):
@@ -239,9 +266,12 @@ def cut_date(stamps, share=SPLIT_SHARE):
     return ts[min(len(ts) - 1, int(len(ts) * (1 - share)))][:10]
 
 
-def forecast_split(recs, hist, cut, end=None):
+def forecast_split(recs, hist, cut, end=None, impr=None):
     """train: [(rec, label, at)] each page's last verdict before the cut. test: [(rec, label, at, kind)] each page's last
-    verdict in [cut, end) for pages first judged in it (kind "new") or not indexed at the cut ("transition")."""
+    verdict in [cut, end) for pages first judged in it (kind "new") or not indexed at the cut ("transition"); impr
+    (impressions()): a page not indexed at the cut with no verdict since and Search impressions is a "transition"
+    labelled indexed on the day Google would have looked again (_impr_look), when that day is in [cut, end)."""
+    cut, end = _ts(cut), (None if end is None else _ts(end))
     train, test = [], []
     for r in recs:
         h = hist.get(r["url"])
@@ -253,6 +283,9 @@ def forecast_split(recs, hist, cut, end=None):
             train.append((r, LABEL[before[-1][1]], before[-1][0]))
         if after and (not before or before[-1][1] != "indexed"):
             test.append((r, LABEL[after[-1][1]], after[-1][0], "transition" if before else "new"))
+        elif (impr and before and before[-1][1] != "indexed" and r["url"] in impr and h[-1] == before[-1]
+              and (at := _impr_look(before, impr[r["url"]], cut, end))):
+            test.append((r, 1.0, at, "transition"))
     return train, test
 
 
@@ -419,6 +452,7 @@ class _Data:
     """What daily() and temporal_platt() compute once per call: splits, link counts as of each cut, raw scores."""
     def __init__(self, db, lab, hist):
         self.db, self.lab, self.hist = db, lab, hist
+        self.impr = impressions(db)
         self._pairs, self._inl, self._split, self._raw, self._cal = None, {}, {}, {}, {}
 
     def inl(self, cut):
@@ -431,7 +465,7 @@ class _Data:
     def split(self, cut, end=None):
         key = (cut, end)
         if key not in self._split:
-            self._split[key] = forecast_split(self.lab, self.hist, cut, end)
+            self._split[key] = forecast_split(self.lab, self.hist, cut, end, self.impr)
         return self._split[key]
 
     def raw(self, spec, cut, end=None):
@@ -697,7 +731,8 @@ def study(db, B=2000, out=print, cut=None):
     # 2. the forecast split
     hist = history(db)
     cut = cut or cut_date([hist[r["url"]][0][0] for r in lab_all if hist.get(r["url"])])
-    train, test = forecast_split(lab_all, hist, cut)
+    impr = impressions(db)
+    train, test = forecast_split(lab_all, hist, cut, impr=impr)
     pairs = _link_pairs(db)
     inl = inl_indexed_as_of(db, indexed_as_of(hist, cut), pairs)
     yte = np.array([row[1] for row in test])
@@ -733,7 +768,7 @@ def study(db, B=2000, out=print, cut=None):
 
     # 4. interactions chosen before looking at the test: forward selection on an inner forecast split ending at the cut
     inner_cut = (parse_ts(cut) - dt.timedelta(days=7)).date().isoformat()
-    itrain, itest = forecast_split(lab_all, hist, inner_cut, end=cut)
+    itrain, itest = forecast_split(lab_all, hist, inner_cut, end=cut, impr=impr)
     inl_in = inl_indexed_as_of(db, indexed_as_of(hist, inner_cut), pairs)
 
     def inner(inter):

@@ -123,6 +123,37 @@ class SplitTests(unittest.TestCase):
         self.assertEqual({r["url"]: (y, kind) for r, y, _, kind in test},
                          {"a": (1.0, "transition"), "c": (0.0, "transition"), "d": (1.0, "new")})
 
+    def test_search_impressions_stand_in_for_the_look_google_skipped(self):
+        # ST3: the engine never inspects a page with Search impressions again, so a page not indexed at the cut that
+        # got impressions has no later verdict: it counts as indexed on the day Google would have looked again.
+        recs = [rec(u, "s") for u in "fghijk"]
+        hist = {"f": [("2026-11-05T10:00:00+00:00", "discovered")],        # due 12 Nov (7 days): inside the window
+                "g": [("2026-11-01T10:00:00+00:00", "discovered")],        # due 8 Nov: before the cut, not a transition
+                "h": [("2026-11-05T10:00:00+00:00", "crawled")],           # due 19 Nov, but impressions read on 7 Dec
+                "i": [("2026-11-05T10:00:00+00:00", "discovered"), ("2026-11-13T10:00:00+00:00", "crawled")],
+                "j": [("2026-11-05T10:00:00+00:00", "discovered")],        # no impressions: nothing to go on
+                "k": [("2026-11-05T10:00:00+00:00", "indexed")]}           # indexed at the cut: never a test row
+        impr = {"f": "2026-11-20T08:00:00+00:00", "g": "2026-11-20T08:00:00+00:00", "h": "2026-12-07T08:00:00+00:00",
+                "i": "2026-11-20T08:00:00+00:00", "k": "2026-11-20T08:00:00+00:00"}
+        train, test = me.forecast_split(recs, hist, "2026-11-10", impr=impr)
+        self.assertEqual({r["url"]: (y, at, kind) for r, y, at, kind in test},
+                         {"f": (1.0, "2026-11-12T10:00:00+00:00", "transition"),
+                          "i": (0.0, "2026-11-13T10:00:00+00:00", "transition")})     # a later verdict decides
+        self.assertEqual(me.forecast_split(recs, hist, "2026-11-10", end="2026-11-12", impr=impr)[1], [],
+                         "a look due at the window's end is outside it")
+        self.assertEqual(len(train), 6)
+        self.assertEqual(me.forecast_split(recs, hist, "2026-11-10")[1], [t for t in test if t[0]["url"] == "i"])
+
+    def test_impressions_come_from_the_latest_search_read(self):
+        db = sqlite3.connect(":memory:")
+        db.row_factory = sqlite3.Row
+        db.executescript(store.SCHEMA)
+        db.executemany("INSERT INTO perf(url, site, gsc_recent_impr, gsc_at) VALUES(?,?,?,?)",
+                       [("a", "s", 3, "2026-11-20T08:00:00+00:00"), ("b", "s", 0, "2026-11-20T08:00:00+00:00"),
+                        ("c", "s", 5, None)])
+        self.assertEqual(me.impressions(db), {"a": "2026-11-20T08:00:00+00:00"})
+        self.assertEqual(me.impressions(sqlite3.connect(":memory:")), {}, "an older database without the table")
+
     def test_links_count_only_sources_indexed_before_the_cut(self):
         hist = {"x": [("2026-11-01", "indexed")], "y": [("2026-11-01", "unknown"), ("2026-11-20", "indexed")]}
         self.assertEqual(me.indexed_as_of(hist, "2026-11-10"), {"x"})
@@ -292,6 +323,19 @@ class DailyTests(unittest.TestCase):
         self.assertEqual((cand["agepost-v1"]["cut"], cand["agepost-v1"]["n"]), ("2026-11-25", later))
         week = db.execute("SELECT COUNT(*) FROM gsc_history WHERE inspected_at >= '2026-11-22'").fetchone()[0]
         self.assertEqual(ev["live"]["n"], week)
+
+    def test_the_daily_check_counts_pages_google_stopped_looking_at_for_their_impressions(self):
+        db, lab = portfolio()
+        base = me.daily(db, lab, "base-v1", SPECS, now=at(29), B=100)["live"]
+        db, lab = portfolio()
+        quiet = [r["url"] for r in db.execute(
+            "SELECT url FROM gsc_history WHERE coverage LIKE 'Crawled%' AND inspected_at >= '2026-11-08' "
+            "AND inspected_at < '2026-11-15' ORDER BY url LIMIT 5")]                  # due again 22-29 Nov
+        db.executemany("INSERT INTO perf(url, site, gsc_recent_impr, gsc_at) VALUES(?, 's', 4, ?)",
+                       [(u, at(28).isoformat()) for u in quiet])
+        live = me.daily(db, lab, "base-v1", SPECS, now=at(29), B=100)["live"]
+        self.assertEqual(len(quiet), 5)
+        self.assertEqual((live["n"], live["indexed"]), (base["n"] + 5, base["indexed"] + 5))
 
     def test_runs_once_per_utc_day(self):
         db, lab = portfolio()
