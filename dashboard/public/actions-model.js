@@ -463,8 +463,9 @@
     card.freshness = worstFreshness(card.evidence, ctx.now);
     card.gate = gate(card, ctx);
     card.money = card.money && revenueOk(ctx, card.site) ? card.money : null;
-    // An urgent card is never hidden: a snooze or dismissal waits until it is no longer urgent.
-    const st = card.tier === 0 ? null : ctx.actionState.get(card.key);
+    // An urgent card is never hidden: a snooze or dismissal waits until it is no longer urgent. An approval-queue card is
+    // never hidden either: its rows are decided only through the queue's own buttons, whatever action_state holds.
+    const st = card.tier === 0 || card.queue ? null : ctx.actionState.get(card.key);
     card.hidden = null;
     if (card.tier > 0 && !card.queue && card.url && ctx.ignored.has(card.url)) card.hidden = { status: "dismissed", via: "url", at: null, until: null };
     else if (st && st.status === "dismissed") card.hidden = { status: "dismissed", via: "action", at: st.updated_at || null, until: null };

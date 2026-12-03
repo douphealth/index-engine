@@ -251,6 +251,23 @@ test("dismiss and snooze: hidden under 'Reverted & closed' until 'until' passes;
   assert.equal(M.build(summary, state, NOW30).byKey.get(page.key).hidden.via, "url");
 });
 
+test("WD4: a dismissed or snoozed action_state row never hides an approval-queue card", () => {
+  const { summary, state } = world();
+  // The review's example: an engine decision whose id equals a group key (producer 'link', id 'link:<site>:auto').
+  const keys = ["prune:frenchyfab.com", "cleanup:mysticaldigits.com", "link:frenchyfab.com:auto", "link:frenchyfab.com:applied"];
+  const before = M.build(summary, state, NOW30);
+  const segments = keys.map((k) => before.byKey.get(k).segment);
+  assert.deepEqual(segments, ["proposed", "proposed", "approved", "applied"]);
+  state.action_state = keys.map((key, i) => ({ key, site: key.split(":")[1], status: i % 2 ? "snoozed" : "dismissed",
+    until: i % 2 ? iso(NOW30 + 3 * DAY) : null, updated_at: iso(NOW30 - H) }));
+  const m = M.build(summary, state, NOW30);
+  for (const [i, k] of keys.entries()) {
+    const c = m.byKey.get(k);
+    assert.deepEqual([c.segment, c.hidden], [segments[i], null], k);
+    assert.ok(!c.controls.some((x) => x.id === "restore"), `${k}: nothing to restore`);
+  }
+});
+
 test("windowRange: the drawn slice covers the viewport plus the overscan, at both ends", () => {
   const offsets = M.offsetsOf([], 100, 100);
   assert.equal(offsets[100], 10000);
