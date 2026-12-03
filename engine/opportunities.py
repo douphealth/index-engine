@@ -6,7 +6,9 @@ Five kinds, all from the engines' own query data (engine/queries.py), never from
                 click-through at position 3 would bring, minus what the page already gets.
   low_ctr       the page already ranks in the top ~5 but is clicked far less than the site's usual click-through at that
                 position, and the shortfall is too large to be chance (binomial test). The search snippet (title, meta
-                description) is the usual cause.
+                description) is the usual cause. One search rarely has the data for that test, so a page's searches at
+                position 10 or better are also judged together (page_ctr, scope 'page'), and an engine whose searches
+                on the site brought under 20 clicks is reported as not enough data to judge (totals ctr_insufficient).
   split         two or more of the site's own pages share one search's impressions, none of them in the top 3. Engines
                 rotating between near-equal pages is a common reason none ranks well.
   engine_gap    Bing shows the page in its top 8 for a search, while Google has not indexed the page, or has it indexed
@@ -17,6 +19,8 @@ Five kinds, all from the engines' own query data (engine/queries.py), never from
                 (under MIN_IMPR impressions) but with real demand together. On 26 Nov 2026, 58% of all impressions in the
                 portfolio (23,895 of 41,273) were in page/search pairs below that threshold, which the other kinds never
                 look at. The searches are grouped by the topic words they share; the gain is the sum over the group.
+Topics across a site's pages and engines (split_topic, fan_out, topic_gap) come from engine/keywords.py and carry no
+click estimate.
 Click-through by position is learned per site and engine from its own data, shrunk toward the portfolio's (so a site with
 little data borrows strength), and forced to never rise as the position gets worse. Estimates are per 4 weeks.
 """
@@ -36,6 +40,9 @@ MIN_IMPR_CTR = 80           # ... before a low click-through is judged
 MIN_GAIN = 1.0              # estimated clicks per 4 weeks worth listing
 CTR_SHORTFALL = 0.5         # low_ctr: clicked at less than half the usual rate for its position
 P_CHANCE = 0.02             # ... and less than a 2% chance of doing that by luck
+CTR_PAGE_MAX_POS = 10       # page-level low_ctr: the page's searches at position 10 or better, together ...
+CTR_PAGE_MIN_EXPECTED = 3   # ... expected to bring at least this many clicks (fewer: no test has the power to judge)
+CTR_MIN_SITE_CLICKS = 20    # an engine's searches on a site with fewer clicks than this cannot show a click-through problem
 SPLIT_SHARE = 0.25          # split: every page counted holds at least a quarter of the search's impressions
 SPLIT_MIN_IMPR = 50
 TOP_ITEMS = 60
@@ -107,6 +114,18 @@ def ctr_curve(rows, prior=None, k=PRIOR_IMPR):
 
 def at(curve, pos):
     return curve[_bucket(pos) - 1]
+
+
+def p_pois_at_most(k, lam):
+    """P(X <= k) for X ~ Poisson(lam), exact, summed in log space. For clicks that are a sum of independent searches,
+    each with its own click-through, the count is Poisson-binomial; its lower tail is never above the Poisson one with
+    the same mean (Hoeffding 1956), so a page this test flags would be flagged by the exact test too."""
+    if k < 0:
+        return 0.0
+    if lam <= 0:
+        return 1.0
+    log_lam = math.log(lam)
+    return min(1.0, math.fsum(math.exp(j * log_lam - lam - math.lgamma(j + 1)) for j in range(int(k) + 1)))
 
 
 def p_at_most(k, n, p):
@@ -306,6 +325,53 @@ def long_tail(live, curves, brand):
     return sorted(out, key=lambda x: (-x["gain"], x["url"], x["query"]))
 
 
+def page_ctr(live, curves, brand):
+    """Page-level click-through: (low_ctr items with scope 'page', {src: pages testable}).
+
+    One search rarely has the impressions to judge its click-through (13 pairs portfolio-wide qualified for the pair
+    rule on 3 Dec 2026). A page's searches at position 10 or better together often do: the clicks expected from the
+    site's own click-through at each search's position (lam) against the clicks it got. A page is testable when lam >= 3,
+    and flagged when it got under half of that and the shortfall has less than a 2% chance (Poisson lower tail)."""
+    per = defaultdict(list)
+    for r in live:
+        if r["src"] in curves and r["impr"] and r["pos"] <= CTR_PAGE_MAX_POS and not _skip(r["query"], brand):
+            per[(r["src"], r["url"])].append(r)
+    items, testable = [], Counter()
+    for (src, url), rs in per.items():
+        curve = curves[src]
+        lam = sum(r["impr"] * at(curve, r["pos"]) for r in rs)
+        if lam < CTR_PAGE_MIN_EXPECTED:
+            continue
+        testable[src] += 1
+        obs = sum(r["clicks"] or 0 for r in rs)
+        if obs >= CTR_SHORTFALL * lam:
+            continue
+        chance = p_pois_at_most(obs, lam)
+        if chance >= P_CHANCE:
+            continue
+        rs.sort(key=lambda r: (-r["impr"], r["query"]))
+        lead, impr = rs[0], sum(r["impr"] for r in rs)
+        pos = sum(r["pos"] * r["impr"] for r in rs) / impr
+        gain = lam - obs
+        title = (lead["title"] or "").strip()
+        items.append({"kind": "low_ctr", "scope": "page", "src": src, "url": url, "title": lead["title"], "query": lead["query"],
+                      "pos": round(pos, 1), "impr": lead["impr"], "clicks": lead["clicks"], "ctr": round(lead["clicks"] / lead["impr"], 4),
+                      "expected_ctr": round(lam / impr, 4), "expected_clicks": round(lam, 1), "clicks_total": obs,
+                      "chance": round(chance, 5), "title_len": len(title), "description": _desc_state(lead["description"]),
+                      "gain": round(gain, 1), "impr_total": impr,
+                      "advice": (f"On {ENGINE[src]} this page shows at about position {pos:.0f} for {len(rs)} search"
+                                 f"{'' if len(rs) == 1 else 'es'} ({impr:,} times in 4 weeks) and was clicked {obs} time"
+                                 f"{'' if obs == 1 else 's'}, where your site's usual click-through at those positions would "
+                                 f"give about {lam:.0f}. A shortfall this large has less than a 2% chance of being luck. The "
+                                 f"search snippet is the likely problem: rewrite the title (now “{title[:90]}”, {len(title)} "
+                                 f"characters) and the meta description ({_desc_state(lead['description'])}) so they say plainly "
+                                 f"what the page gives these searchers. Estimated +{gain:.0f} clicks per 4 weeks."),
+                      "queries": [{"query": r["query"], "pos": round(r["pos"], 1), "impr": r["impr"], "clicks": r["clicks"],
+                                   "ctr": round(r["clicks"] / r["impr"], 4),
+                                   "gain": round(max(0.0, r["impr"] * at(curve, r["pos"]) - r["clicks"]), 1)} for r in rs[:8]]})
+    return items, testable
+
+
 def analyze(db, site, buckets, prior=None):
     """Opportunities for one site. buckets: {url: (bucket, flags)} from triage, so blocked or ignored pages are skipped."""
     prior = prior if prior is not None else portfolio_curves(db)
@@ -380,7 +446,13 @@ def analyze(db, site, buckets, prior=None):
                                      "well. Pick one main page for this search; make the others clearly about something else, or merge "
                                      "them into it after checking clicks on both engines.")})
     tails = long_tail(live, curves, brand)
-    pages = sorted(by_page([x for x in items if x["gain"] is not None]) + tails, key=lambda x: -x["gain"])
+    page_low, testable = page_ctr(live, curves, brand)
+    # One item per page for the searches the search-level rules already list: a page with a close_to_top or low_ctr item
+    # on that engine keeps it (it names the search). long_tail items are made of searches under MIN_IMPR only, which
+    # those rules never look at, so a page-level finding stands next to one.
+    listed = {(x["src"], x["url"]) for x in items if x["gain"] is not None}
+    page_low = [x for x in page_low if (x["src"], x["url"]) not in listed]
+    pages = sorted(by_page([x for x in items if x["gain"] is not None] + page_low) + tails, key=lambda x: -x["gain"])
     splits = sorted([x for x in items if x["kind"] == "split"], key=lambda x: -x["impr"])
     totals = {k: sum(1 for x in pages if x["kind"] == k) for k in ("close_to_top", "low_ctr", "long_tail")}
     totals["long_tail_searches"] = sum(x["searches"] for x in tails)
@@ -392,6 +464,12 @@ def analyze(db, site, buckets, prior=None):
     totals["searches"] = (sum(x.get("searches") or len(x["queries"]) for x in pages)
                           + sum(len(x["queries"]) for x in gaps[:GAP_ITEMS]))
     totals["gain"] = round(sum(x["gain"] for x in pages), 1)
+    # Whether the click data can judge click-through at all: pages with enough expected clicks, and the engines whose
+    # searches on this site brought too few clicks (on 3 Dec 2026 most Google-only sites had under 20 in 4 weeks).
+    totals["ctr_testable"] = {src: testable.get(src, 0) for src in ENGINE}
+    clicks = {src: sum(r["clicks"] or 0 for r in rows if r["src"] == src) for src in ENGINE if any(r["src"] == src for r in rows)}
+    totals["ctr_clicks"] = clicks
+    totals["ctr_insufficient"] = [src for src in ENGINE if src in clicks and clicks[src] < CTR_MIN_SITE_CLICKS]
     # Topics across pages and engines (engine/keywords.py): split_topic, fan_out and topic_gap carry no click estimate
     # (gain None), so they stay out of the pages list and totals["gain"].
     topics, clusters = [], []
@@ -408,10 +486,13 @@ def analyze(db, site, buckets, prior=None):
 
 def by_page(found):
     """One item per page and kind: the owner improves a page once, not once per wording of the same search. The page's
-    gain is the sum over its searches; its advice is built on the biggest one."""
+    gain is the sum over its searches; its advice is built on the biggest one. A page-level item (scope 'page') is kept
+    only for a page no search-level item of its kind lists already: that one names the search and stays as it was."""
     groups = defaultdict(list)
+    whole = [x for x in found if x.get("scope") == "page"]
     for x in found:
-        groups[(x["kind"], x["src"], x["url"])].append(x)
+        if x.get("scope") != "page":
+            groups[(x["kind"], x["src"], x["url"])].append(x)
     out = []
     for (kind, src, url), xs in groups.items():
         xs.sort(key=lambda x: -x["gain"])
@@ -423,6 +504,7 @@ def by_page(found):
                                                  "target_ctr", "title_len", "description", "missing")},
                     "gain": gain, "impr_total": sum(x["impr"] for x in xs), "advice": advice + more,
                     "queries": [{k: x[k] for k in ("query", "pos", "impr", "clicks", "ctr", "gain")} for x in xs[:8]]})
+    out.extend(x for x in whole if (x["kind"], x["src"], x["url"]) not in groups)
     return sorted(out, key=lambda x: -x["gain"])
 
 
