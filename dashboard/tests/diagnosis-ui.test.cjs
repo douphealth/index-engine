@@ -180,9 +180,8 @@ function harness() {
 return { NET, app, text, go, reload, settle, siteTable };`)(require, __dirname);
 }
 
-// The site's page and Pages both load the full table first, and app.js's loadSite (package F) then answers any part
-// from it ("the full table has every part"); the diagnosis part is the one part the full table does not carry
-// (shared contracts 3a). Until loadSite fetches it anyway, the evidence test is a todo: see notes/X.md.
+// The site's page and Pages both load the full table first; app.js's loadSite answers the other parts from it, but the
+// diagnosis part is the one part the full table does not carry (shared contracts 3a), so it is always fetched itself.
 const B = harness();
 vm.runInThisContext(pub("panels.js"), { filename: "panels.js" });
 vm.runInThisContext(pub("diagnosis-ui.js"), { filename: "diagnosis-ui.js" });
@@ -222,11 +221,17 @@ test("in the app: Pages leaves a confident exclusion out of the work list and sh
   assert.doesNotMatch(t, /Loading evidence/);
 });
 
-test("in the app: the opened page's evidence comes from the diagnosis part, fetched once",
-  { todo: "app.js loadSite answers the diagnosis part from the cached full table, which does not carry it (notes/X.md, Needs from other packages)" },
-  async () => {
-    const { t } = await openPages();
-    assert.match(t, /Our check, 2 Dec 2026: Live page: HTTP 200, noindex \(meta\), not in any sitemap/);
-    assert.match(t, /Oldest evidence: Google inspection, 5 days old\./);
-    assert.equal(B.NET.calls.filter((c) => c.url === `/api/data/site/${SITE}?part=diagnosis`).length, 1, "the part, fetched once");
-  });
+test("in the app: the opened page's evidence comes from the diagnosis part, fetched once", async () => {
+  const { t } = await openPages();
+  assert.match(t, /Our check, 2 Dec 2026: Live page: HTTP 200, noindex \(meta\), not in any sitemap/);
+  assert.match(t, /Oldest evidence: Google inspection, 5 days old\./);
+  assert.equal(B.NET.calls.filter((c) => c.url === `/api/data/site/${SITE}?part=diagnosis`).length, 1, "the part, fetched once");
+});
+
+test("in the app: the out-of-date answers tile filters Pages to Google's outdated verdicts", async () => {
+  await openPages();
+  await B.go(`#/pages?site=${SITE}&mode=all&focus=contradictions`);
+  const urls = B.app().querySelectorAll("article.qcard").map((a) => a.getAttribute("data-url"));
+  assert.deepEqual(urls, [FRESH], "only the page whose Google answer is older than what we see now");
+  assert.match(B.text(), /Showing: Out-of-date answers/);
+});

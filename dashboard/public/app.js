@@ -304,9 +304,10 @@ async function loadSite(site, part) {
   if (part) {
     // Parts come with table_at (the same engine version uploads both); without it, or when this version has none, the full table.
     const m = S.summary && (S.summary.sites || []).find((s) => s.site === site);
-    if (!m || !m.table_at || S.noParts[site] === want) return loadSite(site);
+    // The diagnosis evidence travels only as its own part (the full table leaves it out), so it never falls back to it.
+    if (!m || !m.table_at || S.noParts[site] === want) return part === "diagnosis" ? null : loadSite(site);
     const full = S.sites[site];
-    if (full && S.siteMeta[site] && S.siteMeta[site].checkedFor === want) return full;      // the full table has every part
+    if (full && part !== "diagnosis" && S.siteMeta[site] && S.siteMeta[site].checkedFor === want) return full;   // the full table has every other part
   }
   const key = part ? `${site}#${part}` : site;
   const meta = S.siteMeta[key] || {};
@@ -320,6 +321,8 @@ async function loadSite(site, part) {
   inflight[key] = (async () => {
     const r = await api.raw(path, { etag: have ? meta.etag : null });
     if (r.status === 304) { S.siteMeta[key] = { ...meta, checkedFor: want }; return have; }
+    // No diagnosis part means no page of the site needs one (it is uploaded only when it has rows): not a sign that parts are missing.
+    if (r.status === 404 && part === "diagnosis") { S.sites[key] = null; S.siteMeta[key] = { checkedFor: want }; return null; }
     if (r.status === 404 && part) { S.noParts[site] = want; return null; }
     if (r.status === 404) { S.sites[key] = null; S.siteMeta[key] = { checkedFor: want }; return null; }
     if (!r.ok) throw new Error((r.body && r.body.error) || `HTTP ${r.status}`);
@@ -328,7 +331,7 @@ async function loadSite(site, part) {
     return r.body;
   })().finally(() => { delete inflight[key]; });
   const got = await inflight[key];
-  if (got === null && part && S.noParts[site] === want) return loadSite(site);
+  if (got === null && part && part !== "diagnosis" && S.noParts[site] === want) return loadSite(site);
   return got;
 }
 /** "Data from 3 h ago": amber once the table is older than 36 hours. */
@@ -2584,7 +2587,8 @@ function pagesDefaultSite() {
 }
 const FOCUS = [["broken", "Broken", "Answer 4xx or 5xx, or fail to load: fix, redirect, or drop from the sitemap"],
   ["conflicts", "Conflicts", "Listed in a sitemap but blocked (noindex, redirect, canonical or broken)"],
-  ["decisions", "Your decision", "Content only you can judge: unverified claims, near-duplicates, Google picking another URL"]];
+  ["decisions", "Your decision", "Content only you can judge: unverified claims, near-duplicates, Google picking another URL"],
+  ["contradictions", "Out-of-date answers", "Google's last answer is older than what we see now: the engine re-checks these itself, no request needed"]];
 async function viewPages(params) {
   if (!S.summary) return noData();
   const W = await loadModel();
