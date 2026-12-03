@@ -37,9 +37,11 @@ class Verification(unittest.TestCase):
     def setUp(self):
         self.db = memory_db()
 
-    def inspect(self, url, at, verdict, coverage):
-        self.db.execute("INSERT OR REPLACE INTO gsc(url, inspected_at, verdict, coverage) VALUES(?,?,?,?)",
-                        (url, at, verdict, coverage))
+    def inspect(self, url, at, verdict, coverage, crawled=None):
+        """An inspection at `at` that reports Google's last crawl at `crawled` (by default an hour before it)."""
+        crawled = crawled or (dt.datetime.fromisoformat(at) - dt.timedelta(hours=1)).isoformat()
+        self.db.execute("INSERT OR REPLACE INTO gsc(url, inspected_at, verdict, coverage, last_crawl) VALUES(?,?,?,?,?)",
+                        (url, at, verdict, coverage, crawled))
 
     def test_a_link_inspected_before_it_went_in_has_no_inspection_after_it(self):
         target = f"https://{SITE}/t/"
@@ -48,11 +50,26 @@ class Verification(unittest.TestCase):
         self.inspect(target, day(-1), "NEUTRAL", "Crawled - currently not indexed")
         row = rows_by(actioncards.verification(self.db), "link")[0]
         self.assertEqual((row["id"], row["site"], row["url"], row["status"], row["live"]), ("a" * 16, SITE, target, "applied", 1))
-        self.assertIsNone(row["inspected_at"])
-        self.assertEqual(row["google"], "crawled")
+        self.assertEqual((row["inspected_at"], row["google"]), (None, None), "Google's verdict from before the change")
         self.inspect(target, day(3), "PASS", "Submitted and indexed")
         row = rows_by(actioncards.verification(self.db), "link")[0]
         self.assertEqual((row["inspected_at"], row["google"]), (day(3), "indexed"))
+
+    def test_an_inspection_after_the_change_that_reports_an_older_crawl_says_nothing_about_it(self):
+        """EC5: an inspection returns the state of Google's last crawl. A cleanup applied at 15:30 and inspected at
+        15:32, whose last crawl was months before, read as 'not indexed in a later inspection' (and a link as verified)."""
+        for cid, crawled in (("before", day(-150)), ("never", ""), ("none", None), ("after", day(1, 12))):
+            url = f"https://{SITE}/{cid}/"
+            self.db.execute("INSERT INTO cleanup_ops(id, site, url, status, applied_at, result) VALUES(?,?,?,?,?,?)",
+                            (cid, SITE, url, "applied", day(1), "gone from the live page"))
+            self.db.execute("INSERT INTO gsc(url, inspected_at, verdict, coverage, last_crawl) VALUES(?,?,?,?,?)",
+                            (url, day(2), "PASS", "Submitted and indexed", crawled))
+        self.db.execute("INSERT INTO owner_state(url, site, requested_at) VALUES(?,?,?)", (f"https://{SITE}/before/", SITE, day(1)))
+        rows = {r["id"]: (r["inspected_at"], r["google"]) for r in rows_by(actioncards.verification(self.db), "cleanup")}
+        self.assertEqual(rows, {"before": (None, None), "never": (None, None), "none": (None, None),
+                                "after": (day(2), "indexed")})
+        req = rows_by(actioncards.verification(self.db), "request")[0]
+        self.assertEqual((req["inspected_at"], req["google"]), (None, None), "a request is judged the same way")
 
     def test_cleanup_results_map_to_live_seen_unknown_and_not_yet(self):
         for cid, result in (("c1", "cut 2 sections; gone from the live page"),

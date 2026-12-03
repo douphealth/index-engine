@@ -80,23 +80,26 @@ _GOOGLE = """CASE WHEN COALESCE(g.verdict, '') = '' AND COALESCE(g.coverage, '')
                   WHEN g.coverage LIKE '%discovered%' THEN 'discovered'
                   WHEN g.coverage LIKE '%crawled%' THEN 'crawled'
                   ELSE 'other' END"""
-# Only an inspection after the change says anything about the change.
-_AFTER = "CASE WHEN julianday(g.inspected_at) > julianday({at}) THEN g.inspected_at END"
+# Only an inspection that reports a crawl after the change says anything about it: an inspection returns the state of
+# Google's last crawl, so one made after the change that reports an older crawl has not seen the change (on 3 Dec 2026,
+# 370 of 469 changes inspected since had no crawl since). Without one, inspected_at and google are both null.
+_SEEN = "julianday(g.inspected_at) > julianday({at}) AND julianday(g.last_crawl) > julianday({at})"
+_AFTER = "CASE WHEN " + _SEEN + " THEN g.inspected_at END, CASE WHEN " + _SEEN + " THEN " + _GOOGLE + " END"
 _RECENT = "julianday({at}) >= julianday('now', ?)"
 VERIFICATION_SQL = f"""
 SELECT 'link', l.id, l.site, l.target, l.applied_at, l.status,
-       CASE WHEN l.result LIKE '%visible to visitors%' THEN 1 ELSE 0 END, {_AFTER.format(at='l.applied_at')}, {_GOOGLE}
+       CASE WHEN l.result LIKE '%visible to visitors%' THEN 1 ELSE 0 END, {_AFTER.format(at='l.applied_at')}
   FROM link_ops l LEFT JOIN gsc g ON g.url = l.target WHERE {_RECENT.format(at='l.applied_at')}
 UNION ALL
 SELECT 'cleanup', c.id, c.site, c.url, c.applied_at, c.status,
        CASE WHEN c.result LIKE '%gone from the live page%' THEN 1 WHEN c.result LIKE '%could not be checked%' THEN NULL
-            ELSE 0 END, {_AFTER.format(at='c.applied_at')}, {_GOOGLE}
+            ELSE 0 END, {_AFTER.format(at='c.applied_at')}
   FROM cleanup_ops c LEFT JOIN gsc g ON g.url = c.url WHERE {_RECENT.format(at='c.applied_at')}
 UNION ALL
-SELECT 'prune', p.id, p.site, p.url, p.applied_at, p.status, p.verified, {_AFTER.format(at='p.applied_at')}, {_GOOGLE}
+SELECT 'prune', p.id, p.site, p.url, p.applied_at, p.status, p.verified, {_AFTER.format(at='p.applied_at')}
   FROM prune_ops p LEFT JOIN gsc g ON g.url = p.url WHERE {_RECENT.format(at='p.applied_at')}
 UNION ALL
-SELECT 'request', NULL, o.site, o.url, o.requested_at, 'requested', NULL, {_AFTER.format(at='o.requested_at')}, {_GOOGLE}
+SELECT 'request', NULL, o.site, o.url, o.requested_at, 'requested', NULL, {_AFTER.format(at='o.requested_at')}
   FROM owner_state o LEFT JOIN gsc g ON g.url = o.url
  WHERE o.requested_at IS NOT NULL AND {_RECENT.format(at='o.requested_at')}
 ORDER BY 5 DESC, 1, 4
@@ -106,7 +109,8 @@ LIMIT ?"""
 def verification(db, since_days=VERIFICATION_DAYS, cap=VERIFICATION_CAP):
     """summary.verification: {at, cols, rows} for the changes of the last since_days days, newest first, at most cap.
     live is 1 when the change was seen on the live page, 0 when not (yet), None when it could not be checked (and for
-    requests). inspected_at is set only when Google inspected the page after the change."""
+    requests). inspected_at and google (Google's verdict) are set only when an inspection after the change reports a
+    crawl after it: an inspection that reports an older crawl says nothing about the change."""
     window = f"-{int(since_days)} days"
     rows = db.execute(VERIFICATION_SQL, (window, window, window, window, int(cap))).fetchall()
     return {"at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "cols": list(VERIFICATION_COLS),
