@@ -12,7 +12,8 @@ Accepted files
   CSV, one row per amount, header case-insensitive:
       date            or  start, end      ISO dates (2026-11-30); a row covers start..end, at most 92 days
       site and/or url                     a site of the engine; a url must be a page the engine knows on that site
-      amount, currency                    a number (at most one million either way) and a three-letter ISO code
+      amount, currency                    a number (at most one million either way) and a three-letter ISO code; in
+                                          text a dot for decimals (1234.56 or 1,234.56), a decimal comma is refused
       source   (optional, default 'import')   where the figures come from: 'amazon', 'stripe', 'adsense', ...
       kind     (optional, default 'commission')   commission | sale | ad | refund
       orders   (optional)                 how many orders the amount is from (it gives the value its interval)
@@ -64,6 +65,7 @@ SUMMARY_ROWS = 20
 CURRENCY = re.compile(r"^[A-Z]{3}$")
 ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 SOURCE = re.compile(r"^[a-z0-9][a-z0-9 _.-]{0,39}$")
+NUMBER = re.compile(r"^[+-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)$")     # a dot for decimals, commas group thousands
 NEEDED = "date (or start and end), site or url, amount and currency"
 
 
@@ -131,11 +133,21 @@ def _day(n, value, what):
 
 
 def _number(n, value, what, integer=False):
-    s = str(value).strip().replace(",", "") if not isinstance(value, (int, float)) else value
-    try:
-        x = float(s)
-    except (TypeError, ValueError):
-        raise Rejected(f"Row {n}: the {what} is not a number") from None
+    """A JSON number as it is; text only as 1234.56 or 1,234.56. A decimal comma ('12,50', '1.234,56') is refused, never
+    guessed: read as a thousands separator it would make the amount 100 or 1000 times too large."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        x = float(value)
+    else:
+        s = str(value).strip()
+        try:
+            x = float(s)                        # 'nan' and 'inf' parse here and are refused as not finite below
+        except ValueError:
+            x = None
+        if x is None or math.isfinite(x):
+            if not NUMBER.match(s):
+                raise Rejected(f"Row {n}: the {what} is not a number written like 1234.56 or 1,234.56 (use a dot for "
+                               "decimals)")
+            x = float(s.replace(",", ""))
     if not math.isfinite(x):
         raise Rejected(f"Row {n}: the {what} is not a finite number")
     if integer and (x < 0 or x != int(x)):

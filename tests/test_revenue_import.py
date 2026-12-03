@@ -191,6 +191,29 @@ class Imports(Base):
         res = self.imp("date,amount,currency\n2026-11-02,5,USD\n")
         self.assert_rejected(res, "needs the columns")
 
+    def test_a_decimal_comma_is_rejected_and_thousands_groups_are_read(self):
+        for amount in ('"12,50"', '"1.234,56"', '"1 234.56"', '"12,5"', '"9,87"', '"9,8765.4"'):
+            with self.subTest(amount=amount):
+                res = self.imp(HEADER + f"2026-11-01,https://{G}/post-1/,{amount},USD,amazon,commission,1\n")
+                self.assert_rejected(res, "Row 2", "dot for decimals")
+                self.assertNotIn(amount.strip('"'), res["error"], "the error never repeats an amount")
+        res = self.imp(json.dumps({"currency": "EUR", "rows": [{"date": "2026-11-01", "site": M, "amount": "7,5"}]}),
+                       name="x.json")
+        self.assert_rejected(res, "Row 1", "dot for decimals")
+        res = self.imp(f"date,site,amount,currency,orders\n2026-11-01,{G},\"1,234.56\",USD,\"1,200\"\n"
+                       f"2026-11-02,{G},12.50,USD,3\n2026-11-03,{G},-0.5,USD,\n", name="ok.csv")
+        self.assertEqual(res["status"], "rejected", "a negative commission without returns is still refused")
+        res = self.imp(f"date,site,amount,currency,orders\n2026-11-01,{G},\"1,234.56\",USD,\"1,200\"\n"
+                       f"2026-11-02,{G},12.50,USD,3\n2026-11-03,{G},\"12,345,678\",USD,\n", name="ok.csv")
+        self.assertIn("above one million", res["error"])
+        res = self.imp(f"date,site,amount,currency,orders\n2026-11-01,{G},\"1,234.56\",USD,\"1,200\"\n"
+                       f"2026-11-02,{G},12.50,USD,3\n2026-11-03,{G},+4,USD,\n", name="ok.csv")
+        self.assertEqual(res["status"], "imported", res)
+        self.assertEqual(sorted((r["amount"], r["orders"]) for r in self.rows()), [(4.0, None), (12.5, 3), (1234.56, 1200)])
+        res = self.imp(f"date,site,amount,currency,orders\n2026-11-04,{G},5,USD,\"1,5\"\n", name="o.csv")
+        self.assertEqual(res["status"], "rejected")
+        self.assertIn("orders", res["error"])
+
     def test_a_refund_and_a_commission_with_returns_may_be_negative(self):
         res = self.imp("date,site,amount,currency,kind,returns\n"
                        f"2026-11-02,{G},-5,USD,refund,\n2026-11-03,{G},-2,USD,commission,1\n")
