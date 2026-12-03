@@ -455,13 +455,26 @@ def extract(html, page_url, keep_terms=False):
 
 
 def digest(feats, terms):
-    blob = json.dumps(feats, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    # surrogatepass: a lone surrogate (half of an escaped pair in a page's JSON-LD) cannot be encoded as UTF-8 (EC9)
+    blob = json.dumps(feats, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8", "surrogatepass")
     return hashlib.blake2b(VERSION.encode("utf-8") + blob + (terms or b""), digest_size=12).hexdigest()
+
+
+def scrub(feats):
+    """feats with every lone surrogate replaced by '?': json.loads accepts an escaped half pair ("\\ud83d") from a
+    page's JSON-LD, which cannot be stored as UTF-8, so the page was never saved and never scored (EC9)."""
+    blob = json.dumps(feats, ensure_ascii=False)
+    try:
+        blob.encode("utf-8")
+    except UnicodeEncodeError:
+        return json.loads(blob.encode("utf-8", "replace").decode("utf-8"))
+    return feats
 
 
 def save(db, url, feats, terms):
     """Store one page's features. An unchanged page (same digest and version) only gets a new extracted_at, so
     changed_at says when the page's answer-readiness evidence last changed. Returns True when the row was rewritten."""
+    feats = scrub(feats)
     d, now = digest(feats, terms), now_iso()
     row = db.execute("SELECT version, digest FROM aeo_pages WHERE url=?", (url,)).fetchone()
     if row and row[0] == VERSION and row[1] == d:

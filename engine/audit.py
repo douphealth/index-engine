@@ -10,6 +10,7 @@ import datetime as dt
 import hashlib
 import json
 import re
+import threading
 import time
 from collections import defaultdict, deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -278,6 +279,23 @@ def _fetch(url):
         return r, body, retried, t0
 
 
+_AEO_LOGGED = set()             # (site, UTC day) whose failed feature extraction was logged
+_AEO_LOCK = threading.Lock()
+
+
+def _aeo_failed(url, e):
+    """Log a page whose answer-readiness evidence could not be read, once per site and day: the page is audited as
+    usual and only counts as without features, so a systematic fault shows here rather than nowhere (EC9)."""
+    site = (urlsplit(url).hostname or "").removeprefix("www.")
+    key = (site, dt.datetime.now(dt.timezone.utc).date())
+    with _AEO_LOCK:
+        if key in _AEO_LOGGED:
+            return
+        _AEO_LOGGED.add(key)
+    log(f"[aeo] {site}: answer-readiness evidence not read from {url} ({type(e).__name__}: {str(e)[:120]}); "
+        "the page is audited as usual; further failures on this site today are not logged")
+
+
 def fetch_page(url, rp, keep_terms=False):
     rec = {"url": url, "checked_at": now_iso(), "status": None, "final_url": None, "hops": 0, "ctype": "",
            "ms": None, "noindex": 0, "noindex_src": None, "canonical": None, "canonical_state": None,
@@ -349,8 +367,9 @@ def fetch_page(url, rp, keep_terms=False):
         # AI answer readiness evidence from the same HTML (engine/aeo.py); stored apart from audits by save()
         try:
             rec["aeo"] = aeo.extract(html, r.url, keep_terms)
-        except Exception:
+        except Exception as e:                  # never at the cost of the audit: the page just has no features
             rec["aeo"] = None
+            _aeo_failed(r.url, e)
 
     links, site_host = {}, urlsplit(r.url).netloc
     for href, in_content in p.links:

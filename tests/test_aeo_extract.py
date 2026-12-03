@@ -2,6 +2,7 @@
 
 The audit already downloads every page every 7 days; aeo.extract reads the same HTML (no new request) and aeo.save keeps
 the result in aeo_pages, rewriting a row only when the evidence changed."""
+import json
 import sqlite3
 import unittest
 import zlib
@@ -185,6 +186,35 @@ class StoredFeatures(unittest.TestCase):
         audit.save(self.db, rec, None)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM audits").fetchone()[0], 1)
         self.assertIsNone(self.row())
+
+    def test_a_failed_extraction_is_logged_once_per_site_and_day(self):
+        """EC9: the failure was swallowed without a trace, so a systematic extraction fault would only have shown as
+        pages without features."""
+        audit._AEO_LOGGED.clear()
+        self.addCleanup(audit._AEO_LOGGED.clear)
+        logged = []
+        for url in (URL, "https://www.site.example/other/", "https://other.example/a/"):
+            resp = FakeResp(200, ARTICLE.encode("utf-8"))
+            resp.url = url
+            with patch.object(audit, "get", return_value=resp), patch.object(aeo, "extract", side_effect=ValueError("boom")),                     patch.object(audit, "log", side_effect=logged.append):
+                self.assertIsNone(audit.fetch_page(url, Rp())["aeo"])
+        self.assertEqual(len(logged), 2, logged)
+        self.assertTrue(logged[0].startswith(f"[aeo] site.example: answer-readiness evidence not read from {URL} "
+                                             "(ValueError: boom)"), logged[0])
+        self.assertTrue(logged[1].startswith("[aeo] other.example:"), logged[1])
+
+    def test_a_lone_surrogate_in_structured_data_does_not_cost_the_page_its_features(self):
+        """EC9: an escaped half pair in JSON-LD ("Jo \ud83d") passed extract, then digest() raised UnicodeEncodeError in
+        save, so the page was never stored or scored."""
+        html = ('<html><head><script type="application/ld+json">{"@type": "Article", "author": {"@type": "Person", '
+                '"name": "Jo \ud83d"}}</script></head><body><article><p>' + "word " * 60 + "</p></article></body></html>")
+        feats, terms = aeo.extract(html, URL)
+        aeo.digest(feats, terms)                                    # no UnicodeEncodeError
+        self.db.execute("INSERT INTO urls(url, site) VALUES(?, 'site.example')", (URL,))
+        self.assertTrue(aeo.save(self.db, URL, feats, terms))
+        stored = memo._unpack(self.row()["data"])
+        self.assertIn("Jo ?", json.dumps(stored, ensure_ascii=False))
+        self.assertFalse(aeo.save(self.db, URL, feats, terms), "the same page again is unchanged")
 
     def test_non_html_and_failed_pages_carry_no_features(self):
         resp = FakeResp(200, b"%PDF-1.4", {"Content-Type": "application/pdf"})
