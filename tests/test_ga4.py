@@ -384,6 +384,19 @@ class Doctor(Base):
         self.assertEqual(rows[P]["ga4"], "unverified")
         self.assertTrue(rows[P]["fix"]["ga4"])
 
+    def test_the_printed_report_has_a_heading_for_every_column(self):
+        import contextlib
+        import io
+        row = {"site": G, **{c: f"v-{c}" for c in doctor.SITE_COLUMNS}, "fix": {}}
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            doctor.print_report({"sources": {}, "sites": [row], "took_s": None})
+        lines = buf.getvalue().splitlines()
+        head = next(i for i, line in enumerate(lines) if line.startswith("site |"))
+        self.assertEqual(len(lines[head].split(" | ")), len(lines[head + 1].split(" | ")), lines)
+        self.assertEqual(lines[head].split(" | ")[-1], "Google Analytics")
+        self.assertEqual(lines[head + 1].split(" | ")[-1], "v-ga4")
+
 
 if __name__ == "__main__":
     unittest.main()
