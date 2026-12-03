@@ -994,6 +994,36 @@ test("dismiss and snooze go to /api/action, hide the card, and Restore brings it
   } finally { delete NET.override["POST /api/action"]; }
 });
 
+/** An engine decision about one page, as engine/actioncards.py writes it. */
+const pageDecision = (site, slug, extra = {}) => ({ id: `keywords:${site}:${slug}`, producer: "keywords", kind: "keyword", tier: 2, site,
+  url: `https://${site}/${slug}/`, title: `3 pages compete for ${slug}`, why: "Several pages answer the same search.",
+  evidence: [{ label: "Google search data", value: "3 pages", source: "gsc_search", at: iso(Date.now() - 86400e3), href: null }],
+  impact: null, revenue: null, effort_minutes: 20, risk: "low", reversible: true, execution: "manual", queue_ids: [], href: null, owner_only: false, ...extra });
+/** POST /api/action answered as functions/api/action.js does: the active rows after the write. */
+const actionServer = (body) => {
+  const until = body.action === "snooze" ? new Date(Date.now() + body.days * 86400e3).toISOString() : null;
+  const rest = (S.st.action_state || []).filter((a) => a.key !== body.key);
+  return json(200, { ok: true, action_state: body.action === "restore" ? rest : [...rest, { key: body.key, site: body.site, status: body.action === "snooze" ? "snoozed" : "dismissed", until, updated_at: new Date().toISOString() }] });
+};
+
+test("GR4: dismissing a decision about one page posts its key to /api/action and never ignores the page", async () => {
+  await reload((summary) => { summary.decisions_schema = 1; summary.decisions = [pageDecision("frenchyfab.com", "bulldog-food")]; });
+  NET.override["POST /api/action"] = actionServer;
+  try {
+    await go("#/actions?kind=keyword");
+    const key = "keywords:frenchyfab.com:bulldog-food";
+    const card = cardEl(key);
+    assert.ok(card, "the decision has its card");
+    assert.ok(!card.querySelectorAll("button").some((b) => /Ignore/.test(b.textContent)), "no page-level ignore on a decision card");
+    const urls = posts("/api/url").length, actions = posts("/api/action").length;
+    await button("Dismiss", card).click(); await settle();
+    assert.deepEqual(posts("/api/action").slice(actions).map((c) => c.body), [{ key, site: "frenchyfab.com", action: "dismiss" }]);
+    assert.equal(posts("/api/url").length, urls, "the page itself is left alone: its submissions go on");
+    assert.equal(cardEl(key), null, "gone from To decide");
+    assert.ok(!(S.st.url_state || []).some((u) => Number(u.ignored) === 1), "no page was ignored");
+  } finally { delete NET.override["POST /api/action"]; }
+});
+
 test("signature() moves with the verification upload and with action_state", async () => {
   await reload();
   const a = A.signature();

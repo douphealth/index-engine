@@ -192,17 +192,18 @@ const ActionsUI = (() => {
     }
     return r;
   }
+  /** Dismiss or snooze: the card's key only, through /api/action. It never ignores the page (which would stop its
+      submissions) and never touches a queue row. */
   async function hide(c, x, btn) {
     if (btn) btn.disabled = true;
-    try {
-      if (x.via === "url") await urlPost(c, "ignore"); else await actionPost(c, x.id, x.days || 7);
-    } catch (e) { if (btn) btn.disabled = false; toast(`Not saved: ${e.message}`, 7000); return; }
+    try { await actionPost(c, x.id, x.days || 7); }
+    catch (e) { if (btn) btn.disabled = false; toast(`Not saved: ${e.message}`, 7000); return; }
     const undo = async () => {
-      try { if (x.via === "url") await urlPost(c, "unignore"); else await actionPost(c, "restore"); render(); }
+      try { await actionPost(c, "restore"); render(); }
       catch (e) { toast(`Not saved: ${e.message}`, 7000); }
     };
     const msg = x.id === "snooze" ? `Snoozed for ${x.days || 7} days. It is under “Reverted & closed” until then.`
-      : x.via === "url" ? "Page ignored: it leaves this list and the Pages lists." : "Dismissed. It is under “Reverted & closed”.";
+      : "Dismissed. It is under “Reverted & closed”.";
     if (typeof TodayUI === "object") TodayUI.undoToast(msg, undo, 8000); else toast(msg);
     renderChrome();
     render();
@@ -211,7 +212,7 @@ const ActionsUI = (() => {
     if (btn) btn.disabled = true;
     try { if (x.via === "url") await urlPost(c, "unignore"); else await actionPost(c, "restore"); }
     catch (e) { if (btn) btn.disabled = false; toast(`Not saved: ${e.message}`, 7000); return; }
-    toast("Back in the list.");
+    toast(x.via === "url" ? "The page is no longer ignored: the engine checks and submits it again." : "Back in the list.");
     render();
   }
   function bulkQuestion(c, x) {

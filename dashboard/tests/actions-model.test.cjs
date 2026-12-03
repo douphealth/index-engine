@@ -244,11 +244,16 @@ test("dismiss and snooze: hidden under 'Reverted & closed' until 'until' passes;
   assert.ok(!urgent.controls.some((x) => ["dismiss", "snooze"].includes(x.id)), "urgent cards offer no dismiss");
   const open = m.byKey.get("opps:signalroom.store").controls.map((x) => x.id);
   assert.ok(open.includes("dismiss") && open.includes("snooze") && open.includes("evidence"));
-  // A decision about one page is dismissed by ignoring the page (/api/url), and that hides it.
+  // GR4: a decision about one page is dismissed by its key (/api/action), never by ignoring the page.
   const page = m.byKey.get("diagnose:frenchyfab.com:thin-page");
-  assert.equal(page.controls.find((x) => x.id === "dismiss").via, "url");
+  assert.deepEqual(page.controls.filter((x) => ["dismiss", "snooze"].includes(x.id)).map((x) => [x.id, x.label, x.via]),
+    [["snooze", "Snooze 7 days", "action"], ["dismiss", "Dismiss", "action"]]);
+  assert.ok(m.cards.every((c) => c.dismiss === null || c.dismiss === "action"), "no card is dismissed through the page");
+  // A page the owner ignored in Pages still hides its decision, and says that bringing it back un-ignores the page.
   state.url_state = [{ url: page.url, site: "frenchyfab.com", ignored: 1 }];
-  assert.equal(M.build(summary, state, NOW30).byKey.get(page.key).hidden.via, "url");
+  const ignored = M.build(summary, state, NOW30).byKey.get(page.key);
+  assert.equal(ignored.hidden.via, "url");
+  assert.deepEqual(ignored.controls.filter((x) => x.id === "restore").map((x) => [x.label, x.via]), [["Stop ignoring the page", "url"]]);
 });
 
 test("WD4: a dismissed or snoozed action_state row never hides an approval-queue card", () => {

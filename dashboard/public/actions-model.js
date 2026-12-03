@@ -305,11 +305,12 @@
     }
     if (card.href && !(card.cta && card.cta.href === card.href)) out.push({ id: "open", label: card.queue ? "Open the queue" : "Open", href: card.href });
     out.push({ id: "evidence", label: "Evidence" });
-    if (card.hidden) out.push({ id: "restore", label: "Restore", via: card.hidden.via });
+    // Dismiss and snooze act on the card's own key only (/api/action): never on the page (its submissions) or a queue.
+    // A card hidden because its page was ignored in Pages says so: bringing it back un-ignores that page.
+    if (card.hidden) out.push({ id: "restore", label: card.hidden.via === "url" ? "Stop ignoring the page" : "Restore", via: card.hidden.via });
     else if (card.dismiss) {
-      // A snooze always goes through /api/action; dismissing one page marks it ignored (/api/url), like the Pages view.
       out.push({ id: "snooze", label: "Snooze 7 days", via: "action", days: 7 });
-      out.push({ id: "dismiss", label: card.dismiss === "url" ? "Ignore this page" : "Dismiss", via: card.dismiss });
+      out.push({ id: "dismiss", label: "Dismiss", via: "action" });
     }
     return out;
   }
@@ -471,7 +472,7 @@
     else if (st && st.status === "dismissed") card.hidden = { status: "dismissed", via: "action", at: st.updated_at || null, until: null };
     else if (st && st.status === "snoozed" && toMs(st.until) > ctx.now) card.hidden = { status: "snoozed", via: "action", at: st.updated_at || null, until: st.until };
     card.dismiss = !card.queue && card.tier > 0 && KEY_RE.test(card.key) && (card.source === "decision" || DISMISSABLE.has(card.kind))
-      ? (card.url ? "url" : "action") : null;
+      ? "action" : null;
     card.segment = card.hidden ? "closed" : card.auto && card.status === "proposed" ? "approved" : SEGMENT[card.status] || "proposed";
     card.controls = controls(card);
     return card;
