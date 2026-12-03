@@ -301,6 +301,39 @@ class Folder(Base):
         self.assertEqual(statuses, ["imported", "rejected"], "a rejected file is recorded once")
         self.assertEqual(sum("rejected -" in line for line in self.logs), 1, "and logged once")
 
+    def test_a_malformed_file_is_rejected_and_the_next_files_still_import(self):
+        # An unclosed quote makes one cell longer than the csv module allows (131,072 characters).
+        (self.folder / "a-bad.csv").write_text(HEADER + '2026-11-01,"https://x/' + "y" * 140_000 + "\n", encoding="utf-8")
+        (self.folder / "b-good.csv").write_text(HEADER + f"2026-11-01,https://{G}/post-1/,10,USD,amazon,commission,1\n",
+                                                encoding="utf-8")
+        with patch.object(revenue, "REVENUE_DIR", self.folder):
+            res = revenue.import_folder(self.db)
+            again = revenue.import_folder(self.db)
+        self.assertEqual([(r["name"], r["status"]) for r in res], [("a-bad.csv", "rejected"), ("b-good.csv", "imported")])
+        self.assertIn("not a well-formed CSV", res[0]["error"])
+        self.assertEqual([r["status"] for r in again], ["rejected", "duplicate"])
+        self.assertEqual(len(self.rows()), 1)
+        self.assertEqual(sorted(s["status"] for s in revenue.summary(self.db)), ["imported", "rejected"])
+
+    def test_an_unexpected_error_in_one_file_is_recorded_and_the_others_import(self):
+        (self.folder / "a.csv").write_text(HEADER + f"2026-11-01,https://{G}/post-1/,10,USD,amazon,commission,1\n",
+                                           encoding="utf-8")
+        (self.folder / "b.csv").write_text(HEADER + f"2026-11-02,https://{G}/post-2/,11,USD,stripe,commission,1\n",
+                                           encoding="utf-8")
+        real = revenue.import_text
+
+        def flaky(db, name, text, origin="folder", today=None):
+            if name == "a.csv":
+                raise TypeError("boom")
+            return real(db, name, text, origin, today=today)
+        with patch.object(revenue, "REVENUE_DIR", self.folder), patch.object(revenue, "import_text", flaky):
+            res = revenue.import_folder(self.db)
+        self.assertEqual([(r["name"], r["status"]) for r in res], [("a.csv", "rejected"), ("b.csv", "imported")])
+        self.assertIn("could not read this file", res[0]["error"])
+        self.assertNotIn("boom", res[0]["error"])
+        self.assertEqual([r["source"] for r in self.rows()], ["stripe"])
+        self.assertTrue(any("a.csv" in line and "rejected" in line for line in self.logs))
+
     def test_logs_never_hold_an_amount(self):
         (self.folder / "x.csv").write_text(HEADER + f"2026-11-01,https://{G}/post-1/,4321.98,USD,amazon,commission,7\n"
                                                     f"2026-11-01,https://{G}/post-2/,1765000,USD,amazon,commission,7\n",

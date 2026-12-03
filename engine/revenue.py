@@ -77,20 +77,24 @@ class Rejected(Exception):
 
 def _csv_rows(text):
     reader = csv.reader(io.StringIO(text))
-    header = next(reader, None)
-    if not header or not any(c.strip() for c in header):
-        raise Rejected("The file is empty")
-    cols = [c.strip().lower() for c in header]
-    if len(set(c for c in cols if c)) != len([c for c in cols if c]):
-        raise Rejected("Row 1: a column name appears twice")
-    _need(set(cols))
-    out = []
-    for rec in reader:
-        if not any(c.strip() for c in rec):
-            continue
-        if len(out) >= MAX_ROWS:
-            raise Rejected(f"The file has more than {MAX_ROWS:,} rows")
-        out.append((reader.line_num, {c: v.strip() for c, v in zip(cols, rec) if c}))
+    try:
+        header = next(reader, None)
+        if not header or not any(c.strip() for c in header):
+            raise Rejected("The file is empty")
+        cols = [c.strip().lower() for c in header]
+        if len(set(c for c in cols if c)) != len([c for c in cols if c]):
+            raise Rejected("Row 1: a column name appears twice")
+        _need(set(cols))
+        out = []
+        for rec in reader:
+            if not any(c.strip() for c in rec):
+                continue
+            if len(out) >= MAX_ROWS:
+                raise Rejected(f"The file has more than {MAX_ROWS:,} rows")
+            out.append((reader.line_num, {c: v.strip() for c, v in zip(cols, rec) if c}))
+    except csv.Error:
+        raise Rejected(f"Row {reader.line_num}: the file is not a well-formed CSV (a quote mark that is not closed, a "
+                       "very long cell or a stray character); save it again as CSV UTF-8") from None
     return out
 
 
@@ -381,6 +385,15 @@ def import_folder(db, folder=None):
         except OSError as e:
             log(f"[revenue] {p.name}: could not be read ({type(e).__name__})")
             continue
+        except Exception as e:
+            # One file the engine cannot handle never stops the others; it is recorded as rejected, with a plain reason.
+            try:
+                rid = "file:" + hashlib.sha256(p.read_bytes()).hexdigest()
+            except OSError:
+                rid = "file:" + hashlib.sha256(f"{p.name}:error".encode()).hexdigest()
+            log(f"[revenue] {p.name}: unexpected {type(e).__name__} while importing")
+            res = _reject(db, p.name, rid, "folder", "The engine could not read this file; check that it is a plain CSV "
+                                                     "or JSON export of your revenue")
         out.append(res)
         if res["status"] == "imported":
             log(f"[revenue] {p.name}: imported {res['rows']} row(s) for {len(res['sites'])} site(s); "
