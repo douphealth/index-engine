@@ -132,6 +132,14 @@ test("revenue data: GA4 state per site, the last imports with status and rows, t
   assert.doesNotMatch(t, MONEY_MARK, "an import row shows no amount");
 });
 
+test("an import a newer file replaced whole reads so, in plain words", () => {
+  const P = load();
+  const imports = [{ id: "a", origin: "folder", name: "amazon-nov.csv", source: "amazon", rows: 30, rejected: 0, sites: ["example.com"],
+    day_start: "2026-11-01", day_end: "2026-11-30", status: "replaced", error: null, replaced: 0, imported_at: "2026-12-01T06:10:00Z" }];
+  const t = text(growth(P, { revenue: revenue({ imports }) }));
+  assert.match(t, /amazon-nov\.csv\s+Replaced by a newer file/);
+});
+
 test("a site's page: the value line in plain words", () => {
   const P = load();
   const line = (V) => text(P.render("site", { site: "example.com", s: {}, summary: { revenue: { sites: { "example.com": V } } }, h }));
@@ -141,6 +149,38 @@ test("a site's page: the value line in plain words", () => {
   assert.match(line({ state: "zero", sources: [{ source: "ga4" }] }), /none came from search visitors/);
   assert.match(line({ state: "too_little_traffic", why: "only 99 search clicks in 90 days" }), /only 99 search clicks/);
   assert.equal(text(P.render("site", { site: "other.com", s: {}, summary: { revenue: { sites: {} } }, h })), "");
+});
+
+test("revenue from files that cover part of the 90 days never reads as 90 days of revenue", () => {
+  const P = load();
+  const V = { state: "ok", currency: "EUR", per_click: 0.5, lo: 0.33, hi: 0.73, revenue: 150, clicks: 900,
+    window: { start: "2026-09-03", end: "2026-12-01", days: 90 }, sources: [{ source: "amazon", import_id: "i1" }], coverage: { amazon: 30 } };
+  const line = text(P.render("site", { site: "example.com", s: {}, summary: { revenue: { sites: { "example.com": V } } }, h }));
+  assert.match(line, /from your revenue files over the days the data covers \(revenue files: amazon 30 of 90 days\)\./);
+  assert.doesNotMatch(line, /over 90 days/);
+  const t = text(growth(P, { revenue: revenue({ sites: { "example.com": V } }) }));
+  assert.match(t, /€150 from search on the days your data covers \(revenue files: amazon 30 of 90 days\)/);
+  assert.doesNotMatch(t, /in 90 days/);
+  const whole = { ...V, coverage: { amazon: 90 } };
+  assert.match(text(growth(P, { revenue: revenue({ sites: { "example.com": whole } }) })), /€150 from search in 90 days/);
+});
+
+test("a known small amount never reads as zero", () => {
+  const P = load();
+  const value = { basis: "site_avg", per_click: 0.004, lo: 0.002, hi: 0.009, currency: "EUR", sources: [{ source: "import", import_id: 1 }] };
+  const usd = [item({ id: "s1", value, money: 0.45, money_lo: 0.1, money_hi: 0.45, currency: "EUR", list: "money" }),
+    item({ id: "s2", value, money: 4.1, money_lo: 0.3, money_hi: 12.4, currency: "EUR", list: "money", rank: 2 }),
+    item({ id: "s3", value, money: 0.004, money_lo: 0.001, money_hi: 0.008, currency: "EUR", list: "money", rank: 3 })];
+  const t = text(growth(P, { ranked: { money: { EUR: usd }, clicks: [], no_estimate: 0, listed: { clicks: 0, money: { EUR: 3 } }, method: METHOD } }));
+  assert.match(t, /€0\.10–€0\.45 \/ 4 wks/);
+  assert.match(t, /about €0\.45/);
+  assert.match(t, /€0\.30–€12\.40 \/ 4 wks/, "a range whose top is 10 or more keeps the cents of a bottom below 1");
+  assert.match(t, /€0\.001–€0\.008 \/ 4 wks/);
+  assert.match(t, /about €0\.004/);
+  assert.doesNotMatch(t, /€0(?![.\d])/, "no known amount shows as €0");
+  const line = text(P.render("site", { site: "example.com", s: {}, summary: { revenue: { sites: { "example.com": {
+    state: "ok", currency: "EUR", per_click: 0.004, lo: 0.0021, hi: 0.0093, window: { days: 90 }, sources: [{ source: "import", import_id: 1 }] } } } }, h }));
+  assert.match(line, /about €0\.004 per search click \(90% range €0\.0021 to €0\.0093\)/);
 });
 
 test("an item with money but a missing currency is never shown as money", () => {

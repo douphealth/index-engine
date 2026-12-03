@@ -30,6 +30,8 @@ CF_API = "https://api.cloudflare.com/client/v4"
 TASK = "Index Engine"
 FINE = ("ok", "login_ok", "not_applicable", "not_needed", "configured")    # every other status carries 'fix'
 SITE_COLUMNS = ("google", "bing", "indexnow", "wordpress", "cf_analytics", "cf_dns", "ga4")
+COLUMN_TITLES = {"google": "Google", "bing": "Bing", "indexnow": "IndexNow", "wordpress": "WordPress",
+                 "cf_analytics": "CF analytics", "cf_dns": "CF DNS", "ga4": "Google Analytics"}
 # WordPress sites whose REST API discovery cannot see yet (config.py: "WordPress (CyberPanel)"). A site whose meta
 # says wp, or that is in wp.SITE_DIRS, counts as WordPress as well.
 WORDPRESS_BY_CONFIG = {"outdoormisting.com"}
@@ -546,7 +548,7 @@ def print_report(report):
         print(f"{name}: {info['status']} - {info['detail']}")
         if info.get("fix"):
             print(f"    fix: {info['fix']}")
-    print("site | Google | Bing | IndexNow | WordPress | CF analytics | CF DNS")
+    print(" | ".join(["site"] + [COLUMN_TITLES.get(c, c) for c in SITE_COLUMNS]))     # one heading per column
     for row in report["sites"]:
         print(" | ".join([row["site"]] + [str(row.get(c)) for c in SITE_COLUMNS]))
         for col, text in (row.get("fix") or {}).items():

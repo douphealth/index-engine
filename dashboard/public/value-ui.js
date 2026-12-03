@@ -23,7 +23,7 @@
     ok: "Connected", no_property: "No property found", ambiguous: "More than one property", no_access: "No access",
     api_disabled: "Switched off", error: "Could not be read",
   };
-  const IMPORT_STATE = { imported: "Imported", duplicate: "Already imported", rejected: "Rejected" };
+  const IMPORT_STATE = { imported: "Imported", duplicate: "Already imported", rejected: "Rejected", replaced: "Replaced by a newer file" };
   const RISK = { high: "s-bad", medium: "s-warn", low: "s-ok" };
 
   const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
@@ -41,13 +41,26 @@
   const effort = (m) => { const n = num(m); return n === null ? null : n >= 60 ? `about ${Math.round(n / 6) / 10} h` : `about ${n} min`; };
   const reason = (why) => String(why || "no revenue data for this site").replace(/^no revenue data:\s*/i, "").replace(/\.$/, "");
   const ymd = (s) => (typeof s === "string" ? s.slice(0, 10) : "");
-  // The cents show below 10 (for a range, when its top is below 10, so both ends read alike).
-  function money(v, cur, top) {
-    const n = num(v), ref = num(top) === null ? n : num(top);
+  const days = (V) => (V.window || {}).days || 90;
+  // Imported revenue counts over the days its files cover: say so when that is less than the whole window.
+  const covered = (V) => {
+    const parts = Object.entries((V && V.coverage) || {}).filter(([, d]) => num(d) !== null && d < days(V));
+    return parts.length ? `revenue files: ${parts.map(([s, d]) => `${s} ${d} of ${days(V)} days`).join(", ")}` : "";
+  };
+  // A known amount never reads as 0: the cents show below 10 and for any amount under 0.50, and an amount under one
+  // cent (a value per click) gets the digits it needs. The ends of a range share one format (pass the other end).
+  function digits(...vals) {
+    const ns = vals.map(num).filter((n) => n !== null).map(Math.abs);
+    const top = Math.max(0, ...ns), least = Math.min(Infinity, ...ns.filter((n) => n > 0));
+    const d = least < 0.005 ? Math.min(6, Math.ceil(-Math.log10(least)) + 1) : top < 10 || least < 0.5 ? 2 : 0;
+    return [Math.min(d, 2), d];
+  }
+  function money(v, cur, other) {
+    const n = num(v);
     if (n === null || typeof cur !== "string" || !/^[A-Z]{3}$/.test(cur)) return null;
     try {
-      const d = Math.abs(ref) < 10 ? 2 : 0;
-      return new Intl.NumberFormat(undefined, { style: "currency", currency: cur, minimumFractionDigits: d, maximumFractionDigits: d }).format(n);
+      const [min, max] = digits(n, other);
+      return new Intl.NumberFormat(undefined, { style: "currency", currency: cur, minimumFractionDigits: min, maximumFractionDigits: max }).format(n);
     } catch { return null; }
   }
   const sourceChips = (value) => {
@@ -74,7 +87,7 @@
       h("span", { class: "muted tiny", text: `  about +${clicks(x.gain)}` }));
     let worth = null;
     if (x.money !== null && x.money !== undefined) {
-      const lo = money(x.money_lo, x.currency, x.money_hi), hi = money(x.money_hi, x.currency), mid = money(x.money, x.currency);
+      const lo = money(x.money_lo, x.currency, x.money_hi), hi = money(x.money_hi, x.currency, x.money_lo), mid = money(x.money, x.currency);
       if (mid) {
         worth = h("div", { class: "small" }, h("b", { text: lo && hi ? `${lo}–${hi} / 4 wks` : `${mid} / 4 wks` }),
           h("span", { class: "muted tiny", text: `  about ${mid}` }),
@@ -132,7 +145,7 @@
     const ga4 = rev.ga4 || {}, values = rev.sites || {};
     const sites = [...new Set([...Object.keys(ga4), ...Object.keys(values)])].sort();
     const tracked = (g) => (g.revenue_tracked === true ? "records revenue" : g.revenue_tracked === false ? "no revenue recorded" : "not checked yet");
-    const total = (v) => (v && v.state === "ok" && money(v.revenue, v.currency) ? `${money(v.revenue, v.currency)} from search in ${(v.window || {}).days || 90} days` : null);
+    const total = (v) => (v && v.state === "ok" && money(v.revenue, v.currency) ? `${money(v.revenue, v.currency)} from search ${covered(v) ? `on the days your data covers (${covered(v)})` : `in ${days(v)} days`}` : null);
     const rows = sites.map((s) => {
       const g = ga4[s] || {}, v = values[s] || {};
       return h("tr", {},
@@ -166,9 +179,10 @@
     const { h } = ctx;
     let text;
     if (V.state === "ok" && money(V.per_click, V.currency)) {
-      const lo = money(V.lo, V.currency, V.hi), hi = money(V.hi, V.currency);
+      const lo = money(V.lo, V.currency, V.hi), hi = money(V.hi, V.currency, V.lo);
       text = `Revenue: about ${money(V.per_click, V.currency)} per search click` + (lo && hi ? ` (90% range ${lo} to ${hi})` : "") +
-        `, from ${(V.sources || []).some((s) => s && s.source === "ga4") ? "Google Analytics" : "your revenue files"} over ${(V.window || {}).days || 90} days.`;
+        `, from ${(V.sources || []).some((s) => s && s.source === "ga4") ? "Google Analytics" : "your revenue files"} ` +
+        (covered(V) ? `over the days the data covers (${covered(V)}).` : `over ${days(V)} days.`);
     } else if (V.state === "zero") {
       text = "Revenue: tracked, and none came from search visitors in the last 90 days.";
     } else if (V.state === "too_little_traffic") {

@@ -18,10 +18,13 @@ resolve(db, client, sites)   at most weekly per site. The properties the service
                                api_disabled  the API is switched off in the service account's Cloud project (403
                                              SERVICE_DISABLED); the owner enables it
                                error         anything else (the HTTP status and Google's reason code are kept)
-pull(db, client, sites)      full runs only. One report per mapped site: landingPage x sessionDefaultChannelGroup over the
-                             90 days ending today-2, collapsed to channel 'organic' (Organic Search) and 'all'. A landing
-                             page maps to the engine's URL (trailing slash and www. variants); '(not set)' and pages the
-                             engine does not know are summed under url '' so the site totals stay exact. A site's rows in
+pull(db, client, sites)      full runs only. One report per mapped property: hostName x landingPage x
+                             sessionDefaultChannelGroup over the 90 days ending today-2, collapsed to channel 'organic'
+                             (Organic Search) and 'all'. A row belongs to the site whose host it is on: never to another
+                             site of the engine, and a host no site has ('(not set)', a translation proxy) counts only in a
+                             property that collects one site (a shared property cannot place it, so it counts nowhere).
+                             A landing page maps to the engine's URL (trailing slash and www. variants); '(not set)' and
+                             pages the engine does not know are summed under url '' so the site totals stay exact. Rows in
                              ga4_pages are replaced only after a complete read. Weekly, a 365-day total says whether the
                              property records revenue at all (revenue_tracked): 0 there means 'not tracked', never zero.
 
@@ -48,12 +51,19 @@ TRACKED_WINDOW_DAYS = 365
 REPORT_LIMIT = 100_000
 MAX_PAGES = 5                   # report pages per site (500,000 rows); more is not a landing-page report any more
 WORKERS = 4                     # sites read at once (one report each takes 2-6 s; GA4 allows 10 at once per property)
-DIMENSIONS = ("landingPage", "sessionDefaultChannelGroup")
+BUDGET_S = 600                  # resolve + pull together, per client (one per run): a slow API never holds the daily run
+TIMEOUT = (15, 60)              # connect, read (seconds) of every call
+ATTEMPTS = 2                    # a call is tried again once on a dropped connection, a timeout or a 5xx
+DIMENSIONS = ("hostName", "landingPage", "sessionDefaultChannelGroup")
 METRICS = ("sessions", "keyEvents", "transactions", "purchaseRevenue", "totalRevenue")
 ORGANIC = "Organic Search"
 STATES = ("ok", "no_property", "ambiguous", "no_access", "api_disabled", "error")
 PROPERTY = re.compile(r"^properties/\d{1,20}$")
 DISABLED_REASONS = ("SERVICE_DISABLED", "accessNotConfigured")
+
+
+class OutOfTime(Exception):
+    """The run's time for Google Analytics (BUDGET_S) is used up: what was not read keeps its last state and data."""
 
 
 class GA4Error(Exception):
@@ -94,14 +104,17 @@ def _error(r, api):
 
 class GA4Client:
     """Read-only Google Analytics client with the GSCClient credential pattern (google.py): one set of credentials
-    shared by every thread and renewed by one thread at a time, an AuthorizedSession per thread, reads retried on a
-    dropped connection, a timeout or a 5xx (util.retrying / util.is_transient)."""
+    shared by every thread and renewed by one thread at a time, an AuthorizedSession per thread, reads retried once on
+    a dropped connection, a timeout or a 5xx (util.retrying / util.is_transient). Every call waits at most 15 s to
+    connect and 60 s for an answer, and all calls of one client (one per run: resolve and pull) share BUDGET_S; past it
+    a call raises OutOfTime instead of going out."""
 
-    def __init__(self, sa):
+    def __init__(self, sa, budget_s=BUDGET_S):
         self.sa = sa
         self._session = None                  # a fixed session for every thread (the tests' stand-in Google)
         self._tls = threading.local()
         self._creds, self._creds_lock = None, threading.Lock()
+        self.budget_s, self._t0 = budget_s, None      # the clock starts at the first call
 
     def _credentials(self):
         with self._creds_lock:
@@ -130,8 +143,20 @@ class GA4Client:
             s = self._tls.s = AuthorizedSession(self._credentials())
         return s
 
+    def _left(self):
+        now = time.monotonic()
+        if self._t0 is None:
+            self._t0 = now
+        left = self.budget_s - (now - self._t0)
+        if left <= 0:
+            raise OutOfTime()
+        return left
+
     def _call(self, method, url, what, api, **kw):
-        r = retrying(lambda: self._s().request(method, url, **kw), retry_on=is_transient, what=f"[ga4] {what}")
+        def once():
+            left = self._left()                # checked before every attempt; no wait outlasts the budget
+            return self._s().request(method, url, timeout=tuple(min(t, max(1.0, left)) for t in TIMEOUT), **kw)
+        r = retrying(once, attempts=ATTEMPTS, retry_on=is_transient, what=f"[ga4] {what}")
         if r.status_code != 200:
             raise _error(r, api)
         try:
@@ -144,7 +169,7 @@ class GA4Client:
         out, token = [], None
         for _ in range(20):
             params = {"pageSize": 200, **({"pageToken": token} if token else {})}
-            j = self._call("GET", f"{ADMIN}/accountSummaries", "accountSummaries", "Admin", params=params, timeout=60)
+            j = self._call("GET", f"{ADMIN}/accountSummaries", "accountSummaries", "Admin", params=params)
             for a in j.get("accountSummaries") or []:
                 for p in a.get("propertySummaries") or []:
                     if PROPERTY.match(str(p.get("property") or "")):
@@ -155,7 +180,7 @@ class GA4Client:
         return out
 
     def property(self, prop):
-        j = self._call("GET", f"{ADMIN}/{prop}", "properties.get", "Admin", timeout=60)
+        j = self._call("GET", f"{ADMIN}/{prop}", "properties.get", "Admin")
         return {"name": str(j.get("displayName") or "")[:120], "currency": j.get("currencyCode"),
                 "time_zone": j.get("timeZone")}
 
@@ -164,7 +189,7 @@ class GA4Client:
         hosts, token = set(), None
         for _ in range(10):
             params = {"pageSize": 200, **({"pageToken": token} if token else {})}
-            j = self._call("GET", f"{ADMIN}/{prop}/dataStreams", "dataStreams.list", "Admin", params=params, timeout=60)
+            j = self._call("GET", f"{ADMIN}/{prop}/dataStreams", "dataStreams.list", "Admin", params=params)
             for s in j.get("dataStreams") or []:
                 uri = ((s.get("webStreamData") or {}).get("defaultUri") or "").strip()
                 if uri:
@@ -177,7 +202,7 @@ class GA4Client:
         return hosts
 
     def run_report(self, prop, body):
-        return self._call("POST", f"{DATA}/{prop}:runReport", "runReport", "Data", json=body, timeout=180)
+        return self._call("POST", f"{DATA}/{prop}:runReport", "runReport", "Data", json=body)
 
 
 def client(path=None):
@@ -224,20 +249,39 @@ def _save(db, site, **info):
     return new
 
 
+def _out_of_time(db, client, stage, n):
+    db.commit()
+    minutes = round(getattr(client, "budget_s", BUDGET_S) / 60)
+    log(f"[ga4] the time for Google Analytics in this run ({minutes} minutes) ran out while {stage}: "
+        f"{n} site{'' if n == 1 else 's'} keep their last {'mapping' if stage.startswith('finding') else 'data'} "
+        "and are read again next run")
+
+
 def resolve(db, client, sites, force=False, folder=None):
     """Map each site to its GA4 property, at most once a week per site (force: now). Returns {site: state} of the
-    sites looked up now."""
+    sites looked up now. When the run's time for Google Analytics runs out, the sites not looked up yet keep their
+    mapping as it was (and are looked up next run)."""
     due = [s for s in sites if force or _due(store.get_meta(db, s).get("ga4"), RESOLVE_DAYS)]
     if not due:
         return {}
+    out = {}
+    try:
+        return _resolve(db, client, due, folder, out)
+    except OutOfTime:
+        _out_of_time(db, client, "finding the properties", len(due) - len(out))
+        return out
+
+
+def _resolve(db, client, due, folder, out):
     chosen = overrides(folder)
     try:
         props = client.account_summaries()
+    except OutOfTime:
+        raise
     except Exception as e:
         g = e if isinstance(e, GA4Error) else None
         state, why = (g.state, g.why) if g else ("error", f"Google Analytics could not be reached ({err_text(e, 80)})")
         log("[ga4] the property list could not be read: " + (f"HTTP {g.http} {g.reason or g.status}" if g else err_text(e)))
-        out = {}
         for s in due:
             old = store.get_meta(db, s).get("ga4") or {}
             if state == "error" and old.get("property"):
@@ -255,7 +299,7 @@ def resolve(db, client, sites, force=False, folder=None):
             except GA4Error as e:
                 unreadable.append(p["property"])
                 log(f"[ga4] the web streams of one property could not be read: HTTP {e.http} {e.reason or e.status}")
-    out, details = {}, {}
+    details = {}
     for site in due:
         if site in chosen:
             cands, how = [chosen[site]], "named in ga4_properties.json"
@@ -282,6 +326,8 @@ def resolve(db, client, sites, force=False, folder=None):
             log(f"[ga4] {site}: the property could not be read: HTTP {e.http} {e.reason or e.status}")
             out[site] = _save(db, site, property=prop, name=names.get(prop), state=e.state, why=e.why)["state"]
             continue
+        except OutOfTime:
+            raise
         except Exception as e:
             log(f"[ga4] {site}: the property could not be read: {err_text(e)}")
             out[site] = _save(db, site, property=prop, name=names.get(prop), state="error",
@@ -326,12 +372,24 @@ def _report(client, prop, body):
     raise GA4Error(200, "", "TOO_MANY_ROWS", "Data")
 
 
-def _mapper(db, site):
+def _host(site):
+    return bare_host(host_of(config.site_base(site)).split(":")[0])
+
+
+def _mapper(db, site, sole=True):
+    """to_url(host, landing page) -> the engine's URL, '' for a page it does not list, or None for a row that is not
+    this site's: a row on another site of the engine never is, and in a property that collects several sites neither is
+    a row on a host none of them has ('(not set)', a translation proxy); in a property of this site alone it is."""
     alias, _seen = traffic.aliaser(db, site)
     known = {r[0] for r in db.execute("SELECT url FROM urls WHERE site=?", (site,))}
     base = config.site_base(site) + "/"
+    mine = _host(site)
+    others = {_host(s) for s in config.SITES} - {mine}
 
-    def to_url(path):
+    def to_url(host, path):
+        h = bare_host(str(host or "").strip().lower().split(":")[0])
+        if h != mine and (h in others or not sole):
+            return None
         path = (path or "").strip()
         if not path or path == "(not set)":
             return ""
@@ -349,15 +407,19 @@ def _mapper(db, site):
 
 def collapse(rows, to_url):
     """{(url, channel): [sessions, key_events, transactions, purchase_revenue, total_revenue]} with channel 'all' for
-    every row and 'organic' for Organic Search; unknown landing pages under url ''."""
+    every row and 'organic' for Organic Search; unknown landing pages under url ''; rows to_url places on no URL of
+    this site (None: another site's host) are left out."""
     out = {}
     for r in rows:
         dims = [d.get("value") for d in r.get("dimensionValues") or []]
         vals = [_num(m.get("value")) for m in r.get("metricValues") or []]
         if len(dims) != len(DIMENSIONS) or len(vals) != len(METRICS):
             continue
-        url = to_url(dims[0])
-        for channel in ("all", "organic") if dims[1] == ORGANIC else ("all",):
+        host, page, channel_group = dims
+        url = to_url(host, page)
+        if url is None:
+            continue
+        for channel in ("all", "organic") if channel_group == ORGANIC else ("all",):
             acc = out.setdefault((url, channel), [0.0] * len(METRICS))
             for i, v in enumerate(vals):
                 acc[i] += v
@@ -373,13 +435,13 @@ def _tracked(client, prop, today):
     return sum(vals) > 0
 
 
-def _read(client, prop, body, info, today):
-    """One site's landing-page report and, when due, its 365-day revenue total: (rows, metadata, tracked, tracked_at),
-    or the exception (network only: nothing here touches the database)."""
+def _read(client, prop, body, infos, today):
+    """One property's landing-page report and, when due for any of its sites, its 365-day revenue total:
+    (rows, metadata, tracked, tracked_at), or the exception (network only: nothing here touches the database)."""
     try:
         rows, meta = _report(client, prop, body)
-        tracked, tracked_at = info.get("revenue_tracked"), info.get("tracked_at")
-        if tracked is None or _due(info, TRACKED_DAYS, "tracked_at"):
+        tracked, tracked_at = infos[0].get("revenue_tracked"), infos[0].get("tracked_at")
+        if any(i.get("revenue_tracked") is None or _due(i, TRACKED_DAYS, "tracked_at") for i in infos):
             tracked, tracked_at = _tracked(client, prop, today), now_iso()
         return rows, meta, tracked, tracked_at
     except Exception as e:
@@ -388,8 +450,11 @@ def _read(client, prop, body, info, today):
 
 def pull(db, client, sites, today=None, workers=WORKERS):
     """The 90-day landing-page report of every mapped site. Returns {site: state} of the sites read.
-    The first site is read alone: when the Data API is switched off for the project, it is asked once, not per site.
-    The others are read side by side; the database is written afterwards, from this thread."""
+    One report per property, by host: a property that collects several sites is read once and its rows go to the site
+    whose host they are on. The first property is read alone: when the Data API is switched off for the project, it is
+    asked once, not per site. The others are read side by side; the database is written afterwards, from this thread.
+    When the run's time for Google Analytics runs out, a site whose report was not read in full keeps its last state
+    and data, untouched (read again next run)."""
     start, end = _window(today)
     body = {"dateRanges": [{"startDate": start.isoformat(), "endDate": end.isoformat()}],
             "dimensions": [{"name": d} for d in DIMENSIONS], "metrics": [{"name": m} for m in METRICS]}
@@ -400,19 +465,26 @@ def pull(db, client, sites, today=None, workers=WORKERS):
             jobs.append((site, info))
     if not jobs:
         return {}
-    got = {jobs[0][0]: _read(client, jobs[0][1]["property"], body, jobs[0][1], today)}
-    first = got[jobs[0][0]]
-    rest = jobs[1:]
-    if isinstance(first, GA4Error) and first.state == "api_disabled":
-        got.update({site: first for site, _ in rest})       # the switch is project-wide: no need to ask again
+    by_prop = {}
+    for site, info in jobs:
+        by_prop.setdefault(info["property"], []).append(info)
+    props = list(by_prop)
+    got = {props[0]: _read(client, props[0], body, by_prop[props[0]], today)}
+    first = got[props[0]]
+    rest = props[1:]
+    if isinstance(first, OutOfTime) or (isinstance(first, GA4Error) and first.state == "api_disabled"):
+        got.update({prop: first for prop in rest})          # no time left, or a project-wide switch: no need to ask again
     elif rest:
         with ThreadPoolExecutor(max_workers=max(1, min(workers, len(rest)))) as ex:
-            futures = {site: ex.submit(_read, client, info["property"], body, info, today) for site, info in rest}
-        got.update({site: f.result() for site, f in futures.items()})
-    out = {}
+            futures = {prop: ex.submit(_read, client, prop, body, by_prop[prop], today) for prop in rest}
+        got.update({prop: f.result() for prop, f in futures.items()})
+    out, late = {}, 0
     for site, info in jobs:
-        res = got[site]
+        res = got[info["property"]]
         keep = {"at": info.get("at")}
+        if isinstance(res, OutOfTime):
+            late += 1
+            continue
         if isinstance(res, Exception):
             e = res
             if isinstance(e, GA4Error):
@@ -425,7 +497,7 @@ def pull(db, client, sites, today=None, workers=WORKERS):
             out[site] = _save(db, site, **{**info, "state": state, "why": why, **keep})["state"]
             continue
         rows, meta, tracked, tracked_at = res
-        data = collapse(rows, _mapper(db, site))
+        data = collapse(rows, _mapper(db, site, sole=len(by_prop[info["property"]]) == 1))
         fetched = now_iso()
         db.execute("DELETE FROM ga4_pages WHERE site=?", (site,))
         db.executemany('INSERT INTO ga4_pages(site, url, channel, "start", "end", sessions, key_events, transactions, '
@@ -443,4 +515,6 @@ def pull(db, client, sites, today=None, workers=WORKERS):
         log(f"[ga4] {site}: {len(data)} landing-page rows over {WINDOW_DAYS} days"
             + (f", {unmatched / all_sessions:.0%} of visits on pages the engine does not list" if all_sessions else ""))
     db.commit()
+    if late:
+        _out_of_time(db, client, "reading the landing-page reports", late)
     return out
