@@ -289,7 +289,9 @@ def payload_sizes(db, summary, tables):
 
     for site, table in tables.items():
         key = publish.site_key(site)
-        add(key, table)
+        # Measure what publish uploads under site:<s>: without the '_' keys that travel only as parts (the diagnosis
+        # evidence), which publish.full_table strips. Older engines have no full_table and no '_' keys.
+        add(key, getattr(publish, "full_table", lambda t: t)(table))
         for name, body in publish.parts(table).items():
             add(f"{key}:{name}", body)
     add("summary", summary)
