@@ -330,7 +330,9 @@ def error_due(text, last_attempt_at, failures=None):
 
 
 def inspection_candidates(db, site, include_taxonomy=False):
-    """URLs worth an inspection today, best first."""
+    """URLs worth an inspection today, best first. A page whose diagnosis found Google's verdict outdated (triage.cause
+    VERDICT_OUTDATED: verified Googlebot fetched it after the inspection, or it has impressions Google says it cannot
+    have) is inspected again without the freshness wait: a read, never a submission."""
     from .triage import value_score
     rows = db.execute("""
         SELECT u.url, u.kind, u.lastmod, a.status, a.noindex, a.canonical_state, a.hops, a.robots_google,
@@ -338,15 +340,18 @@ def inspection_candidates(db, site, include_taxonomy=False):
                COALESCE(p.gsc_recent_impr,0) AS recent, COALESCE(p.gsc_clicks,0) AS gsc_clicks,
                COALESCE(p.gsc_impr,0) AS gsc_impr, COALESCE(p.bing_clicks,0) AS bing_clicks,
                COALESCE(p.bing_impr,0) AS bing_impr, a.words, o.requested_at,
-               (SELECT MAX(applied_at) FROM link_ops l WHERE l.target=u.url AND l.status='applied') AS linked_at
+               (SELECT MAX(applied_at) FROM link_ops l WHERE l.target=u.url AND l.status='applied') AS linked_at,
+               t.cause
         FROM urls u LEFT JOIN audits a ON a.url=u.url LEFT JOIN gsc g ON g.url=u.url LEFT JOIN perf p ON p.url=u.url
-        LEFT JOIN owner_state o ON o.url=u.url
+        LEFT JOIN owner_state o ON o.url=u.url LEFT JOIN triage t ON t.url=u.url
         WHERE u.site=? AND (u.in_sitemap=1 OR u.in_wp=1)""", (site,)).fetchall()
     out = []
     for r in rows:
         if r["kind"] == "taxonomy" and not include_taxonomy:
             continue
-        if r["recent"] > 0:
+        # The diagnosis found Google's verdict older than its other evidence (engine/diagnose.py): read it again.
+        outdated = r["cause"] == "VERDICT_OUTDATED"
+        if r["recent"] > 0 and not outdated:
             continue                                   # Search impressions prove it is indexed
         if r["status"] is not None and (r["status"] != 200 or r["noindex"] or r["hops"] or not r["robots_google"]
                                         or r["canonical_state"] == "other"):
@@ -363,6 +368,7 @@ def inspection_candidates(db, site, include_taxonomy=False):
             # Measure an action's effect a few days after it: a manual request, or new internal links.
             acted = any(parse_ts(t) and parse_ts(t) > seen and (days_since(t) or 0) >= d
                         for t, d in ((r["requested_at"], 2), (r["linked_at"], 3)))
+            acted = acted or (outdated and age >= 1)  # at most once a day while the contradiction stands
             if not (changed or acted):
                 continue                               # fresh enough, and nothing happened since
         never = st is None

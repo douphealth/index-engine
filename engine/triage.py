@@ -27,6 +27,9 @@ STALE_STATES = ("noindex", "redirect", "not found", "404", "soft 404", "blocked"
 MANUAL_ORDER = ["GOOGLE_STALE", "UNKNOWN_TO_GOOGLE", "DISCOVERED_NOT_INDEXED", "CRAWLED_NOT_INDEXED"]
 SOFT404 = re.compile(r"\b(page not found|not found|404|nothing found|no results)\b", re.I)
 BLOCKERS = {"FETCH_FAILED", "BROKEN", "SERVER_ERROR", "REDIRECTS", "NOINDEX", "ROBOTS_BLOCKED", "CANONICAL_ELSEWHERE", "NOT_HTML"}
+# Diagnosis causes (engine/diagnose.py) that keep a page off the request list: verified Googlebot already re-fetched
+# the fixed page (the report clears by itself), or Google's verdict is older than its other evidence (re-inspect first).
+NO_REQUEST_CAUSES = ("FAILURE_FIXED_RECRAWLED", "VERDICT_OUTDATED")
 LABELS = {"NOINDEX": "noindexed", "REDIRECTS": "redirected", "BROKEN": "broken", "SERVER_ERROR": "server error",
           "ROBOTS_BLOCKED": "robots-blocked", "CANONICAL_ELSEWHERE": "canonical elsewhere", "FETCH_FAILED": "unreachable",
           "NOT_HTML": "not HTML"}
@@ -596,6 +599,10 @@ def manual_candidates(db, site, rows, buckets, owner=None, gain=None, skip_urls=
     gain = gain or {}
     skip_urls = set(skip_urls) | pruned_urls(db)
     by_url = {r["url"]: r for r in rows}
+    try:
+        cause = {u: c for u, c in db.execute("SELECT url, cause FROM triage WHERE site=?", (site,)) if c}
+    except Exception:                                 # a database from before the diagnosis columns
+        cause = {}
     eligible = []
     for u, (b, f) in buckets.items():
         r = by_url[u]
@@ -603,6 +610,8 @@ def manual_candidates(db, site, rows, buckets, owner=None, gain=None, skip_urls=
             continue                                  # a request cannot help until the page itself is fixed
         if u in skip_urls:
             continue                                  # the prune queue wants it noindexed or redirected
+        if cause.get(u) in NO_REQUEST_CAUSES:
+            continue                                  # Google already came back, or its verdict is re-read first (diagnose)
         done = owner.get(u) and owner[u]["requested_at"]
         if done and (days_since(done) or 0) < config.MANUAL_REQUEUE_DAYS:
             continue                                  # the owner requested it in Search Console recently
