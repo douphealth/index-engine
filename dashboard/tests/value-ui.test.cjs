@@ -132,6 +132,14 @@ test("revenue data: GA4 state per site, the last imports with status and rows, t
   assert.doesNotMatch(t, MONEY_MARK, "an import row shows no amount");
 });
 
+test("an import a newer file replaced whole reads so, in plain words", () => {
+  const P = load();
+  const imports = [{ id: "a", origin: "folder", name: "amazon-nov.csv", source: "amazon", rows: 30, rejected: 0, sites: ["example.com"],
+    day_start: "2026-11-01", day_end: "2026-11-30", status: "replaced", error: null, replaced: 0, imported_at: "2026-12-01T06:10:00Z" }];
+  const t = text(growth(P, { revenue: revenue({ imports }) }));
+  assert.match(t, /amazon-nov\.csv\s+Replaced by a newer file/);
+});
+
 test("a site's page: the value line in plain words", () => {
   const P = load();
   const line = (V) => text(P.render("site", { site: "example.com", s: {}, summary: { revenue: { sites: { "example.com": V } } }, h }));

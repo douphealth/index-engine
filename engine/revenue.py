@@ -26,10 +26,14 @@ stored row that stays; the url on the site's own host. Rows whose url the engine
 as rejected, unless they are more than 10% of the rows that name a url: then the file is rejected (a wrong mapping).
 
 Import semantics: the import id is the sha256 of the normalised rows, so the same figures imported twice are a
-'duplicate' that changes nothing (a re-saved copy of the file included). New rows of a (source, site) replace the stored
-rows of the same (source, site) whose period overlaps theirs: the latest file wins ('replaced' counts them). Each stored
-row keeps its import_id and source. A rejected file leaves the revenue table as it was and is recorded once, with its
-error, in revenue_imports. Logs carry counts only, never an amount.
+'duplicate' that changes nothing (a re-saved copy of the file included). A file replaces, per (source, site), the stored
+rows of a kind it has (commission, sale, ad, refund) whose period lies inside the file's span for that source and site
+(its first to its last day): the latest file wins ('replaced' counts them). A refunds file never touches commissions,
+and other sources and sites are never touched. A stored period the span covers only in part rejects the file (an amount
+is never split, and keeping both would count those days twice). An earlier import none of whose rows is left becomes
+'replaced' and is not read again; a file recorded as imported whose rows are all gone is read again. Each stored row
+keeps its import_id and source. A rejected file leaves the revenue table as it was and is recorded once, with its error,
+in revenue_imports. Logs carry counts only, never an amount.
 
 Stdlib only.
 """
@@ -41,6 +45,7 @@ import json
 import math
 import os
 import re
+from collections import defaultdict
 from pathlib import Path
 
 from . import config, traffic
@@ -232,16 +237,6 @@ def _reject(db, name, raw_id, origin, error, rows=0, sites=()):
     return _result(raw_id, "rejected", name, rows=rows, rejected=rows, sites=sites, error=error, repeat=seen)
 
 
-def _merged(periods):
-    out = []
-    for a, b in sorted(periods):
-        if out and a <= out[-1][1]:
-            out[-1][1] = max(out[-1][1], b)
-        else:
-            out.append([a, b])
-    return out
-
-
 def import_text(db, name, text, origin="folder", today=None):
     """Import one file's text. Returns {id, status: imported | rejected | duplicate, name, rows, rejected, replaced,
     sites, day_start, day_end, error, repeat}; repeat is True when this very file was rejected before."""
@@ -288,36 +283,65 @@ def import_text(db, name, text, origin="folder", today=None):
     rid = hashlib.sha256(json.dumps(sorted(rows, key=lambda r: tuple("" if v is None else str(v) for v in r)),
                                     separators=(",", ":")).encode()).hexdigest()
     span = (min(r[4] for r in rows), max(r[5] for r in rows))
-    if db.execute("SELECT 1 FROM revenue_imports WHERE id=?", (rid,)).fetchone():
-        return _result(rid, "duplicate", name, rows=len(rows), sites=sites, span=span)
+    prev = db.execute("SELECT status FROM revenue_imports WHERE id=?", (rid,)).fetchone()
+    again = False
+    if prev:
+        # The same figures again change nothing, and a file a newer one replaced stays replaced. Only a file recorded as
+        # imported whose rows are all gone (an older engine deleted them) is read again.
+        if prev[0] != "imported" or db.execute("SELECT 1 FROM revenue WHERE import_id=? LIMIT 1", (rid,)).fetchone():
+            return _result(rid, "duplicate", name, rows=len(rows), sites=sites, span=span)
+        again = True
 
-    # Stored rows this file replaces: same (source, site), overlapping period.
-    periods = {}
-    for _, r in kept:
-        periods.setdefault((r[0], r[2]), []).append((r[4], r[5]))
-    merged = {k: _merged(v) for k, v in periods.items()}
-    replace_where = [(src, site, a, b) for (src, site), ps in merged.items() for a, b in ps]
+    # What this file replaces, per (source, site): the stored rows of a kind the file has whose period lies inside the
+    # file's span for that source and site. A stored period the span covers only in part rejects the file: splitting an
+    # amount would be an estimate, and keeping both would count those days twice.
+    spans, kinds, first_row = {}, defaultdict(set), {}
+    for n, r in kept:
+        key = (r[0], r[2])
+        a, b = spans.get(key, (r[4], r[5]))
+        spans[key] = (min(a, r[4]), max(b, r[5]))
+        kinds[key].add(r[1])
+        first_row.setdefault(key, n)
+    drop = []
     for site in sorted({r[2] for _, r in kept}):
-        stays = {c for c, src, a, b in db.execute("SELECT currency, source, day_start, day_end FROM revenue WHERE site=?",
-                                                  (site,))
-                 if not any(src == s and a <= e and b >= st for s, si, st, e in replace_where if si == site)}
+        stays = set()
+        for rowid, iid, src, kind, a, b, cur in db.execute(
+                "SELECT rowid, import_id, source, kind, day_start, day_end, currency FROM revenue WHERE site=?", (site,)):
+            lo, hi = spans.get((src, site), (None, None))
+            if lo is None or kind not in kinds[(src, site)] or b < lo or a > hi:
+                stays.add(cur)
+            elif lo <= a and b <= hi:
+                drop.append((rowid, iid))
+            else:
+                return _reject(db, name, raw_id, origin,
+                               f"Row {first_row[(src, site)]}: {site} already has {src} {kind} revenue from {a} to {b}, "
+                               f"which this file covers only in part ({lo} to {hi}); import a file that covers that "
+                               "whole period", rows=len(rows), sites=sites)
         mine = next(r[8] for _, r in kept if r[2] == site)
         other = sorted(stays - {mine})
         if other:
             first = next(n for n, r in kept if r[2] == site)
             return _reject(db, name, raw_id, origin, f"Row {first}: {site} already has revenue in {other[0]}; amounts "
                                                      "are never converted between currencies", rows=len(rows), sites=sites)
-    replaced = 0
-    for src, site, a, b in replace_where:
-        replaced += db.execute("DELETE FROM revenue WHERE site=? AND source=? AND day_start <= ? AND day_end >= ?",
-                               (site, src, b, a)).rowcount
-    db.executemany("INSERT INTO revenue(import_id, source, kind, site, url, day_start, day_end, amount, orders, currency) "
-                   "VALUES(?,?,?,?,?,?,?,?,?,?)", [(rid, *r) for _, r in kept])
-    sources = sorted({r[0] for _, r in kept})
-    _record(db, rid, origin, name, "imported", rows=len(kept), rejected=len(unknown), sites=sites, span=span,
-            replaced=replaced, source=",".join(sources)[:120] or None)
-    db.commit()
-    return _result(rid, "imported", name, rows=len(kept), rejected=len(unknown), replaced=replaced, sites=sites, span=span)
+    db.commit()                                 # the caller's pending work, so a failure below undoes this import only
+    try:
+        if again:
+            db.execute("DELETE FROM revenue_imports WHERE id=?", (rid,))
+        db.executemany("DELETE FROM revenue WHERE rowid=?", [(rowid,) for rowid, _ in drop])
+        db.executemany("INSERT INTO revenue(import_id, source, kind, site, url, day_start, day_end, amount, orders, "
+                       "currency) VALUES(?,?,?,?,?,?,?,?,?,?)", [(rid, *r) for _, r in kept])
+        # An earlier import none of whose rows is left is 'replaced': the newer file won, and it is not read again.
+        db.executemany("UPDATE revenue_imports SET status='replaced' WHERE id=? AND status='imported' AND NOT EXISTS "
+                       "(SELECT 1 FROM revenue WHERE import_id=?)", [(iid, iid) for iid in sorted({i for _, i in drop})])
+        sources = sorted({r[0] for _, r in kept})
+        _record(db, rid, origin, name, "imported", rows=len(kept), rejected=len(unknown), sites=sites, span=span,
+                replaced=len(drop), source=",".join(sources)[:120] or None)
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+    return _result(rid, "imported", name, rows=len(kept), rejected=len(unknown), replaced=len(drop), sites=sites,
+                   span=span)
 
 
 def import_folder(db, folder=None):

@@ -23,7 +23,7 @@
     ok: "Connected", no_property: "No property found", ambiguous: "More than one property", no_access: "No access",
     api_disabled: "Switched off", error: "Could not be read",
   };
-  const IMPORT_STATE = { imported: "Imported", duplicate: "Already imported", rejected: "Rejected" };
+  const IMPORT_STATE = { imported: "Imported", duplicate: "Already imported", rejected: "Rejected", replaced: "Replaced by a newer file" };
   const RISK = { high: "s-bad", medium: "s-warn", low: "s-ok" };
 
   const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);

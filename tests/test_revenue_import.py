@@ -94,16 +94,65 @@ class Imports(Base):
         self.assertEqual(self.rows(), before)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM revenue_imports").fetchone()[0], 1)
 
-    def test_an_overlap_replaces_only_the_same_source_and_site(self):
+    def test_an_overlap_replaces_only_the_same_source_site_and_kind_inside_the_new_span(self):
         self.imp("start,end,site,amount,currency,source\n"
                  f"2026-11-01,2026-11-30,{G},100,USD,amazon\n2026-10-01,2026-10-31,{G},90,USD,amazon\n")
         self.imp(f"start,end,site,amount,currency,source\n2026-11-01,2026-11-30,{G},50,USD,stripe\n", name="s.csv")
         self.imp(f"start,end,site,amount,currency,source\n2026-11-01,2026-11-30,{M},40,USD,amazon\n", name="m.csv")
-        res = self.imp(f"start,end,site,amount,currency,source\n2026-11-15,2026-11-30,{G},60,USD,amazon\n", name="new.csv")
+        self.imp(f"date,site,amount,currency,source,kind\n2026-11-10,{G},-5,USD,amazon,refund\n", name="r.csv")
+        res = self.imp(f"date,site,amount,currency,source\n2026-11-01,{G},20,USD,amazon\n2026-11-30,{G},60,USD,amazon\n",
+                       name="new.csv")
         self.assertEqual((res["status"], res["replaced"]), ("imported", 1))
-        got = sorted((r["site"], r["source"], r["day_start"], r["amount"]) for r in self.rows())
-        self.assertEqual(got, [(G, "amazon", "2026-10-01", 90.0), (G, "amazon", "2026-11-15", 60.0),
-                               (G, "stripe", "2026-11-01", 50.0), (M, "amazon", "2026-11-01", 40.0)])
+        got = sorted((r["site"], r["source"], r["kind"], r["day_start"], r["amount"]) for r in self.rows())
+        self.assertEqual(got, [(G, "amazon", "commission", "2026-10-01", 90.0), (G, "amazon", "commission", "2026-11-01", 20.0),
+                               (G, "amazon", "commission", "2026-11-30", 60.0), (G, "amazon", "refund", "2026-11-10", -5.0),
+                               (G, "stripe", "commission", "2026-11-01", 50.0), (M, "amazon", "commission", "2026-11-01", 40.0)])
+
+    def test_a_refunds_file_never_wipes_the_commissions(self):
+        first = self.imp(f"start,end,site,amount,currency,source,kind\n2026-11-01,2026-11-30,{G},500,USD,amazon,commission\n",
+                         name="amazon-nov-commissions.csv")
+        res = self.imp(f"date,site,amount,currency,source,kind\n2026-11-10,{G},-20,USD,amazon,refund\n",
+                       name="amazon-nov-refunds.csv")
+        self.assertEqual((res["status"], res["replaced"]), ("imported", 0))
+        self.assertEqual(sorted((r["kind"], r["amount"]) for r in self.rows()), [("commission", 500.0), ("refund", -20.0)])
+        self.assertEqual(self.imp(f"start,end,site,amount,currency,source,kind\n2026-11-01,2026-11-30,{G},500,USD,amazon,"
+                                  "commission\n")["status"], "duplicate")
+        self.assertEqual({r["import_id"] for r in self.rows() if r["kind"] == "commission"}, {first["id"]})
+
+    def test_a_stored_period_the_new_file_covers_only_in_part_rejects_the_file(self):
+        self.imp(f"start,end,site,amount,currency,source\n2026-11-01,2026-11-30,{G},100,USD,amazon\n")
+        before = self.rows()
+        res = self.imp(f"date,site,amount,currency,source\n2026-11-02,{G},5,USD,amazon\n2026-11-15,{G},6,USD,amazon\n",
+                       name="daily.csv")
+        self.assertEqual(res["status"], "rejected")
+        self.assertIn("Row 2", res["error"])
+        self.assertIn("2026-11-01 to 2026-11-30", res["error"])
+        self.assertIn("only in part", res["error"])
+        self.assertEqual(self.rows(), before, "nothing lost and nothing counted twice")
+
+    def test_a_file_whose_rows_are_no_longer_stored_is_imported_again(self):
+        text = f"start,end,site,amount,currency,source\n2026-11-01,2026-11-30,{G},500,USD,amazon\n"
+        first = self.imp(text)
+        self.db.execute("DELETE FROM revenue")                 # e.g. an earlier engine deleted them
+        self.db.commit()
+        again = self.imp(text)
+        self.assertEqual((again["status"], again["id"], again["rows"]), ("imported", first["id"], 1))
+        self.assertEqual([r["amount"] for r in self.rows()], [500.0])
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM revenue_imports").fetchone()[0], 1)
+        self.assertEqual(self.imp(text)["status"], "duplicate")
+
+    def test_a_file_a_newer_one_replaced_whole_stays_replaced(self):
+        old = f"start,end,site,amount,currency,source\n2026-11-01,2026-11-30,{G},500,USD,amazon\n"
+        new = f"start,end,site,amount,currency,source\n2026-11-01,2026-11-30,{G},480,USD,amazon\n"
+        first = self.imp(old, name="nov.csv")
+        self.assertEqual(self.imp(new, name="nov-restated.csv")["replaced"], 1)
+        status = self.db.execute("SELECT status FROM revenue_imports WHERE id=?", (first["id"],)).fetchone()[0]
+        self.assertEqual(status, "replaced")
+        for _ in range(2):                                       # no back and forth between the two files
+            self.assertEqual(self.imp(old, name="nov.csv")["status"], "duplicate")
+            self.assertEqual(self.imp(new, name="nov-restated.csv")["status"], "duplicate")
+        self.assertEqual([r["amount"] for r in self.rows()], [480.0])
+        self.assertEqual(revenue.summary(self.db)[-1]["status"], "replaced")
 
     def test_unknown_page_addresses_over_ten_percent_reject_the_file_under_it_are_dropped(self):
         def file(unknown):
