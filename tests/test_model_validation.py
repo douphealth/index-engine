@@ -294,18 +294,24 @@ class ScoreTests(unittest.TestCase):
 
     def test_calibrated_odds_are_monotone_and_shared_by_now_and_after(self):
         db = portfolio_db()
-        _, raw_actions, *_ = self.score(db, max_actions=500, per_site=500)
+        frozen = dt.datetime.now(dt.timezone.utc)      # page ages count from one instant in both runs, however slow
+        clock = patch.object(model, 'days_since', lambda s: (frozen - model.parse_ts(s)).total_seconds() / 86400
+                             if model.parse_ts(s) else None)
+        with clock:
+            _, raw_actions, *_ = self.score(db, max_actions=500, per_site=500)
         raw = odds_of(db)
         store.set_meta(db, model.LIVE_META, spec='calib-v1', since='2026-12-01T00:00:00+00:00', why='test',
                        calibrator=CAL, calibrated_on=(NOW - dt.timedelta(hours=5)).isoformat(), calibrator_spec='calib-v1')
-        meta, actions, *_ = self.score(db, max_actions=500, per_site=500)
+        with clock:
+            meta, actions, *_ = self.score(db, max_actions=500, per_site=500)
         cal = odds_of(db)
         self.assertTrue(meta['live']['calibrated'])
         self.assertEqual(meta['live']['calibrator'], CAL)
         urls = sorted(raw, key=lambda u: raw[u])
         expect = modeleval.apply_calibrator(CAL, np.array([raw[u] for u in urls]))
         np.testing.assert_allclose([cal[u] for u in urls], expect, atol=2e-4)
-        self.assertTrue(all(np.diff([cal[u] for u in urls]) >= -1e-4), 'the order of the odds is kept')
+        self.assertTrue(all(np.diff([cal[u] for u in urls]) >= -2e-4),    # odds are stored to 4 decimals: ties may swap
+                        'the order of the odds is kept')
         before = {(a['url'], a['action']): a for a in raw_actions}
         both = [(before[(a['url'], a['action'])], a) for a in actions if (a['url'], a['action']) in before and a['action'] != 'request'
                 and 0.02 < before[(a['url'], a['action'])]['p_now'] and before[(a['url'], a['action'])]['p_after'] < 0.95]   # 3-decimal rounding
