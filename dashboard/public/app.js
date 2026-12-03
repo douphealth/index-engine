@@ -420,10 +420,16 @@ function bucketBar(counts, onPick, active) {
 /* ------------------------------------------------------------------ chrome */
 /** The status chip, the badges and the side menu's status line, all from IndexGuide. Runs after every poll (every
     minute, whether or not the dashboard answered), so "4 min ago" stays true. */
+/** Today's cards (IndexGuide.needsYou) without those dismissed or snoozed in Actions; an urgent one always stays. Today,
+    its badge and the header chip count this same list. */
+function visibleNeeds(cards) {
+  if (!S.summary || typeof ActionsUI !== "object" || typeof ActionModel !== "object" || typeof ActionModel.visibleNeeds !== "function") return cards;
+  return ActionModel.visibleNeeds(ActionsUI.model(), cards);
+}
 function renderChrome() {
   if (!S.st) return;
   const now = Date.now();
-  const cards = IndexGuide.needsYou(S.summary, S.st, null, now);
+  const cards = visibleNeeds(IndexGuide.needsYou(S.summary, S.st, null, now));
   const vd = IndexGuide.verdict(S.summary, S.st, now, cards);
   const b = IndexGuide.badges(S.summary, S.st, now, cards);
   const c = (S.status && S.status.counts) || null;

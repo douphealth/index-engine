@@ -684,6 +684,15 @@
     if (!model || !need) return null;
     return model.byKey.get(need.key) || model.cards.find((c) => c.aliases.includes(need.key)) || null;
   }
+  /** Today's cards without the ones the owner dismissed or snoozed (their card here is hidden), so Today, its badge and
+      #/actions agree. An urgent card always stays: finish() never hides tier 0, and a 'bad' one is kept whatever it maps to. */
+  function visibleNeeds(model, needs) {
+    return array(needs).filter((n) => {
+      if (!n || n.severity === "bad") return true;
+      const c = cardFor(model, n);
+      return !(c && c.hidden);
+    });
+  }
   /** The ids an 'Approve all' over these cards may send: waiting queue rows of one kind that may go in bulk. */
   function bulkIds(cards, kind) {
     return array(cards).filter((c) => c.queue && c.queue.kind === kind && c.queue.status === "proposed" && c.gate.inBulk && !c.gate.auto)
@@ -715,7 +724,7 @@
   const api = Object.freeze({
     BULK_LIMIT, VERIFY_DAYS, FRESH, STATUSES, FAMILY_LABEL, LIFECYCLE_LABEL, SOURCE_LABEL, SOURCE_NAME, UNIT_ORDER, KEY_RE,
     freshness, worstFreshness, freshText, agoText, impactOf, impactText, moneyText, effortOf, effortText, riskOf, lifecycle, verificationOf,
-    groupVerification, gate, controls, rankedMoney, rowButtons, cleanDecision, cleanDecisions, context, build, cardFor, bulkIds, offsetsOf, windowRange,
+    groupVerification, gate, controls, rankedMoney, rowButtons, cleanDecision, cleanDecisions, context, build, cardFor, visibleNeeds, bulkIds, offsetsOf, windowRange,
   });
   root.ActionModel = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;

@@ -1050,6 +1050,49 @@ test("WD3: a page's mark changed in place moves signature() and the Actions mode
   } finally { delete NET.override["POST /api/url"]; }
 });
 
+test("WD2: a card dismissed or snoozed leaves Today, whose counts, badge and header chip agree; an urgent one stays", async () => {
+  await reload(nightData);
+  const all = G.needsYou(S.summary, S.st, null, Date.now());
+  const need = all.filter((c) => !c.optional).length;
+  const urgent = all.find((c) => c.severity === "bad" && c.key !== "site:collapse");
+  const urgentCard = AM.cardFor(AM.build(S.summary, S.st, Date.now()), urgent);
+  assert.ok(all.some((c) => c.key === "setup" && !c.optional) && urgentCard, "the night has a setup card and an urgent one");
+  const counts = () => {
+    const needs = document.getElementById("needs-h").parentNode;
+    return [needs.querySelector(".chip").textContent, document.getElementById("b-today").textContent,
+      app().querySelector(".verdict-text").textContent, document.getElementById("status-chip").textContent];
+  };
+  const rows = (status) => [{ key: "setup", site: null, status, until: status === "snoozed" ? iso(Date.now() + 3 * 86400e3) : null, updated_at: iso(Date.now()) },
+    { key: urgentCard.key, site: urgentCard.site, status: "dismissed", until: null, updated_at: iso(Date.now()) }];
+  await go("#/");
+  S.view.__today.all = true;                      // every card in the page, not only the first 5
+  await go("#/");
+  assert.ok(app().querySelector('article[data-key="setup"]'), "the setup card is on Today before it is dismissed");
+  assert.deepEqual(counts(), [String(need), String(need), `${need} things need you.`, `${need} need you`]);
+  for (const status of ["dismissed", "snoozed"]) {
+    S.st.action_state = rows(status);
+    await go("#/");
+    globalThis.renderChrome();
+    assert.equal(app().querySelector('article[data-key="setup"]'), null, `${status}: the setup card left Today`);
+    assert.ok(app().querySelector(`article[data-key="${urgent.key}"]`), `${status}: an urgent card is never hidden`);
+    assert.deepEqual(counts(), [String(need - 1), String(need - 1), `${need - 1} things need you.`, `${need - 1} need you`], status);
+  }
+  // Dismissed from Today itself: the card's Evidence sheet carries Snooze and Dismiss (by key, through /api/action).
+  S.st.action_state = [];
+  await go("#/");
+  NET.override["POST /api/action"] = actionServer;
+  try {
+    clearSheets();
+    await button("Evidence", app().querySelector('article[data-key="setup"]')).click(); await settle();
+    const before = posts("/api/action").length;
+    await button("Dismiss", lastSheet()).click(); await settle();
+    assert.deepEqual(posts("/api/action").slice(before).map((c) => c.body), [{ key: "setup", site: null, action: "dismiss" }]);
+    assert.equal(app().querySelector('article[data-key="setup"]'), null);
+    assert.deepEqual(counts(), [String(need - 1), String(need - 1), `${need - 1} things need you.`, `${need - 1} need you`]);
+    clearSheets();
+  } finally { delete NET.override["POST /api/action"]; }
+});
+
 test("signature() moves with the verification upload and with action_state", async () => {
   await reload();
   const a = A.signature();
