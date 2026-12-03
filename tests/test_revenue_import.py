@@ -154,6 +154,12 @@ class Imports(Base):
         self.assertEqual([r["amount"] for r in self.rows()], [480.0])
         self.assertEqual(revenue.summary(self.db)[-1]["status"], "replaced")
 
+    def test_an_http_address_maps_to_the_sites_https_page(self):
+        res = self.imp(HEADER + f"2026-11-01,http://{G}/post-1/,5,USD,amazon,commission,1\n"
+                                f"2026-11-02,http://www.{G}/post-2,6,USD,amazon,commission,1\n")
+        self.assertEqual((res["status"], res["rows"], res["rejected"]), ("imported", 2, 0), res)
+        self.assertEqual(sorted(r["url"] for r in self.rows()), [f"https://{G}/post-1/", f"https://{G}/post-2/"])
+
     def test_unknown_page_addresses_over_ten_percent_reject_the_file_under_it_are_dropped(self):
         def file(unknown):
             lines = [f"2026-11-01,https://{G}/post-{i}/,1,USD,amazon,commission,1" for i in range(100 - unknown)]

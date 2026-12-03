@@ -218,15 +218,18 @@ def _known_pages(db, site, cache):
 
 
 def _page(db, site, url, cache):
-    """The engine's URL for a page address (trailing slash and www. variants), or None when it does not know it."""
+    """The engine's URL for a page address (trailing slash, www. and http/https variants: the site's own scheme is
+    tried too), or None when it does not know it."""
     alias, known = _known_pages(db, site, cache)
-    u = norm(url)
-    host = host_of(u)
-    other = u.replace("://" + host, "://" + (host[4:] if host.startswith("www.") else "www." + host), 1)
-    for cand in (u, other):
-        got = alias(cand)
-        if got in known:
-            return got
+    given = norm(url)
+    scheme = config.site_base(site).split("://")[0].lower()
+    host = host_of(given)
+    for u in dict.fromkeys((scheme + given[given.index("://"):], given)):
+        other = u.replace("://" + host, "://" + (host[4:] if host.startswith("www.") else "www." + host), 1)
+        for cand in (u, other):
+            got = alias(cand)
+            if got in known:
+                return got
     return None
 
 
