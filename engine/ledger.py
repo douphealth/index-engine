@@ -22,7 +22,8 @@ Outcomes (measure()), per lead row (the first change to a page; later changes of
     impressions, clicks and position against untouched pages of the same site (results.measure_growth), over equal
     28-day windows. No 7-day traffic metric: the median page has about 5 impressions in 28 days.
 These are comparisons with similar untouched pages, not randomized experiments. summary() gives each effect with a 90%
-bootstrap interval; results.calibration() lets only an interval that excludes 'no effect' change the ranking. A Google
+bootstrap interval; results.calibration() moves the ranking only by the end of the interval nearest its neutral point,
+results.NEUTRAL_LIFT (+5 points or +5%, not 0): an interval containing 0 but lying below +5 lowers it. A Google
 traffic effect is the typical page's change: the mean of the pages' log changes (and its interval) turned back into a
 percentage. The mean of the percentages themselves would read about +55% on pages nothing happened to.
 Read-only towards Google, Bing and the sites.
