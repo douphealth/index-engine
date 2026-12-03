@@ -29,6 +29,8 @@
   const httpsOn = (url, site) => {
     try { const u = new URL(url); return u.protocol === "https:" && bare(u.hostname) === bare(site); } catch { return false; }
   };
+  /** A URL as /api/url stores it (new URL(u).toString()), so a decision's URL and an ignored page compare alike. */
+  const normUrl = (u) => { try { return new URL(String(u)).href; } catch { return String(u || ""); } };
 
   /* ---------------------------------------------------------------- freshness */
   // Days: [fresh up to, aging up to]; older is stale. Inspections and audits are re-run every two weeks (REQUEUE_DAYS),
@@ -406,7 +408,7 @@
       ver.set(o.kind === "request" ? `request:${o.url}` : `${o.kind}:${o.id}`, o);
     }
     const actionState = new Map(array(state.action_state).filter((a) => a && typeof a.key === "string").map((a) => [a.key, a]));
-    const ignored = new Set(array(state.url_state).filter((u) => u && Number(u.ignored) === 1).map((u) => u.url));
+    const ignored = new Set(array(state.url_state).filter((u) => u && Number(u.ignored) === 1).map((u) => normUrl(u.url)));
     return { summary, state, now, sites, site: (s) => bySite.get(s) || null, disabled, strict, autonomous,
       cleanAuto: (s) => autonomous && !strict(s), linkAuto: (s) => linkAutopilot && !strict(s),
       modelConf: modelGood ? "medium" : "low", modelQuality: model.quality || "unknown", holdoutOk, ranked, ver, actionState, ignored,
@@ -468,7 +470,7 @@
     // never hidden either: its rows are decided only through the queue's own buttons, whatever action_state holds.
     const st = card.tier === 0 || card.queue ? null : ctx.actionState.get(card.key);
     card.hidden = null;
-    if (card.tier > 0 && !card.queue && card.url && ctx.ignored.has(card.url)) card.hidden = { status: "dismissed", via: "url", at: null, until: null };
+    if (card.tier > 0 && !card.queue && card.url && ctx.ignored.has(normUrl(card.url))) card.hidden = { status: "dismissed", via: "url", at: null, until: null };
     else if (st && st.status === "dismissed") card.hidden = { status: "dismissed", via: "action", at: st.updated_at || null, until: null };
     else if (st && st.status === "snoozed" && toMs(st.until) > ctx.now) card.hidden = { status: "snoozed", via: "action", at: st.updated_at || null, until: st.until };
     card.dismiss = !card.queue && card.tier > 0 && KEY_RE.test(card.key) && (card.source === "decision" || DISMISSABLE.has(card.kind))

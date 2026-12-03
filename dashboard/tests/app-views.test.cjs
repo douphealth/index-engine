@@ -1024,6 +1024,32 @@ test("GR4: dismissing a decision about one page posts its key to /api/action and
   } finally { delete NET.override["POST /api/action"]; }
 });
 
+test("WD3: a page's mark changed in place moves signature() and the Actions model at once, in the same minute", async () => {
+  const site = "frenchyfab.com", url = `https://${site}/café/`, stored = new URL(url).toString();
+  await reload((summary, state) => {
+    summary.decisions_schema = 1; summary.decisions = [pageDecision(site, "thin", { url })];
+    // Requested last week: its url_state row exists, so ignoring it later does not change how many rows there are.
+    state.url_state = [{ url: stored, site, ignored: 0, requested_at: iso(Date.now() - 7 * 86400e3), note: null, updated_at: iso(Date.now() - 7 * 86400e3) }];
+  });
+  const key = `keywords:${site}:thin`;
+  const model = () => vm.runInThisContext("ActionsUI").model();
+  assert.equal(model().byKey.get(key).segment, "proposed");
+  const a = A.signature();
+  S.st.url_state[0] = { ...S.st.url_state[0], ignored: 1, updated_at: iso(Date.now()) };     // ignored in Pages, row replaced in place
+  assert.notEqual(A.signature(), a, "the signature sees the ignore");
+  assert.deepEqual([model().byKey.get(key).segment, model().byKey.get(key).hidden.via], ["closed", "url"], "no stale memo");
+  // 'Stop ignoring the page' on the card: the answer's row (the URL as the server keeps it) replaces the old one.
+  NET.override["POST /api/url"] = (body) => json(200, { ok: true, url_state: { url: new URL(body.url).toString(), site: body.site, ignored: 0, updated_at: iso(Date.now()) } });
+  try {
+    await go("#/actions?status=closed");
+    const before = posts("/api/url").length;
+    await button("Stop ignoring the page", cardEl(key)).click(); await settle();
+    assert.deepEqual(posts("/api/url").slice(before).map((c) => c.body), [{ url, site, action: "unignore" }]);
+    assert.equal(S.st.url_state.length, 1, "the row is replaced, not added twice");
+    assert.equal(model().byKey.get(key).segment, "proposed", "back in To decide at once");
+  } finally { delete NET.override["POST /api/url"]; }
+});
+
 test("signature() moves with the verification upload and with action_state", async () => {
   await reload();
   const a = A.signature();

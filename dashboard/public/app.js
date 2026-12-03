@@ -268,7 +268,9 @@ function signature() {
     .map(([k, v]) => `${k}=${v && v.updated_at}`).sort().join(";");
   return JSON.stringify([ids(st.links, (l) => `${l.id}${l.status}${(l.result || "").length}`), ids(st.prunes, (p) => `${p.id}${p.status}`),
     ids(st.cleanups, (c) => `${c.id}${c.status}`), ids(st.commands, (c) => `${c.id}${c.status}`), ids((st.runs || []).slice(0, 5), (r) => `${r.id}${r.status}`),
-    ids(st.alerts, (a) => `${a.id}${a.acked}${a.resolved_at ? 1 : 0}`), ids(st.fixes, (f) => `${f.id}${f.status}`), (st.url_state || []).length,
+    ids(st.alerts, (a) => `${a.id}${a.acked}${a.resolved_at ? 1 : 0}`), ids(st.fixes, (f) => `${f.id}${f.status}`),
+    // Each page's own marks, not only how many rows there are: an ignore or a request mark replaces its row in place.
+    ids(st.url_state, (u) => `${u.url}|${Number(u.ignored) === 1 ? 1 : 0}|${u.requested_at || ""}|${u.updated_at || ""}`),
     settings, S.summary && S.summary.generated_at, ids(st.action_state, (a) => `${a.key}=${a.status}@${a.until || ""}`),
     S.summary && S.summary.verification && S.summary.verification.at]);
 }

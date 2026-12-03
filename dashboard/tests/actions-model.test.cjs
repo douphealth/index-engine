@@ -273,6 +273,19 @@ test("WD4: a dismissed or snoozed action_state row never hides an approval-queue
   }
 });
 
+test("WD3: a page ignored under the URL /api/url stores hides its decision, however the decision writes that URL", () => {
+  const { summary, state } = world();
+  const raws = ["https://frenchyfab.com/café/", "https://FrenchyFab.com/upper/", "https://frenchyfab.com/a b/", "https://frenchyfab.com/plain/"];
+  summary.decisions = raws.map((url, i) => decision("aeo", "frenchyfab.com", `p${i}`, { kind: "aeo", url }));
+  assert.equal(M.cleanDecisions(summary).length, raws.length, "every URL keeps the contract");
+  state.url_state = raws.map((url) => ({ url: new URL(url).toString(), site: "frenchyfab.com", ignored: 1 }));   // as the server keeps it
+  const m = M.build(summary, state, NOW30);
+  for (const [i, url] of raws.entries()) {
+    const c = m.byKey.get(`aeo:frenchyfab.com:p${i}`);
+    assert.deepEqual([c.segment, c.hidden && c.hidden.via], ["closed", "url"], url);
+  }
+});
+
 test("windowRange: the drawn slice covers the viewport plus the overscan, at both ends", () => {
   const offsets = M.offsetsOf([], 100, 100);
   assert.equal(offsets[100], 10000);
