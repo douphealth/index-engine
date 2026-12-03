@@ -17,6 +17,7 @@ crawled, not indexed" pages. Rules that keep it safe:
     the change is logged, and Undo removes exactly the link that was added.
 """
 import datetime as dt
+import functools
 import hashlib
 import html
 import json
@@ -170,6 +171,12 @@ GROWTH_GAIN_SCALE = 0.1
 GAP_IMPR_PER_CLICK = 20
 
 
+# stem() runs for every word the engine reads (about 2 million calls per analysis): its results are kept for the most
+# recently used words, a bounded number so a long-running engine does not grow with every new word it meets.
+STEM_CACHE = 1 << 16
+
+
+@functools.lru_cache(maxsize=STEM_CACHE)
 def stem(w):
     """Light, predictable normalisation so 'Shoes' in a title matches 'shoe' in text (never over-merges)."""
     w = w.lower()
@@ -412,12 +419,20 @@ A_TAG = re.compile(r"<a\b([^>]*)>(.*?)</a\s*>", re.I | re.S)
 HREF = re.compile(r"""\bhref\s*=\s*(["'])(.*?)\1""", re.I | re.S)
 
 
+# Addresses and wordings repeat across a site's posts (77,891 links in 3,316 stored posts on 3 Dec 2026): their keys
+# are kept for the most recently used ones, a bounded number, which speeds up building the anchor lists of posts that
+# are new or changed (every post at once on a fresh database).
+KEY_CACHE = 1 << 12
+
+
+@functools.lru_cache(maxsize=KEY_CACHE)
 def anchor_key(text):
     """An anchor's wording as its stems, the keys candidates() uses: "Pythagorean Numerology" and "pythagorean
     numerology" are one wording."""
     return tuple(t for t, _, _ in tokens(text or ""))
 
 
+@functools.lru_cache(maxsize=KEY_CACHE)
 def _target_key(url):
     return norm(url).rstrip("/")
 

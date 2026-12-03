@@ -25,6 +25,7 @@ import hashlib
 import html
 import re
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from urllib.parse import urlsplit
 
 from . import links, memo, opportunities as opp, recovery
@@ -58,14 +59,17 @@ PAGES_SHOWN = 4
 TOPIC_PAGE_SHARE = 0.05     # a published topic lists the pages holding at least this share of it
 ENGINE = opp.ENGINE
 GAP_LINE = "Nothing is created automatically; a new page is your decision."
-_LOWER_WORD = re.compile(r"[a-z]+")
+# An irregular plural as a whole run of letters a-z: the same words a lookup of every [a-z]+ run would map, found
+# without a Python call per word.
+_IRREGULAR_WORD = re.compile(r"(?<![a-z])(?:" + "|".join(map(re.escape, IRREGULAR)) + r")(?![a-z])")
 _SURFACE = re.compile(r"[A-Za-z0-9]+")
 
 
 # ---------------------------------------------------------------- words
 
 def _plain(text):
-    return _LOWER_WORD.sub(lambda m: IRREGULAR.get(m.group(0), m.group(0)), (text or "").lower())
+    """text lowercased, each irregular plural (a whole run of letters a-z) replaced by its singular."""
+    return _IRREGULAR_WORD.sub(lambda m: IRREGULAR[m.group(0)], (text or "").lower())
 
 
 def words(text):
@@ -352,6 +356,31 @@ def topic_gap(c, names, heading_words):
 
 # ---------------------------------------------------------------- one site
 
+class _Lazy(Mapping):
+    """A read-only {key: make(key)} over the given keys, in their order, each value made on first use and then kept.
+    analyze() uses these in place of full dicts (topic_gap reads them as dicts): the same values, order and short-cuts,
+    but a page's or heading's words are only worked out when a topic needs them (most never are)."""
+
+    def __init__(self, keys, make):
+        self._keys, self._make, self._made = dict.fromkeys(keys), make, {}
+
+    def __getitem__(self, key):
+        if key not in self._made:
+            if key not in self._keys:
+                raise KeyError(key)
+            self._made[key] = self._make(key)
+        return self._made[key]
+
+    def __contains__(self, key):
+        return key in self._keys
+
+    def __iter__(self):
+        return iter(self._keys)
+
+    def __len__(self):
+        return len(self._keys)
+
+
 def analyze(db, site, buckets, curves, brand, live=None):
     """{clusters (every topic, in memory), items (split_topic, fan_out, topic_gap; gain None), totals}. live: the rows
     opportunities.analyze already read (read here when not given)."""
@@ -372,18 +401,28 @@ def analyze(db, site, buckets, curves, brand, live=None):
         pages.setdefault(r["url"], (r["title"], r["h1"]))
     titles = {u: (t or "").strip() for u, (t, _h) in pages.items()}
     found = clusters(live, brand, site=site, curves=curves, titles=titles)
-    names = {u: _page_name(u, t, h) for u, (t, h) in pages.items()}
+    # Words are worked out once per page, heading and lead text in this call, and only when a topic asks for them.
+    names = _Lazy(pages, lambda u: _page_name(u, *pages[u]))
     text_read = db.execute("SELECT 1 FROM link_corpus WHERE site=? LIMIT 1", (site,)).fetchone() is not None
     heads = {}
     if text_read and found:
         heads = {u: scan.get("heads") or [] for u, scan in
                  memo.per_post(db, site, "post_scan", recovery.POST_SCAN_VERSION, recovery.post_scan).items()}
-    heading_words = {}
+    head_words = {}                                      # heading text -> its words (headings repeat across posts)
 
-    def lead_text(url):
-        row = db.execute("SELECT raw FROM link_corpus WHERE url=?", (url,)).fetchone()
-        raw = memo._text(row["raw"]) if row and row["raw"] is not None else None
-        return None if raw is None else name_words(html.unescape(_TAG.sub(" ", _DROP.sub(" ", raw))))
+    def heading(h):
+        if h not in head_words:
+            head_words[h] = name_words(h)
+        return head_words[h]
+    heading_words = _Lazy([u for u, hs in heads.items() if hs], lambda u: [(h, heading(h)) for h in heads[u]])
+    texts = {}
+
+    def lead_text(url):                                  # several topics can share a leading page
+        if url not in texts:
+            row = db.execute("SELECT raw FROM link_corpus WHERE url=?", (url,)).fetchone()
+            raw = memo._text(row["raw"]) if row and row["raw"] is not None else None
+            texts[url] = None if raw is None else name_words(html.unescape(_TAG.sub(" ", _DROP.sub(" ", raw))))
+        return texts[url]
     splits, fans, gaps = [], [], []
     for c in found:
         x = split_topic(c, kinds)
@@ -391,13 +430,11 @@ def analyze(db, site, buckets, curves, brand, live=None):
             splits.append(x)
         if c["lead_share"] >= FAN_LEAD_SHARE:
             text = lead_text(c["lead"]) if text_read else None
-            hw = set().union(*(name_words(h) for h in heads.get(c["lead"], []))) if heads.get(c["lead"]) else set()
+            hw = set().union(*(heading(h) for h in heads.get(c["lead"], []))) if heads.get(c["lead"]) else set()
             x = fan_out(c, names.get(c["lead"]) or _page_name(c["lead"], c["lead_title"], None), text, hw)
             if x:
                 fans.append(x)
         if c["impr"] >= GAP_MIN_IMPR and c["lead_pos"] > GAP_MIN_POS:
-            if heads and not heading_words:
-                heading_words = {u: [(h, name_words(h)) for h in hs] for u, hs in heads.items() if hs}
             x = topic_gap(c, names, heading_words)
             if x:
                 gaps.append(x)
