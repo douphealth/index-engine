@@ -4,6 +4,7 @@ Run: python tests/qa_workspace_browser.py [--browser /usr/bin/chromium]
 Requires Playwright; output screenshots are explicitly test fixtures.
 """
 import argparse
+import csv
 import datetime as dt
 import json
 import re
@@ -44,14 +45,18 @@ def fixtures():
              'url_state': [], 'commands': [], 'runs': [], 'alerts': [], 'links': [], 'cleanups': [], 'prunes': [], 'fixes': []}
     tables = {'one.example': {'site': 'one.example', 'generated_at': stamp, 'cols': cols, 'rows': rows},
               'two.example': {'site': 'two.example', 'generated_at': stamp, 'cols': cols, 'rows': []}}
-    return stamp, summary, owner, tables
+    # 6,000 URLs on one site, for the bounded list: the page keeps only the rows near the screen.
+    big = {'site': 'big.example', 'generated_at': stamp, 'cols': cols,
+           'rows': [[x.replace('one.example', 'big.example') if isinstance(x, str) else x for x in row('big-' + str(i), 'CRAWLED_NOT_INDEXED', 'Big guide ' + str(i), i % 7)]
+                    for i in range(6000)]}
+    return stamp, summary, owner, tables, big
 
 
 def main():
     args = argparse.ArgumentParser()
     args.add_argument('--browser')
     opts = args.parse_args()
-    stamp, summary, owner, tables = fixtures()
+    stamp, summary, owner, tables, big = fixtures()
     switches = {'note_failure': False, 'partial': False, 'unauthorized': False}
     posts, errors, reads = [], [], []
     OUTPUT.mkdir(exist_ok=True)
@@ -213,9 +218,12 @@ def main():
         context.close()
         context, page = open_context(viewport={'width': 375, 'height': 812}, is_mobile=True, has_touch=True)
         page.goto(ORIGIN + '/#/pages?site=one.example')
-        expect(page.locator('#app article.qcard')).to_have_count(10)          # a phone shows 10 at a time
-        page.get_by_role('button', name='Show 10 more', exact=True).click()
-        expect(page.locator('#app article.qcard')).to_have_count(20)
+        # 50 rows is over 4 x 10 on a phone, so the list is windowed: only the cards near the screen are in the page.
+        expect(page.locator('#app article.qcard').first).to_be_visible()
+        drawn = page.locator('#app article.qcard').count()
+        assert 0 < drawn < 50, drawn
+        assert page.get_by_role('button', name='Show 10 more', exact=True).count() == 0
+        checks.append(f'375px: 50 rows windowed ({drawn} cards in the page), no Show-more pager')
         page.locator('#app article.qcard button[aria-expanded]').first.click()
         boxes = page.evaluate("""[...document.querySelectorAll('#app .qcard-actions > .btn')].filter(b => b.offsetParent)
             .map(b => { const r = b.getBoundingClientRect(); return [b.textContent, r.right, r.height]; })""")
@@ -233,6 +241,48 @@ def main():
         # aborted made wait_for_url fail now and then (net::ERR_ABORTED) on the unchanged code as well.
         expect(page).to_have_url(re.compile(r'/login'))
         checks.append('expired session returns to login')
+        assert not errors, errors
+        context.close()
+
+        # 6,000 rows: windowed. Scrolled to the very end the page stays under 2,000 elements; the CSV has every row.
+        switches['unauthorized'] = False
+        summary['sites'].append({'site': 'big.example', 'urls': 6000, 'counts': {'CRAWLED_NOT_INDEXED': 6000}})
+        tables['big.example'] = big
+        context, page = open_context(viewport={'width': 1440, 'height': 1000}, accept_downloads=True)
+        page.goto(ORIGIN + '/#/pages?site=big.example&mode=all')
+        expect(page.locator('#app .page-head .muted')).to_have_text('6,000 URLs')
+        ms = page.evaluate("""async () => { const t0 = performance.now(); await render();
+            await new Promise(r => requestAnimationFrame(() => setTimeout(r, 0))); return Math.round(performance.now() - t0); }""")
+        # Open the first row and type a note without saving: the open row is kept, not rebuilt, when it scrolls away.
+        page.locator('#app article.qcard button[aria-expanded]').first.click()
+        page.get_by_label('Note for this URL').fill('Typed, not saved yet')
+        page.evaluate("document.querySelector('#app article.qcard[data-vi=\"0\"]').dataset.kept = 'yes'")
+        most = page.evaluate("document.getElementsByTagName('*').length")
+        for _ in range(60):
+            page.evaluate('window.scrollTo(0, document.documentElement.scrollHeight)')
+            page.wait_for_timeout(60)
+            most = max(most, page.evaluate("document.getElementsByTagName('*').length"))
+            if page.locator('#app [data-vi="5999"]').count():
+                break
+        expect(page.locator('#app [data-vi="5999"]')).to_have_count(1)
+        assert most < 2000, most
+        checks.append(f'6,000 rows: drawn in {ms} ms, at most {most} elements in the page scrolled to the end (under 2,000)')
+        # A small scroll up from the end stays where it was put: browser scroll anchoring once made it run away upwards.
+        at = page.evaluate('window.scrollBy(0, -220), scrollY')
+        page.wait_for_timeout(600)
+        drift = abs(page.evaluate('scrollY') - at)
+        assert drift < 50, drift
+        checks.append(f'a scroll up from the end stays put ({drift:.0f} px drift)')
+        with page.expect_download() as got:
+            page.get_by_role('button', name='Export CSV', exact=True).click()
+        with open(got.value.path(), encoding='utf-8-sig', newline='') as f:
+            lines = list(csv.reader(f))
+        assert len(lines) == 6001, len(lines)
+        checks.append('the CSV export still has all 6,000 rows (plus its header)')
+        page.evaluate('window.scrollTo(0, 0)')
+        expect(page.locator('#app article.qcard[data-vi="0"]')).to_have_attribute('data-kept', 'yes')
+        expect(page.get_by_label('Note for this URL')).to_have_value('Typed, not saved yet')
+        checks.append('the open row stays mounted: scrolled away and back, it is the same card with its unsaved note')
         assert not errors, errors
         browser.close()
     print(json.dumps({'passed': len(checks), 'checks': checks, 'scope': 'Synthetic fixtures, not authenticated production data'}, indent=2))

@@ -31,7 +31,7 @@ export const onRequestGet = handle(async ({ request, env }) => {
   if (etag && etagMatches(request.headers.get("If-None-Match"), etag)) {
     return new Response(null, { status: 304, headers: { ...CACHE, ETag: etag } });
   }
-  const [settings, urls, fixes, commands, runs, high, warn, good, seen, active, proposed, history, cleanups, prunes, ver2] = await env.DB.batch([
+  const [settings, urls, fixes, commands, runs, high, warn, good, seen, active, proposed, history, cleanups, prunes, actionState, ver2] = await env.DB.batch([
     env.DB.prepare("SELECT key, value, updated_at FROM settings"),
     env.DB.prepare("SELECT url, site, ignored, requested_at, note, updated_at FROM url_state"),
     env.DB.prepare("SELECT * FROM fixes ORDER BY status = 'open' DESC, updated_at DESC"),
@@ -56,6 +56,7 @@ export const onRequestGet = handle(async ({ request, env }) => {
     // Prune queue: in flight first, then open (sites in order), then the newest history.
     env.DB.prepare(`SELECT * FROM prune_proposals ORDER BY CASE status WHEN 'approved' THEN 0 WHEN 'undo' THEN 0 WHEN 'failed' THEN 1
                     WHEN 'undo_failed' THEN 1 WHEN 'proposed' THEN 2 ELSE 3 END, site, updated_at DESC LIMIT 3000`),
+    env.DB.prepare("SELECT key, site, status, until, updated_at FROM action_state WHERE status='dismissed' OR until > ? LIMIT 2000").bind(ago(0)),
     stateVersion(env),
   ]);
   const s = {};
@@ -72,5 +73,6 @@ export const onRequestGet = handle(async ({ request, env }) => {
     cleanups: cleanups.results.map((c) => ({ ...c, sections: parse(c.sections, []), owner_only: Boolean(c.owner_only),
       auto: c.auto === null ? null : Boolean(c.auto) })),
     prunes: prunes.results.map((p) => ({ ...p, evidence: parse(p.evidence, {}) })),
+    action_state: actionState.results,
   }, 200, tag ? { ...CACHE, ETag: tag } : {});
 });

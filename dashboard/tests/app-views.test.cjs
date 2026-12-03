@@ -196,6 +196,8 @@ vm.runInThisContext(pub("workspace-model.js"), { filename: "workspace-model.js" 
 vm.runInThisContext(pub("ops.js"), { filename: "ops.js" });
 vm.runInThisContext(pub("app.js"), { filename: "app.js" });
 vm.runInThisContext(pub("today.js"), { filename: "today.js" });
+vm.runInThisContext(pub("actions-model.js"), { filename: "actions-model.js" });
+vm.runInThisContext(pub("actions.js"), { filename: "actions.js" });
 const A = vm.runInThisContext(`({ S, ROUTES, ALERT_ACTION, QUEUES, chunks, plural, signature, loadAll, loadSite, openRequests, queueAct, poll,
   get render() { return render; } })`);
 const S = A.S;
@@ -725,11 +727,13 @@ test("Today on the 30 Nov night: routine page changes are folded under 'Worth a 
   assert.equal(document.getElementById("status-chip").textContent, `${need} need you`, "the header chip");
   const section = needs.parentNode;
   assert.ok(!section.children.filter((c) => c.tagName === "ARTICLE").some((a) => /Pages (left Google|became blocked)/.test(a.textContent)));
-  // A redirect is grouped whatever the page earns: it still needs a look (Show all lists it).
-  await button("Show all").click(); await settle();
-  assert.ok(document.getElementById("needs-h").parentNode.parentNode.children.filter((c) => c.tagName === "ARTICLE")
-    .some((a) => /Pages now redirect on affiliatemarketingforsuccess\.com/.test(a.textContent)));
   assert.match(text(), /When you have a minute[\s\S]*Worth a look/, "after the optional cards");
+  // A redirect is grouped whatever the page earns: it still needs a look ("Show all" opens Actions, which lists it).
+  const all = app().querySelectorAll("a.btn").find((a) => /^Show all \d+ in Actions$/.test(a.textContent));
+  assert.equal(all.getAttribute("href"), "#/actions");
+  await go("#/actions?kind=alert");
+  assert.ok(app().querySelectorAll("article").some((a) => /Pages now redirect on affiliatemarketingforsuccess\.com/.test(a.textContent)));
+  await go("#/");
   // Opening it stays open when the page is drawn again.
   const folded = app().querySelector('details[data-section="look"]');
   folded.open = true;
@@ -768,10 +772,9 @@ test("Routine alerts alone: the Alerts chip and badge are calm while Today says 
   assert.equal(app().querySelector("[data-count]").className, "chip s-bad");
 });
 
-test("Today's Setup card on the 30 Nov night: 2 one-time actions, one line each, IndexNow marked optional", async () => {
+test("The Setup card on the 30 Nov night: 2 one-time actions, one line each, IndexNow marked optional", async () => {
   await reload(nightData);
-  await go("#/");
-  await button("Show all").click(); await settle();
+  await go("#/actions?kind=setup");
   const card = app().querySelector('article[data-key="setup"]');
   assert.ok(card);
   assert.match(card.querySelector(".qcard-head").textContent, /^Setup: 2 one-time actions$/);
@@ -861,4 +864,214 @@ test("Alerts on the 30 Nov night: the routine page changes say 'Worth a look' an
   for (const a of cards.slice(3)) assert.equal(a.querySelector(".qcard-head .chip").textContent, "Worth a look");
   for (const a of cards.slice(0, 3)) assert.equal(a.querySelector(".qcard-head .chip").textContent, "Warning");
   assert.equal(app().querySelector("[data-count]").className, "chip s-warn", "warnings that need a look: amber, not red");
+});
+
+/* ------------------------------------------------------------------ the Decision Center (#/actions) */
+const AM = globalThis.ActionModel;
+const cardEl = (key) => app().querySelector(`article[data-key="${key}"]`);
+
+test("#/actions: every status tab with its count, the impact, effort, risk and freshness chips, and 'Revenue unknown'", async () => {
+  await reload();
+  const t = await go("#/actions");
+  assert.equal(app().querySelector("h1").textContent, "Actions");
+  const tabs = app().querySelectorAll(".ac-status button").map((b) => b.textContent.replace(/ [\d,]+$/, ""));
+  assert.deepEqual(tabs, ["To decide", "In progress", "Applied", "Verified", "Reverted & closed"]);
+  const m = AM.build(S.summary, S.st, Date.now());
+  assert.equal(app().querySelector('.ac-status button[aria-pressed="true"]').textContent, `To decide ${m.counts.proposed}`);
+  const first = app().querySelector("article.ac-card");
+  for (const cls of ["ac-impact", "ac-effort", "ac-risk", "ac-fresh"]) assert.ok(first.querySelector(`.${cls}`), cls);
+  assert.match(t, /Revenue unknown/);
+  assert.ok(!/[$€£]\s?\d/.test(t), "no money without the owner's revenue data");
+  for (const k of ["proposed", "approved", "applied", "verified", "closed"]) {
+    await button(AM.STATUSES.find(([x]) => x === k)[1]).click(); await settle();
+    assert.equal(app().querySelector('.ac-status button[aria-pressed="true"]').textContent.replace(/ [\d,]+$/, ""), AM.STATUSES.find(([x]) => x === k)[1]);
+  }
+  for (const r of ["#/approvals", "#/prune", "#/cleanups", "#/links", "#/requests", "#/fixes"]) assert.ok(await go(r), `${r} still renders`);
+});
+
+test("#/actions: a gearuptofit link is approved one id at a time and never in a bulk approval", async () => {
+  await reload();
+  await go("#/actions?kind=link");
+  const strict = cardEl("link:gearuptofit.com");
+  assert.ok(strict, "the strict site's links have their own card");
+  assert.ok(!strict.querySelectorAll("button").some((b) => /^Approve all/.test(b.textContent)), "no Approve all on the strict site");
+  const m = AM.build(S.summary, S.st, Date.now());
+  assert.ok(!AM.bulkIds(m.cards, "link").some((id) => String(id).startsWith("g")), "gearuptofit ids are absent from the bulk ids");
+  clearSheets();
+  await button("Review each of 3", strict).click(); await settle();
+  const sheet = lastSheet();
+  assert.match(sheet.textContent, /Each change, one at a time/);
+  const before = posts("/api/link").length;
+  await sheet.querySelectorAll("button").find((b) => b.textContent === "Approve").click(); await settle();
+  assert.deepEqual(posts("/api/link").slice(before).map((c) => c.body), [{ ids: ["g1"], action: "approve" }]);
+  clearSheets();
+});
+
+test("#/actions: more than 50 prunes approve through the site-by-site sheet; a paused site cannot be approved", async () => {
+  await reload((summary, state) => { state.settings.sites_disabled = { value: ["mysticaldigits.com"], updated_at: "2026-11-30T09:00:00Z" }; });
+  await go("#/actions?kind=prune");
+  clearSheets();
+  const before = posts("/api/prune").length;
+  await button("Approve all 282…", cardEl("prune:efficientgptprompts.com")).click(); await settle();
+  assert.match(lastSheet().textContent, /Approve prunes/);
+  assert.match(lastSheet().textContent, /More than 50 at once are approved one site at a time/);
+  assert.equal(posts("/api/prune").length, before, "nothing is approved until the sheet is confirmed");
+  clearSheets();
+  const paused = cardEl("prune:mysticaldigits.com");
+  const approve = paused.querySelectorAll("button").find((b) => /^Approve all/.test(b.textContent));
+  assert.equal(approve.disabled, true);
+  assert.match(paused.textContent, /mysticaldigits\.com is paused in Settings: resume it to approve/);
+  await button("Approve all 3", cardEl("prune:micegoneguide.com")).click(); await settle();
+  assert.deepEqual(posts("/api/prune").slice(before).map((c) => c.body), [{ ids: ["micegoneguide.com-0", "micegoneguide.com-1", "micegoneguide.com-2"], action: "approve" }]);
+});
+
+test("#/actions: an inspection 20 days old marks the card stale; the evidence sheet names its source and date", async () => {
+  await reload((summary) => {
+    for (const r of summary.requests) r.evidence_at = { inspection: new Date(Date.now() - 20 * 86400e3).toISOString(), audit: null, gsc: null, bing: null };
+  });
+  await go("#/actions?kind=request");
+  const card = cardEl("requests");
+  assert.ok(card.querySelector(".ac-fresh").classList.contains("stale"));
+  assert.match(card.querySelector(".ac-fresh").textContent, /Google checked 20 d ago/);
+  clearSheets();
+  await button("Evidence", card).click(); await settle();
+  assert.match(lastSheet().textContent, /Google inspection · /);
+  assert.match(lastSheet().textContent, /Assumed 10% success rate; not measured yet./);
+  clearSheets();
+  await reload();
+  await go("#/actions?kind=request");
+  assert.ok(!cardEl("requests").querySelector(".ac-fresh").classList.contains("stale"));
+});
+
+test("#/actions?key= opens that card's evidence; Today's cards share the renderer and 'Show all' opens Actions", async () => {
+  await reload();
+  clearSheets();
+  await go("#/actions?key=prune:mysticaldigits.com");
+  await settle();
+  assert.equal(S.view.__actions.open, "prune:mysticaldigits.com");
+  assert.ok(lastSheet().querySelector('[data-evidence="prune:mysticaldigits.com"]'));
+  clearSheets();
+  await go("#/");
+  const cards = G.needsYou(S.summary, S.st, null, Date.now());
+  const need = cards.filter((c) => !c.optional);
+  assert.equal(app().querySelector(".verdict-text").textContent, G.verdict(S.summary, S.st, Date.now(), cards).text);
+  const drop = app().querySelector('article[data-key="site:traffic:google:plantastichaven.com"]');
+  assert.ok(drop.classList.contains("ac-card") && drop.querySelector(".ac-impact"), "the Decision Center's card, compact");
+  assert.equal(drop.querySelector(".ac-impact").textContent, "169 clicks/4 wks at stake · medium", "'high' needs a holdout");
+  assert.ok(drop.querySelectorAll("button").some((b) => b.textContent === "Evidence"));
+  const group = app().querySelector('article[data-key="site:collapse"]');
+  assert.equal(group.querySelector(".ac-impact"), null, "a card for several sites has no single impact");
+  assert.equal(app().querySelectorAll("a.btn").find((a) => /^Show all/.test(a.textContent)).textContent, `Show all ${need.length} in Actions`);
+});
+
+test("dismiss and snooze go to /api/action, hide the card, and Restore brings it back", async () => {
+  await reload((summary) => {
+    summary.sites.find((s) => s.site === "frenchyfab.com").opportunities = { close_to_top: 2, low_ctr: 0, long_tail: 0, gain: 30,
+      top: [{ kind: "close_to_top", src: "google", url: "https://frenchyfab.com/b/", query: "bulldog", pos: 6, impr: 300, gain: 30 }] };
+  });
+  NET.override["POST /api/action"] = (body) => {
+    const until = body.action === "snooze" ? new Date(Date.now() + body.days * 86400e3).toISOString() : null;
+    const rest = (S.st.action_state || []).filter((a) => a.key !== body.key);
+    return json(200, { ok: true, action_state: body.action === "restore" ? rest : [...rest, { key: body.key, site: body.site, status: body.action === "snooze" ? "snoozed" : "dismissed", until, updated_at: new Date().toISOString() }] });
+  };
+  try {
+    await go("#/actions?kind=growth");
+    const before = posts("/api/action").length;
+    await button("Snooze 7 days", cardEl("opps:frenchyfab.com")).click(); await settle();
+    assert.deepEqual(posts("/api/action").slice(before).map((c) => c.body), [{ key: "opps:frenchyfab.com", site: "frenchyfab.com", action: "snooze", days: 7 }]);
+    assert.equal(cardEl("opps:frenchyfab.com"), null, "gone from To decide");
+    await button("Reverted & closed").click(); await settle();
+    const hidden = cardEl("opps:frenchyfab.com");
+    assert.match(hidden.textContent, /Snoozed until/);
+    await button("Restore", hidden).click(); await settle();
+    assert.deepEqual(posts("/api/action").slice(-1)[0].body, { key: "opps:frenchyfab.com", site: "frenchyfab.com", action: "restore" });
+    assert.equal(AM.build(S.summary, S.st, Date.now()).byKey.get("opps:frenchyfab.com").segment, "proposed");
+    // Urgent cards have no dismiss or snooze at all.
+    await go("#/actions");
+    for (const a of app().querySelectorAll("article.ac-card").filter((x) => AM.build(S.summary, S.st, Date.now()).byKey.get(x.getAttribute("data-key"))?.tier === 0)) {
+      assert.ok(!a.querySelectorAll("button").some((b) => /^(Dismiss|Snooze)/.test(b.textContent)));
+    }
+  } finally { delete NET.override["POST /api/action"]; }
+});
+
+test("signature() moves with the verification upload and with action_state", async () => {
+  await reload();
+  const a = A.signature();
+  S.summary.verification = { at: "2026-11-30T10:00:00Z", cols: [], rows: [] };
+  const b = A.signature();
+  S.summary.verification.at = "2026-11-30T11:00:00Z";
+  const c = A.signature();
+  S.st.action_state = [{ key: "opps:frenchyfab.com", status: "snoozed", until: "2026-12-07T00:00:00Z" }];
+  const d = A.signature();
+  assert.equal(new Set([a, b, c, d]).size, 4);
+});
+
+test("the windowed list: a long list keeps only the cards near the screen", async () => {
+  await reload();
+  const box = vm.runInThisContext("h")("div", {});
+  const items = Array.from({ length: 800 }, (_, i) => i);
+  const list = vm.runInThisContext("ActionsUI").vlist(box, items, (i) => vm.runInThisContext("h")("article", { text: `card ${i}` }), { estimate: 168, overscan: 6 });
+  const drawn = box.querySelectorAll("article").length;
+  assert.ok(drawn > 0 && drawn <= 20, `${drawn} drawn of 800`);
+  assert.ok(Number.parseFloat(box.childNodes[2].style.height) > 100000, "the bottom spacer keeps the scroll height");
+  list.detach();
+});
+
+test("D4: 601 prune rows keep at most about 60 cards in the page; the bulk count still covers all 601", async () => {
+  await reload((summary, state) => { state.prunes = Array.from({ length: 601 }, (_, i) => pruneRow(`p${i}`, "frenchyfab.com")); });
+  await go("#/prune?site=frenchyfab.com");
+  const cards = app().querySelectorAll("article").length;
+  assert.ok(cards > 0 && cards <= 60, `${cards} cards in the page for 601 rows`);
+  assert.ok(!button("Show "), "a windowed list has no Show-more pager");
+  assert.ok(button("Approve all 601"), "the bulk action counts every row, drawn or not");
+  // A short list keeps the pager.
+  await reload((summary, state) => { state.prunes = Array.from({ length: 30 }, (_, i) => pruneRow(`s${i}`, "frenchyfab.com")); });
+  await go("#/prune?site=frenchyfab.com");
+  assert.equal(app().querySelectorAll("article").length, 20);
+  assert.ok(button("Show 10 more"));
+});
+
+test("D5: the site table says 'Traffic score' (not money), and the Odds title claims a calibrated chance only when it is", async () => {
+  const th = (label) => app().querySelectorAll("th").find((x) => x.textContent === label);
+  await reload((summary) => { delete summary.model; });
+  await go("#/site/tenderatlas.shop");
+  assert.ok(!th("Value"), "no 'Value' column");
+  assert.equal(th("Traffic score").getAttribute("title"), "5 per click + 0.05 per impression + small bonuses; not money");
+  assert.equal(th("Odds").getAttribute("title"), "Estimated chance Google indexes it (model trained on your sites)");
+  await reload((summary) => { summary.model = { n: 900, live: { calibrated: false } }; });
+  await go("#/site/tenderatlas.shop");
+  assert.equal(th("Odds").getAttribute("title"), "Estimated chance Google indexes it (model trained on your sites)");
+  await reload((summary) => { summary.model = { n: 900, live: { calibrated: true } }; });
+  await go("#/site/tenderatlas.shop");
+  assert.equal(th("Odds").getAttribute("title"), "Chance Google's next look (within about a week) finds it indexed, calibrated on recent verdicts");
+});
+
+test("D3: a dismissal on another device reaches this one at its next poll, through the state version alone", async () => {
+  await reload((summary) => {
+    summary.sites.find((s) => s.site === "frenchyfab.com").opportunities = { close_to_top: 2, low_ctr: 0, long_tail: 0, gain: 30,
+      top: [{ kind: "close_to_top", src: "google", url: "https://frenchyfab.com/b/", query: "bulldog", pos: 6, impr: 300, gain: 30 }] };
+  });
+  const stateReads = (from) => NET.calls.slice(from).filter((c) => c.url === "/api/state").length;
+  const bump = (etag, rows) => { NET.state = { ...NET.state, action_state: rows }; NET.stateEtag = etag; NET.status = { ...NET.status, state_etag: etag }; };
+  try {
+    await go("#/actions?kind=growth");
+    assert.ok(cardEl("opps:frenchyfab.com"));
+    let n = NET.calls.length;
+    await A.poll(); await settle();
+    assert.equal(stateReads(n), 0, "same version: the poll reads /api/status only");
+    // The phone dismissed it: the server's row and version moved.
+    bump('"s2-2-1"', [{ key: "opps:frenchyfab.com", site: "frenchyfab.com", status: "dismissed", until: null, updated_at: iso(Date.now()) }]);
+    n = NET.calls.length;
+    await A.poll(); await settle();
+    assert.equal(stateReads(n), 1, "one /api/state read for the new version");
+    assert.equal(cardEl("opps:frenchyfab.com"), null, "hidden here too");
+    // Restored on the phone: back at the next poll.
+    bump('"s2-3-1"', []);
+    n = NET.calls.length;
+    await A.poll(); await settle();
+    assert.equal(stateReads(n), 1);
+    assert.equal(AM.build(S.summary, S.st, Date.now()).byKey.get("opps:frenchyfab.com").segment, "proposed");
+    await go("#/actions?kind=growth&site=frenchyfab.com"); // the kind list lost 'growth' while it was hidden
+    assert.ok(cardEl("opps:frenchyfab.com"));
+  } finally { bump('"s2-1-1"', []); }
 });

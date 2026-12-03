@@ -69,7 +69,17 @@
   /* ---------------------------------------------------------------- small helpers */
   const array = (v) => (Array.isArray(v) ? v : []);
   const num = (n) => (Number.isFinite(Number(n)) ? Math.max(0, Number(n)) : 0);
+  /** Minutes for one item: the engine's own effort_min when it sent one, else this file's constant. */
+  const effort = (x, d) => (x && typeof x.effort_min === "number" && Number.isFinite(x.effort_min) && x.effort_min >= 0 ? x.effort_min : d);
+  /** " (about EUR 12-40)" for an item that carries money (only one whose site value is known does), else "". */
+  const moneyNote = (x) => {
+    if (!x || x.money === null || x.money === undefined || !Number.isFinite(Number(x.money)) || !/^[A-Z]{3}$/.test(x.currency || "")) return "";
+    const lo = Number.isFinite(Number(x.money_lo)) && x.money_lo !== null ? Number(x.money_lo) : Number(x.money);
+    const hi = Number.isFinite(Number(x.money_hi)) && x.money_hi !== null ? Number(x.money_hi) : Number(x.money);
+    return lo === hi ? ` (about ${x.currency} ${fmtN(lo)})` : ` (about ${x.currency} ${fmtN(lo)}-${fmtN(hi)})`;
+  };
   const fmt = (n) => Number(n || 0).toLocaleString("en-US");
+  const fmtN = (n) => fmt(Math.round(n));
   const plural = (n, one, many) => `${fmt(n)} ${n === 1 ? one : many || `${one}s`}`;
   const setting = (state, name, fallback) => {
     const entry = ((state || {}).settings || {})[name];
@@ -469,7 +479,10 @@
           href: siteHref("crawl", s.site), title: `Googlebot gets server errors on ${s.site}`,
           why: `${fmt(bad)} of ${fmt(cr.googlebot_7d)} Googlebot fetches in 7 days got a server error or "too many requests". Google slows its crawling of a site that does this.` });
       }
-      const blocked = array((s.ai_access || {}).search_blocked);
+      // Only from a check in the last 48 hours, the same rule as the Growth card: an old check does not prove a block today.
+      const aiAge = c.now - Date.parse((s.ai_access || {}).checked_at || "");
+      const aiFresh = Number.isFinite(aiAge) && aiAge >= -300000 && aiAge <= 48 * 3600000;
+      const blocked = aiFresh ? array((s.ai_access || {}).search_blocked) : [];
       const search = blocked.filter((b) => /googlebot|bingbot/i.test(b));
       const other = blocked.filter((b) => !/googlebot|bingbot/i.test(b));
       if (search.length) {
@@ -567,7 +580,7 @@
       const gain = reqs.reduce((g, r) => g + rate * (1 - (r.odds === "" || r.odds === null || r.odds === undefined ? 0.2 : Number(r.odds))), 0);
       const sitesIn = Object.keys(bySite(reqs));
       add({ key: "requests", kind: "requests", tier: 1, rank: 5, optional: true, site: sitesIn.length === 1 ? sitesIn[0] : null, gain,
-        minutes: reqs.length, cta: "Request", href: "#/requests", count: reqs.length, items: reqs,
+        minutes: reqs.reduce((m, r) => m + effort(r, 1), 0), cta: "Request", href: "#/requests", count: reqs.length, items: reqs,
         title: `Request indexing for ${plural(reqs.length, "page")} today`,
         why: "Today's best pages across all sites: Google has not crawled them, or they changed since it did. Optional, about a minute each." });
     }
@@ -576,15 +589,18 @@
       if (o && o.gain >= 5) {
         const n = num(o.close_to_top) + num(o.low_ctr) + num(o.long_tail);
         const top = array(o.top).find((x) => x.kind !== "split");
+        const per = (kind, d) => effort(array(o.top).find((x) => x.kind === kind), d);
         add({ key: `opps:${s.site}`, kind: "opportunities", tier: 1, rank: 5, site: s.site, clicks: o.gain,
-          minutes: num(o.close_to_top) * 30 + num(o.long_tail) * 30 + num(o.low_ctr) * 10, cta: "See opportunities", href: siteHref("growth", s.site),
+          minutes: num(o.close_to_top) * per("close_to_top", 30) + num(o.long_tail) * per("long_tail", 30) + num(o.low_ctr) * per("low_ctr", 10),
+          cta: "See opportunities", href: siteHref("growth", s.site),
           title: `${plural(n, "page")} on ${s.site} close to the top or rarely clicked`,
-          why: top ? `Biggest: “${top.query}” on ${ENGINE[top.src] || top.src}, position ${top.pos}, ${fmt(top.impr)} impressions in 4 weeks (about +${fmt(Math.round(num(top.gain)))} clicks).`
+          why: top ? `Biggest: “${top.query}” on ${ENGINE[top.src] || top.src}, position ${top.pos}, ${fmt(top.impr)} impressions in 4 weeks (about +${fmt(Math.round(num(top.gain)))} clicks)${moneyNote(top)}.`
             : "Pages already shown for these searches, where one specific change is most likely to pay." });
       }
       if (o && o.engine_gap) {
         const un = num(o.engine_gap_unindexed);
-        add({ key: `gap:${s.site}`, kind: "engine_gap", tier: 1, rank: 5, site: s.site, minutes: o.engine_gap * 15, cta: "See pages",
+        add({ key: `gap:${s.site}`, kind: "engine_gap", tier: 1, rank: 5, site: s.site, cta: "See pages",
+          minutes: o.engine_gap * effort(array(o.top).find((x) => x.kind === "engine_gap"), 15),
           href: siteHref("growth", s.site, "&kind=engine_gap"),
           title: `${plural(o.engine_gap, "page")} on ${s.site} rank${o.engine_gap === 1 ? "s" : ""} on Bing but not on Google`,
           why: `Bing shows ${o.engine_gap === 1 ? "it" : "them"} in its top 8 for a search` + (un ? `; Google has not indexed ${un === o.engine_gap ? (un === 1 ? "it" : "any of them") : `${un} of them`}` : "") +
@@ -669,7 +685,7 @@
         const gain = num(p.pages) * (n / p.n);
         if (!n || gain < 0.2) continue;
         const flag = { fix_trust: "TRUST_RISK", differentiate: "NEAR_DUPLICATE" }[action];
-        add({ key: `content:${action}:${s.site}`, kind: "content", tier: 3, site: s.site, gain, minutes: n * MIN_PER_PAGE[action],
+        add({ key: `content:${action}:${s.site}`, kind: "content", tier: 3, site: s.site, gain, minutes: n * effort(p, MIN_PER_PAGE[action]),
           title: `${title}: ${plural(n, "page")} on ${s.site}`, why, cta: flag ? "See pages" : "Top pages",
           href: flag ? `#/site/${encodeURIComponent(s.site)}?flag=${flag}` : siteHref("plan", s.site, `&action=${action}`) });
       }
