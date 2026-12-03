@@ -470,3 +470,549 @@ def save(db, url, feats, terms):
     db.execute("INSERT OR REPLACE INTO aeo_pages(url, version, digest, extracted_at, changed_at, data, terms) "
                "VALUES(?,?,?,?,?,?,?)", (url, VERSION, d, now, now, memo._pack(feats), terms))
     return True
+
+
+# ---------------------------------------------------------------- the readiness estimate, offline, per site
+
+LABEL = "Estimate from page HTML, not a measurement of AI citations"
+OBSERVED_WHY = "No AI crawler or referral data is read yet"
+SIGNALS = ("A1", "A2", "A3", "A4", "B1", "B2", "B3", "C", "D1", "D2", "D3", "E1", "E2", "E3")
+POINTS = {"A1": 12, "A2": 6, "A3": 8, "A4": 4, "B1": 12, "B2": 8, "B3": 5, "C": 15, "D1": 5, "D2": 5, "D3": 5,
+          "E1": 5, "E2": 5, "E3": 5}
+B_SIGNALS = ("B1", "B2", "B3")
+B_CAP = 0.5                     # claims to verify: sourcing earns at most half its points
+WEAK, STRONG = 40, 70           # bands: below 40 weak, 40-69 partial, 70 and up strong
+WORTH_SCORE, WORTH_MIN_IMPR, WORTH_MAX, PAGES_MAX = 50, 100, 50, 300
+ENTITY_MIN_IMPR, ENTITY_SHARE, ENTITY_MAX_QUERIES, TYPO_RATIO = 20, 0.8, 30, 0.85
+MISSING_MIN_IMPR, MISSING_SHARE, MISSING_ALONE_IMPR, MISSING_MAX = 20, 0.05, 50, 10
+UNSOURCED_SHARE = 0.1           # below this share of sourced statistics a page earns nothing for them
+UNSOURCED_DECISION = 10         # pages with unsourced statistics before the owner is asked to look
+PRIMARY_TYPES = {"Article", "BlogPosting", "NewsArticle", "HowTo", "FAQPage", "QAPage", "Product", "Review", "Recipe",
+                 "DefinedTerm", "Dataset", "SoftwareApplication", "WebApplication", "Service", "Course", "Event",
+                 "LocalBusiness"}
+# Queries that name a search operator, a website or a platform say nothing about the page's subject.
+OPERATOR = re.compile(r"\b(?:site|filetype|inurl|intitle|intext|related|cache):|\.(?:com|org|net|io|shop)\b|"
+                      r"\b(?:reddit|quora|youtube|wikipedia|facebook|instagram|tiktok|pinterest)\b", re.I)
+GENERIC_WORDS = """would could should getting get got lot lots good best better much many give gave out his her their them
+they old new having make made way thing things really need want like using use used does doing done say said something
+anything everything someone people person year years day days time times tell know"""
+CLAIM_TEXT = {"date_future": "structured data gives a date in the future",
+              "foreign_site": "structured data names another of your sites",
+              "team_author": "structured data names a team or a website as the author"}
+_generic = None
+
+
+def generic():
+    global _generic
+    if _generic is None:
+        from .links import stem
+        _generic = frozenset(stem(w) for w in GENERIC_WORDS.split())
+    return _generic
+
+
+def observed(db, site):
+    """Observed AI activity (crawler fetches, visits from AI answers). Nothing reads it yet: say so, never guess."""
+    return {"measured": False, "why": OBSERVED_WHY}
+
+
+def _plural(n, one, many=None):
+    return f"{n:,} {one if n == 1 else many or one + 's'}"
+
+
+def _clip(text, n):
+    text = text or ""
+    if "\n" in text or "  " in text or "\t" in text:
+        text = re.sub(r"\s+", " ", text).strip()
+    return text if len(text) <= n else text[:n - 1].rstrip() + "…"
+
+
+def person_name(f, site_host=""):
+    """(name, why not) for the page's author: a person's name from structured data, the author meta or the byline."""
+    a = f.get("author") or {}
+    names = [n for n in (a.get("person"), a.get("meta"), a.get("rel_author")) if n]
+    for n in names:
+        if not team_like(n, site_host) and re.search(r"[^\W\d_]", n) and len(n) <= 80:
+            return n, None
+    return None, (names[0] if names else None)
+
+
+def _claims(f, a):
+    sch = f.get("schema") or {}
+    claims = []
+    if a.get("trust"):
+        try:
+            kinds = sorted({h.get("kind") for h in json.loads(a["trust"]) if isinstance(h, dict) and h.get("kind")})
+        except (ValueError, TypeError):
+            kinds = []
+        claims.append("phrases to verify: " + (", ".join(kinds) if kinds else "see the page"))
+    return claims + [CLAIM_TEXT[k] for k in ("date_future", "foreign_site", "team_author") if sch.get(k)]
+
+
+def score_page(f, a, ent, site_host="", now=None, explain=True):
+    """One page's estimate: {score 0-100, got {signal: points earned or None without data}, failed [signals], evidence
+    {signal: plain words} (only with explain), claims [what to verify]}. Signals without data are left out of the 100,
+    so the score is a share of what could be judged. a: the page's audit facts {trust, jsonld, jsonld_errors}."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    lead, src, st = f.get("lead") or {}, f.get("sources") or {}, f.get("stats") or {}
+    sch, hd, dates = f.get("schema") or {}, f.get("headings") or {}, f.get("dates") or {}
+    n_lead = lead.get("first_para_words") or 0
+    answered = (f.get("questions") or {}).get("answered") or 0
+    lists, tables = f.get("lists") or 0, f.get("tables") or 0
+    auth = src.get("auth_domains") or []
+    s_n, s_ok = st.get("sentences") or 0, st.get("attributed") or 0
+    name, other = person_name(f, site_host)
+    shown = [x for x in (dates.get("published"), dates.get("modified")) if x]
+    future = [x for x in shown if _future(x, now)]
+    own = (f.get("images") or {}).get("own") or 0
+    blocks, bad = a.get("jsonld"), a.get("jsonld_errors") or 0
+    primary = [t for t in sch.get("types") or [] if t in PRIMARY_TYPES]
+    h2, skipped, h1 = hd.get("h2") or 0, hd.get("skipped") or 0, hd.get("h1_total") or 0
+    got = {
+        "A1": POINTS["A1"] if lead.get("before_h2") and 20 <= n_lead <= 80 else 0,
+        "A2": POINTS["A2"] if f.get("definition") else 0,
+        "A3": 8 if answered >= 3 else 4 if answered >= 1 else 0,
+        "A4": POINTS["A4"] if lists or tables else 0,
+        "B1": 12 if len(auth) >= 2 else 8 if auth else 0,
+        "B2": None if s_n < 3 else 8 if s_ok / s_n >= 0.5 else 4 if s_ok / s_n >= UNSOURCED_SHARE else 0,
+        "B3": POINTS["B3"] if src.get("refs_heading") else 0,
+        "C": None if ent is None else POINTS["C"] * ent["coverage"],
+        "D1": POINTS["D1"] if name else 0,
+        "D2": POINTS["D2"] if shown and not future else 0,
+        "D3": POINTS["D3"] if own else 0,
+        "E1": None if blocks is None else POINTS["E1"] if blocks and not bad else 0,
+        "E2": POINTS["E2"] if primary else 0,
+        "E3": POINTS["E3"] if h2 >= 2 and not skipped and h1 <= 1 else 0,
+    }
+    claims = _claims(f, a)
+    earned = sum(v for k, v in got.items() if v is not None and k not in B_SIGNALS)
+    b_avail = sum(POINTS[k] for k in B_SIGNALS if got[k] is not None)
+    b_earned = sum(got[k] for k in B_SIGNALS if got[k] is not None)
+    if claims:
+        b_earned = min(b_earned, B_CAP * b_avail)
+    available = sum(POINTS[k] for k in SIGNALS if got[k] is not None)
+    score = round(100 * (earned + b_earned) / available) if available else 0
+    failed = [k for k in SIGNALS if got[k] is not None and got[k] < POINTS[k] - 1e-9] + (["claims"] if claims else [])
+    out = {"score": score, "got": got, "failed": failed, "evidence": None, "claims": claims}
+    if not explain:
+        return out
+
+    d, ext = f.get("definition"), src.get("ext_domains") or 0
+    ex = (st.get("unattributed_examples") or [None])[0]
+    miss = ", ".join(f"{w} ({i:,})" for w, i in (ent or {}).get("missing_terms", [])[:3])
+    ev = {
+        "A1": (f"Opening paragraph of {n_lead} words before the first section" if got["A1"] else
+               "No opening paragraph" if not n_lead else
+               f"The first paragraph ({n_lead} words) comes after the first section heading" if not lead.get("before_h2")
+               else f"Opening paragraph has {n_lead} words (20 to 80 is easiest to quote)"),
+        "A2": f'Says what it is: "{_clip(d, 100)}"' if d else 'No sentence near the top says what the topic is ("X is a ...")',
+        "A3": (f"{_plural(answered, 'question heading')} answered right below"
+               + ("" if answered >= 3 else " (3 or more earn full points)") if answered else
+               "No question headings answered right below them"),
+        "A4": f"{_plural(lists, 'list')}, {_plural(tables, 'table')}" if got["A4"] else "No list or table",
+        "B1": (_clip("Links to trusted sources: " + ", ".join(auth), 120) if len(auth) >= 2 else
+               f"Links to one trusted source, {auth[0]} (two or more earn full points)" if auth else
+               "No links to trusted sources (government, university, medical or reference sites)"
+               + (f"; {_plural(ext, 'other site')} linked" if ext else "")),
+        "B2": (f"{_plural(s_n, 'statistic')}: fewer than 3, not scored" if got["B2"] is None else
+               _clip(f"{s_ok} of {s_n} statistics name or link a source"
+                     + (f', for example not: "{ex}"' if ex and got["B2"] < 8 else ""), 160)),
+        "B3": "Has a Sources or References section" if got["B3"] else "No Sources or References section",
+        "C": ("Fewer than 20 search impressions: not scored" if ent is None else
+              _clip(f"Uses the words of {round(ent['coverage'] * 100)}% of its search impressions"
+                    + (f"; missing: {miss}" if miss else ""), 160)),
+        "D1": (_clip(f"Author: {name}", 120) if name else
+               _clip(f"The author shown is a team or a website, not a person: {other}", 120) if other else
+               "No named author"),
+        "D2": (f"The page's date is in the future: {future[0][:10]}" if future else
+               "No publish or update date" if not shown else
+               "Dated " + dates["published"][:10] + (f", updated {dates['modified'][:10]}" if dates.get("modified") else "")
+               if dates.get("published") else f"Updated {dates['modified'][:10]}"),
+        "D3": f"{_plural(own, 'image')} hosted on the site" if own else "No image hosted on the site",
+        "E1": ("Structured data not checked yet" if blocks is None else
+               f"{_plural(blocks, 'structured-data block')}, all readable" if got["E1"] else
+               "No structured data" if not blocks else f"{bad} of {blocks} structured-data blocks cannot be read"),
+        "E2": (f"Page type: {', '.join(primary[:3])}" if primary else
+               "No main page type in the structured data (Article, FAQ, How-to, Product ...)"),
+        "E3": (f"{h2} section headings, in order, one main title" if got["E3"] else
+               "Fewer than 2 section headings" if h2 < 2 else
+               "Heading levels skip a step (for example H2 to H4)" if skipped else
+               f"{h1} main titles (H1); one is clearer"),
+    }
+    if claims:
+        ev["claims"] = _clip("Claims to verify: " + "; ".join(claims), 160)
+    out["evidence"] = ev
+    return out
+
+
+def band(score):
+    return "weak" if score < WEAK else "partial" if score < STRONG else "strong"
+
+
+_LETTERS = "abcdefghijklmnopqrstuvwxyz0123456789"
+_LETTER = {c: i for i, c in enumerate(_LETTERS)}      # anything else shares bucket 36
+_LUT = None
+
+
+class Vocab:
+    """A page's word stems, and whether a query word is on the page: the same stem, a longer word holding it ('house'
+    in 'houseplant', at least 3 characters longer), or a typo of a page word ('pinterst' for 'pinterest'; difflib
+    ratio >= TYPO_RATIO). The typo test is the one difflib.get_close_matches makes. Only page words of a near length
+    with enough letters in common (an upper bound on the ratio, computed for them all at once with numpy) reach the
+    slow comparison."""
+
+    def __init__(self, have):
+        self.have = have if isinstance(have, (set, frozenset)) else set(have)
+        self.cache = {}
+        self.words = self.mat = self.lens = None
+        self.joined = {}                         # min length -> the page words that long, joined by newlines
+
+    def __contains__(self, t):
+        if t in self.have:
+            return True
+        hit = self.cache.get(t)
+        if hit is None:
+            hit = self.cache[t] = self._longer(t) or self._typo(t)
+        return hit
+
+    def _sorted(self):
+        import numpy as np
+        if self.words is None:
+            self.words = sorted(self.have, key=len)          # order within a length does not change the answer
+            self.lens = np.array([len(w) for w in self.words], dtype=np.int64)
+        return self.words
+
+    def _longer(self, t):
+        import numpy as np
+        need = len(t) + 3
+        text = self.joined.get(need)
+        if text is None:
+            words = self._sorted()
+            text = self.joined[need] = "\n".join(words[int(np.searchsorted(self.lens, need, "left")):])
+        return t in text                         # stems hold no newline, so a hit lies inside one long enough word
+
+    @staticmethod
+    def _counts(words):
+        """Letter counts, letter-major: row c holds each word's count of letter c (a-z, 0-9, 36 for anything else)."""
+        import numpy as np
+        global _LUT
+        if _LUT is None:
+            _LUT = np.full(256, 36, dtype=np.int64)
+            _LUT[np.frombuffer(_LETTERS.encode(), dtype=np.uint8)] = np.arange(36)
+        data = _LUT[np.frombuffer("".join(words).encode("ascii", "replace"), dtype=np.uint8)]
+        cols = np.repeat(np.arange(len(words)), [len(w) for w in words])
+        counts = np.bincount(data * len(words) + cols, minlength=37 * len(words)).reshape(37, len(words))
+        return np.minimum(counts, 255).astype(np.uint8)
+
+    def _typo(self, t):
+        import difflib
+        import numpy as np
+        if not self.have:
+            return False
+        words = self._sorted()
+        if self.mat is None:
+            self.mat = self._counts(words)
+        # ratio = 2 * matches / (len(a) + len(b)) <= 2 * min(len) / (len(a) + len(b)): only words of a near length can
+        # reach TYPO_RATIO, and they sit together in the length-sorted columns.
+        n, r = len(t), TYPO_RATIO
+        lo = int(np.searchsorted(self.lens, r * n / (2 - r) - 1e-9, "left"))
+        hi = int(np.searchsorted(self.lens, (2 - r) * n / r + 1e-9, "right"))
+        if lo >= hi:
+            return False
+        mine = {}
+        for ch in t:
+            k = _LETTER.get(ch, 36)
+            mine[k] = mine.get(k, 0) + 1
+        rows = list(mine)
+        common = np.minimum(self.mat[rows, lo:hi], np.array([min(mine[k], 255) for k in rows], np.uint8)[:, None])
+        near = np.nonzero(2.0 * common.sum(axis=0, dtype=np.int64) >= r * (self.lens[lo:hi] + n))[0] + lo
+        if not len(near):
+            return False
+        sm = difflib.SequenceMatcher()
+        sm.set_seq2(t)
+        for i in near:
+            sm.set_seq1(words[i])
+            if sm.ratio() >= TYPO_RATIO:
+                return True
+        return False
+
+
+def entity(queries, have):
+    """How much of a page's search demand its words cover. queries: {query: impressions} (Google and Bing merged);
+    have: the page's word stems. None below ENTITY_MIN_IMPR impressions of real queries; else {coverage (share of the
+    chosen queries' impressions whose topic words are all on the page), missing_terms [[word, impressions]], impr,
+    queries (how many were read)}."""
+    from .links import _topical, tokens
+    qs = {q: i for q, i in queries.items() if i and i > 0 and not OPERATOR.search(q)}
+    tot = sum(qs.values())
+    if tot < ENTITY_MIN_IMPR:
+        return None
+    chosen, acc = [], 0
+    for q, i in sorted(qs.items(), key=lambda kv: (-kv[1], kv[0])):
+        chosen.append((q, i))
+        acc += i
+        if acc >= ENTITY_SHARE * tot or len(chosen) >= ENTITY_MAX_QUERIES:
+            break
+    gen, vocab = generic(), have if isinstance(have, Vocab) else Vocab(have)
+    covered, missing, qcount = 0, {}, {}
+    for q, i in chosen:
+        words = list(dict.fromkeys(t for t, _, _ in tokens(q) if _topical(t) and t not in gen))
+        absent = [t for t in words if t not in vocab]
+        if not absent:
+            covered += i
+        for t in absent:
+            missing[t] = missing.get(t, 0) + i
+            qcount[t] = qcount.get(t, 0) + 1
+    bar = max(MISSING_MIN_IMPR, MISSING_SHARE * tot)
+    material = sorted(((t, n) for t, n in missing.items() if n >= bar and (qcount[t] >= 2 or n >= MISSING_ALONE_IMPR)),
+                      key=lambda x: (-x[1], x[0]))
+    return {"coverage": covered / sum(i for _, i in chosen), "missing_terms": [[t, n] for t, n in material[:MISSING_MAX]],
+            "impr": tot, "queries": len(chosen)}
+
+
+def site_queries(db, site):
+    """{url: {query: impressions}} for a site, Google and Bing rows of the same (lower-cased) query added up."""
+    out = {}
+    for url, q, impr in db.execute("SELECT url, query, impr FROM page_queries WHERE site=?", (site,)):
+        if not q or not impr:
+            continue
+        key = re.sub(r"\s+", " ", q).strip().lower()
+        page = out.setdefault(url, {})
+        page[key] = page.get(key, 0) + impr
+    return out
+
+
+def entity_for(db, site, url, have):
+    return entity(site_queries(db, site).get(url) or {}, have)
+
+
+_DROP = re.compile(r"<(script|style)\b.*?</\1\s*>|<!--.*?-->", re.S | re.I)
+_TAG = re.compile(r"<[^>]+>|\[/?[A-Za-z][\w-]*[^\]\n]{0,300}\]")
+
+
+def post_terms(raw):
+    """Word stems of a stored WordPress post (raw content), for pages read before the audit kept their words."""
+    import html as htmlmod
+    from .links import tokens
+    text = htmlmod.unescape(_TAG.sub(" ", _DROP.sub(" ", raw)))
+    return sorted({t for t, _, _ in tokens(" ".join(set(text.split())))})
+
+
+def _search_bot_groups(rp):
+    """[(crawler names, their robots.txt group)] for the search crawlers, grouped by the group that applies to them and
+    leaving out Googlebot's group: every scored page passed the audit's Googlebot check against the same file, so that
+    group blocks none of them. One check per remaining group and page."""
+    from .aiaccess import BOTS
+
+    def group(name):
+        try:
+            k = next((k for k, e in enumerate(rp.entries) if e.applies_to(name)), None)
+            return (k, rp.entries[k]) if k is not None else ("*", rp.default_entry)
+        except Exception:                        # a robotparser without these internals: one check per crawler
+            return name, None
+    google = group("Googlebot")[0]
+    groups = {}
+    for name, role, _ua in BOTS:
+        key, entry = group(name)
+        if role == "search" and key != google:
+            groups.setdefault(key, ([], entry))[0].append(name)
+    return list(groups.values())
+
+
+def _blocked(rp, name, entry, urls):
+    """How many urls robots.txt blocks for crawler name. A url can only be blocked by a Disallow line whose path (up
+    to its first %-escape) appears in it, so only those urls, and urls robotparser would re-encode, reach its check."""
+    keys = None
+    try:
+        if entry is not None and not rp.disallow_all and not rp.allow_all:
+            keys = [line.path.split("%")[0] for line in entry.rulelines if not line.allowance]
+            if "*" in keys:
+                keys = None
+        elif entry is None and rp.default_entry is None and not rp.disallow_all:
+            return 0
+    except AttributeError:
+        keys = None
+    n = 0
+    for u in urls:
+        if keys is not None and u.isascii() and "%" not in u and not any(k in u for k in keys):
+            continue
+        n += not rp.can_fetch(name, u)
+    return n
+
+
+def access(db, site, urls):
+    """Can search and AI-answer crawlers read the pages? Shown beside the estimate, never mixed into it: the home-page
+    evidence (aiaccess.summary) and, per indexable page, the stored robots.txt for each search crawler."""
+    from . import aiaccess, audit, store
+    s = aiaccess.summary(db, site) or {}
+    out = {"checked_at": s.get("checked_at"), "search_blocked": s.get("search_blocked") or [],
+           "search_unknown": s.get("search_unknown") or [], "search_robots_only": s.get("search_robots_only") or [],
+           "training_blocked": s.get("training_blocked") or [], "robots_read": False, "pages_checked": 0,
+           "pages_blocked": {}}
+    robots = store.get_meta(db, site).get("robots")
+    if robots is None:
+        return out
+    rp = audit.robots_parser(robots)
+    blocked = {}
+    for names, entry in _search_bot_groups(rp):
+        n = _blocked(rp, names[0], entry, urls)
+        for name in names:
+            if n:
+                blocked[name] = n
+    out.update(robots_read=True, pages_checked=len(urls), pages_blocked=blocked)
+    return out
+
+
+ELIGIBLE_SQL = """
+SELECT u.url, a.title, a.h1, a.trust, a.jsonld, a.jsonld_errors,
+       COALESCE(p.gsc_impr, 0) + COALESCE(p.bing_impr, 0) AS impr, e.version, e.data, e.extracted_at,
+       e.terms IS NOT NULL AS has_terms
+  FROM urls u JOIN audits a ON a.url = u.url LEFT JOIN aeo_pages e ON e.url = u.url LEFT JOIN perf p ON p.url = u.url
+ WHERE u.site = ? AND a.status = 200 AND a.noindex = 0 AND COALESCE(a.canonical_state, '') != 'other'
+   AND a.robots_google = 1 AND a.ctype LIKE '%html%'"""
+
+
+def _page_stems(db, site, url, row, has_terms, posts):
+    from .links import tokens
+    have = set()
+    if has_terms:
+        blob = db.execute("SELECT terms FROM aeo_pages WHERE url=?", (url,)).fetchone()[0]
+        try:
+            have = set(zlib.decompress(blob).decode("utf-8").split())
+        except (zlib.error, TypeError, UnicodeDecodeError):
+            have = set()
+    if not have:
+        have = set(posts().get(url) or ())
+    if not have:
+        return None
+    have.update(t for t, _, _ in tokens(f"{row['title'] or ''} {row['h1'] or ''}"))
+    return have
+
+
+def analyze(db, site):
+    """The site's answer-readiness estimate (contract: the 'aeo' part). Indexable pages only: a page that is noindexed,
+    canonical to another page, blocked for Google or not HTML is never scored, which respects intentional noindex.
+    Indexable pages the audit has not read since this started count as pages_without_features."""
+    now = dt.datetime.now(dt.timezone.utc)
+    site_host = bare(site.split("://")[-1].split("/")[0])
+    rows = db.execute(ELIGIBLE_SQL, (site,)).fetchall()
+    queries = None
+    post_cache = {}
+
+    def posts():                                # stored WordPress posts' stems, computed once per changed post
+        if "v" not in post_cache:
+            post_cache["v"] = memo.per_post(db, site, "aeo_terms", VERSION, post_terms)
+        return post_cache["v"]
+
+    pages, without, pass_n, avail_n = [], 0, dict.fromkeys(SIGNALS, 0), dict.fromkeys(SIGNALS, 0)
+    flags = {"unsourced_stats": 0, "future_schema_dates": 0, "foreign_site_schema": 0, "team_author": 0, "trust_claims": 0}
+    flag_pages = {k: [] for k in flags}
+    features_at = None
+    for r in rows:
+        if r["data"] is None or r["version"] != VERSION:
+            without += 1
+            continue
+        try:
+            f = memo._unpack(r["data"])
+        except (zlib.error, ValueError, TypeError):
+            without += 1
+            continue
+        if queries is None:
+            queries = site_queries(db, site)
+        ent = None
+        q = queries.get(r["url"])
+        if q and sum(q.values()) >= ENTITY_MIN_IMPR:
+            have = _page_stems(db, site, r["url"], r, r["has_terms"], posts)
+            ent = entity(q, have) if have else None
+        facts = {"trust": r["trust"], "jsonld": r["jsonld"], "jsonld_errors": r["jsonld_errors"]}
+        s = score_page(f, facts, ent, site_host, now, explain=False)
+        for k in SIGNALS:
+            if s["got"][k] is not None:
+                avail_n[k] += 1
+                pass_n[k] += s["got"][k] >= POINTS[k] - 1e-9
+        st, sch = f.get("stats") or {}, f.get("schema") or {}
+        hits = {"unsourced_stats": (st.get("sentences") or 0) >= 3
+                and (st.get("attributed") or 0) / st["sentences"] < UNSOURCED_SHARE,
+                "future_schema_dates": bool(sch.get("date_future")), "foreign_site_schema": bool(sch.get("foreign_site")),
+                "team_author": bool(sch.get("team_author")), "trust_claims": bool(r["trust"])}
+        for k, hit in hits.items():
+            if hit:
+                flags[k] += 1
+                if len(flag_pages[k]) < 5:
+                    flag_pages[k].append(r["url"])
+        features_at = max(features_at or "", r["extracted_at"] or "") or None
+        page = {"url": r["url"], "title": r["title"] or "", "impr": r["impr"], "score": s["score"], "failed": s["failed"],
+                "evidence": None, "missing_terms": (ent or {}).get("missing_terms") or []}
+        if page["score"] < WORTH_SCORE and page["impr"] >= WORTH_MIN_IMPR:
+            page["evidence"] = score_page(f, facts, ent, site_host, now)["evidence"]     # in words, for the owner
+        pages.append(page)
+    scores = sorted(p["score"] for p in pages)
+    median = None
+    if scores:
+        mid = len(scores) // 2
+        median = round(scores[mid] if len(scores) % 2 else (scores[mid - 1] + scores[mid]) / 2)
+    bands = {"weak": 0, "partial": 0, "strong": 0}
+    for sc in scores:
+        bands[band(sc)] += 1
+    worth = sorted((p for p in pages if p["score"] < WORTH_SCORE and p["impr"] >= WORTH_MIN_IMPR),
+                   key=lambda p: (-p["impr"], p["score"], p["url"]))
+    listed = sorted(pages, key=lambda p: (-p["impr"], p["score"], p["url"]))[:PAGES_MAX]
+    obs = observed(db, site)
+    out = {"version": VERSION, "estimate": True, "label": LABEL, "at": now_iso(),
+           "pages_scored": len(pages), "pages_without_features": without, "median": median, "bands": bands,
+           "points": dict(POINTS),
+           "signal_pass_rates": {k: (round(pass_n[k] / avail_n[k], 3) if avail_n[k] else None) for k in SIGNALS},
+           "flags": flags, "flag_pages": flag_pages, "features_at": features_at,
+           "access": access(db, site, [r["url"] for r in rows]),
+           "worth_a_look": worth[:WORTH_MAX],
+           "pages": [{"url": p["url"], "score": p["score"], "failed": p["failed"]} for p in listed],
+           "llms": None, "observed": obs}
+    out["summary"] = {"version": VERSION, "estimate": True, "pages_scored": len(pages), "pages_without_features": without,
+                      "median": median, "bands": dict(bands), "worth_a_look_n": len(worth), "flags": dict(flags),
+                      "llms": None, "observed": dict(obs)}
+    return out
+
+
+IMPACT_NONE = {"value": None, "unit": None, "low": None, "high": None, "confidence": "low",
+               "basis": "estimate only; no AI citation data"}
+
+
+def _decision(site, slug, title, why, evidence, url=None):
+    from .links import STRICT_SITES
+    return {"id": f"aeo:{site}:{slug}", "producer": "aeo", "kind": "aeo", "tier": 3, "site": site, "url": url,
+            "title": title, "why": why, "evidence": evidence, "impact": dict(IMPACT_NONE), "effort_minutes": None,
+            "risk": "low", "reversible": True, "execution": "manual", "queue_ids": [], "href": f"#/site/{site}",
+            "owner_only": site in STRICT_SITES}
+
+
+def _example(urls):
+    return urlsplit(urls[0]).path if urls else ""
+
+
+def decisions(site, analysis):
+    """What the estimate asks the owner to decide (contract section 5). Advice only: nothing here changes a page, and
+    no decision claims an effect on AI citations, which nothing measures."""
+    if not analysis:
+        return []
+    out, flags, at = [], analysis.get("flags") or {}, analysis.get("features_at")
+    examples = analysis.get("flag_pages") or {}
+    n = flags.get("future_schema_dates") or 0
+    if n > 0:
+        urls = examples.get("future_schema_dates") or []
+        out.append(_decision(
+            site, "schema_dates", f"Structured data on {_plural(n, 'page')} gives a date in the future",
+            "Search engines and AI answer engines read a page's publish and update dates from its structured data. "
+            "A date that has not happened yet looks wrong and can cost the page trust. Correct the date in the page's "
+            "settings or SEO plugin.",
+            [{"label": "Pages with a future date", "value": _clip(f"{n:,}, for example {_example(urls)}", 120),
+              "source": "audit", "at": at, "href": urls[0] if urls else None}]))
+    n = flags.get("unsourced_stats") or 0
+    if n >= UNSOURCED_DECISION:
+        urls = examples.get("unsourced_stats") or []
+        out.append(_decision(
+            site, "unsourced_stats", f"{n:,} pages give statistics without naming a source",
+            "These pages state three or more numbers (percentages, study results) and almost none has a source next "
+            "to it. Answer engines prefer figures they can attribute. Link the study or data behind each number, or "
+            "remove figures that cannot be sourced.",
+            [{"label": "Pages with unsourced statistics", "value": _clip(f"{n:,}, for example {_example(urls)}", 120),
+              "source": "audit", "at": at, "href": urls[0] if urls else None}]))
+    return out

@@ -77,6 +77,12 @@ def analyze(db, sites):
         # hook:keywords
         res["ai_access"] = aiaccess.summary(db, site)
         # hook:aeo
+        try:                                       # AI answer readiness: an estimate from page HTML (engine/aeo.py)
+            from . import aeo
+            res["aeo"] = aeo.analyze(db, site)
+            res.setdefault("decisions", []).extend(aeo.decisions(site, res["aeo"]))
+        except Exception as e:                     # never at the cost of the analysis
+            log(f"[aeo] {site}: {type(e).__name__}: {str(e)[:160]}")
         res["link_gaps"] = linkgaps.analyze(db, site, res["buckets"])
         res["traffic"] = traffic.site_traffic(db, site)
         res["health"] = traffic.bing_health(db, site)
