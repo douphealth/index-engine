@@ -1,0 +1,260 @@
+import datetime as dt
+import math
+import sqlite3
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+from engine import model, modeleval as me, store
+
+
+def rec(url, site, bucket="UNKNOWN_TO_GOOGLE", age=30.0, inl_indexed=0, is_post=1):
+    raw = {"site_rate": 0.2, "inl_all": 1, "inl_body": 1, "inl_indexed": inl_indexed, "words": 800, "near_dup": 0,
+           "thin": 0, "trust": 0, "bing_impr": 0, "bing_click": 0, "age": age, "depth": 1, "in_sitemap": 1,
+           "is_post": is_post}
+    return {"url": url, "site": site, "bucket": bucket, "raw": raw}
+
+
+class MetricTests(unittest.TestCase):
+    def test_brier_and_ece_known_values(self):
+        y, p = [1, 0, 1, 0], [0.9, 0.1, 0.6, 0.4]
+        self.assertAlmostEqual(me.brier(y, p), (0.01 + 0.01 + 0.16 + 0.16) / 4)
+        e, table = me.ece(y, p)
+        # bins: 0.1 -> rate 0 (|0.1-0|), 0.4 -> 0 (0.4), 0.6 -> 1 (0.4), 0.9 -> 1 (0.1); each a quarter of the rows
+        self.assertAlmostEqual(e, (0.1 + 0.4 + 0.4 + 0.1) / 4)
+        self.assertEqual(sum(row[2] for row in table), 4)
+        self.assertAlmostEqual(me.ece([1, 0], [1.0, 0.0])[0], 0.0)       # p = 1.0 falls in the last bin
+
+    def test_isotonic_is_monotone_and_pools_violators(self):
+        x, f = me.isotonic_fit(np.array([0.1, 0.2, 0.3, 0.4]), np.array([0, 1, 0, 1]))
+        out = me.isotonic_apply((x, f), np.array([0.1, 0.2, 0.3, 0.4]))
+        self.assertTrue(np.all(np.diff(out) >= 0))
+        self.assertAlmostEqual(out[1], out[2])                            # the 1,0 violation pooled to 0.5
+
+    def test_platt_recovers_a_known_miscalibration(self):
+        rng = np.random.default_rng(1)
+        true = rng.uniform(0.02, 0.98, 20000)
+        y = (rng.uniform(size=true.size) < true).astype(float)
+        shown = 1 / (1 + np.exp(-2.0 * np.log(true / (1 - true))))      # an over-confident model: logit doubled
+        a, b = me.platt_fit(shown, y)
+        self.assertAlmostEqual(a, 0.5, delta=0.05)
+        self.assertAlmostEqual(b, 0.0, delta=0.05)
+
+    def test_cluster_bootstrap_separates_better_from_equal(self):
+        rng = np.random.default_rng(2)
+        y = (rng.uniform(size=3000) < 0.3).astype(float)
+        live = np.full(3000, 0.5)
+        better = np.where(y == 1, 0.6, 0.2)
+        clusters = np.repeat(np.arange(60), 50)
+        b = me.cluster_bootstrap(y, live, better, clusters, B=500)
+        self.assertLess(b["hi"], 0)
+        self.assertEqual(b["clusters"], 60)
+        same = me.cluster_bootstrap(y, live, live, clusters, B=500)
+        self.assertEqual((same["lo"], same["hi"]), (0.0, 0.0))
+
+
+class RuleTests(unittest.TestCase):
+    live = {"n": 5000, "indexed": 800, "brier": 0.14, "ece": 0.10, "auc": 0.60, "auc_within_site": 0.55}
+
+    def cand(self, **kw):
+        return dict(self.live, **kw)
+
+    def test_promotes_only_when_every_condition_holds(self):
+        ok, why = me.decide(self.live, self.cand(brier=0.13, ece=0.05), {"diff": -0.01, "lo": -0.02, "hi": -0.002, "clusters": 60})
+        self.assertTrue(ok, why)
+
+    def test_each_condition_blocks(self):
+        good = {"diff": -0.01, "lo": -0.02, "hi": -0.002, "clusters": 60}
+        cases = [
+            (self.cand(brier=0.13), {"diff": -0.01, "lo": -0.02, "hi": 0.001, "clusters": 60}, "beyond noise"),
+            (self.cand(brier=0.1395), {"diff": -0.0005, "lo": -0.0007, "hi": -0.0003, "clusters": 60}, "beyond noise"),
+            (self.cand(ece=0.11), good, "ECE worse"),
+            (self.cand(auc=0.585), good, "auc worse"),
+            (self.cand(auc_within_site=0.53), good, "auc_within_site worse"),
+            (self.cand(n=900), good, "not enough"),
+            (self.cand(indexed=40), good, "not enough"),
+            (self.cand(), dict(good, clusters=10), "not enough"),
+        ]
+        for cand, boot, text in cases:
+            ok, why = me.decide(self.live, cand, boot)
+            self.assertFalse(ok, cand)
+            self.assertIn(text, why)
+
+
+class SplitTests(unittest.TestCase):
+    def test_training_labels_are_as_of_the_cut_and_test_is_later_verdicts(self):
+        recs = [rec("a", "s", "INDEXED"), rec("b", "s", "INDEXED"), rec("c", "s"), rec("d", "s", "INDEXED"),
+                rec("e", "s", "INDEXED")]
+        hist = {"a": [("2026-11-01", "unknown"), ("2026-11-20", "indexed")],      # indexed only after the cut
+                "b": [("2026-11-01", "indexed")],                                 # indexed before, never re-judged
+                "c": [("2026-11-01", "discovered"), ("2026-11-12", "unknown")],   # not indexed, re-judged after
+                "d": [("2026-11-15", "indexed")],                                 # first judged after the cut
+                "e": []}                                                          # impressions only: no date
+        train, test = me.forecast_split(recs, hist, "2026-11-10")
+        self.assertEqual({r["url"]: y for r, y, _ in train}, {"a": 0.0, "b": 1.0, "c": 0.0})
+        self.assertEqual({r["url"]: (y, kind) for r, y, _, kind in test},
+                         {"a": (1.0, "transition"), "c": (0.0, "transition"), "d": (1.0, "new")})
+
+    def test_links_count_only_sources_indexed_before_the_cut(self):
+        hist = {"x": [("2026-11-01", "indexed")], "y": [("2026-11-01", "unknown"), ("2026-11-20", "indexed")]}
+        self.assertEqual(me.indexed_as_of(hist, "2026-11-10"), {"x"})
+
+    def test_cut_date_leaves_the_newest_share_after_it(self):
+        stamps = [f"2026-11-{d:02d}T10:00:00+00:00" for d in range(1, 11)]
+        self.assertEqual(me.cut_date(stamps, 0.4), "2026-11-07")
+
+    def test_interaction_columns_follow_the_spec(self):
+        r = rec("a", "s", age=np.e - 1, is_post=1)
+        X = me.Spec("x", [("is_post", "log_age")]).X([(r, 0.0, "2026-11-01")], None)
+        self.assertEqual(X.shape, (1, len(model.NAMES) + 1))
+        self.assertAlmostEqual(X[0, -1], 1.0)                            # is_post 1 x log1p(e - 1) = 1
+
+    def test_products_follow_a_rebuilt_site_rate(self):
+        X = np.array([model.vector(rec("a", "s")["raw"], [("site_rate", "is_post")])])
+        X[:, 0] = 0.7
+        self.assertAlmostEqual(model.refresh_inter(X, [("site_rate", "is_post")])[0, -1], 0.7)
+
+
+# ---------------------------------------------------------------- the daily shadow test on a synthetic portfolio
+SPECS = {"base-v1": {"inter": (), "calib": "", "registered_at": None},
+         "agepost-v1": {"inter": (("is_post", "log_age"),), "calib": "", "registered_at": "2026-11-14"},
+         "agepost-calib-v1": {"inter": (("is_post", "log_age"),), "calib": "temporal_platt", "registered_at": "2026-11-14"}}
+DAY0 = dt.date(2026, 11, 1)
+
+
+def portfolio(n=6000, days=28, seed=3):
+    """Four sites, one Google verdict per page on a random day of November at 10:00 UTC. Indexing follows age the
+    opposite way on posts and on other pages, which only a model with the is_post x log_age product can capture."""
+    rng = np.random.default_rng(seed)
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.executescript(store.SCHEMA)
+    lab = []
+    for i in range(n):
+        site, post = f"s{i % 4}.test", int(rng.uniform() < 0.5)
+        age = float(rng.uniform(1, 400))
+        z = 2.5 * (1 if post else -1) * (math.log1p(age) - 4.2)
+        y = rng.uniform() < 1 / (1 + math.exp(-z))
+        url = f"https://{site}/p{i}/"
+        r = rec(url, site, "INDEXED" if y else "CRAWLED_NOT_INDEXED", age=age, is_post=post)
+        r["raw"]["site_rate"] = 0.4
+        lab.append(r)
+        day = DAY0 + dt.timedelta(days=int(rng.integers(0, days)))
+        db.execute("INSERT INTO gsc_history(url, inspected_at, coverage) VALUES(?,?,?)",
+                   (url, f"{day.isoformat()}T10:00:00+00:00", "Submitted and indexed" if y else "Crawled - currently not indexed"))
+    return db, lab
+
+
+def at(day, hour=12):
+    return dt.datetime(2026, 11, day, hour, tzinfo=dt.timezone.utc)
+
+
+class TemporalPlattTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.db, cls.lab = portfolio()
+        cls.hist = me.history(cls.db)
+
+    def test_fits_on_the_week_before_the_end(self):
+        c = me.temporal_platt(self.db, self.lab, self.hist, me.Spec("base"), "2026-11-22")
+        self.assertEqual((c["from"], c["to"]), ("2026-11-15", "2026-11-22"))
+        self.assertGreaterEqual(c["n"], 500)
+        self.assertGreater(c["a"], 0)
+
+    def test_none_below_500_rows(self):
+        self.assertIsNone(me.temporal_platt(self.db, self.lab, self.hist, me.Spec("base"), "2026-11-03"))
+
+    def test_none_when_the_slope_would_invert_the_ranking(self):
+        with patch.object(me, "platt_fit", return_value=(-0.4, 0.1)):
+            self.assertIsNone(me.temporal_platt(self.db, self.lab, self.hist, me.Spec("base"), "2026-11-22"))
+        with patch.object(me, "platt_fit", return_value=(0.0, 0.1)):
+            self.assertIsNone(me.temporal_platt(self.db, self.lab, self.hist, me.Spec("base"), "2026-11-22"))
+
+
+class DailyTests(unittest.TestCase):
+    def rows(self, db):
+        return db.execute("SELECT COUNT(*) FROM model_eval").fetchone()[0]
+
+    def test_promotes_the_better_candidate_once_enough_later_verdicts_exist(self):
+        db, lab = portfolio()
+        early = me.daily(db, lab, "base-v1", SPECS, now=at(16), B=500)
+        cand = {c["name"]: c for c in early["candidates"]}
+        self.assertEqual(cand["agepost-v1"]["decision"], "waiting")
+        self.assertIn("not enough later verdicts yet", cand["agepost-v1"]["reason"])
+        self.assertEqual(cand["agepost-v1"]["cut"], "2026-11-15")          # the day after its registration
+        self.assertIsNone(early["promote"])
+        ev = me.daily(db, lab, "base-v1", SPECS, now=at(29), B=500)
+        cand = {c["name"]: c for c in ev["candidates"]}
+        self.assertEqual(ev["promote"], "agepost-v1", cand["agepost-v1"]["reason"])
+        self.assertEqual(cand["agepost-v1"]["decision"], "promoted")
+        self.assertLess(cand["agepost-v1"]["hi"], 0)
+        self.assertEqual(cand["agepost-v1"]["cut"], "2026-11-22")          # a week back: registered long before
+        got = {r["spec"]: r for r in db.execute("SELECT * FROM model_eval WHERE evaluated_at=?", (ev["evaluated_at"],))}
+        self.assertEqual({k: got[k]["role"] for k in got},
+                         {"base-v1": "live", "agepost-v1": "candidate", "agepost-calib-v1": "candidate", "baseline": "baseline"})
+        self.assertEqual(got["agepost-v1"]["decision"], "promoted")
+        self.assertIsNotNone(ev["live"]["skill"])
+        self.assertIsNone(ev["calibrator"], "the promoted spec has no calibrator")
+
+    def test_a_calibrated_spec_that_passes_waits_for_the_owner(self):
+        db, lab = portfolio()
+        with patch.object(me, "decide", return_value=(True, "fine")), patch.object(model, "AUTO_PROMOTE_CALIBRATED", False):
+            ev = me.daily(db, lab, "base-v1", SPECS, now=at(29), B=200)
+        cand = {c["name"]: c for c in ev["candidates"]}
+        self.assertEqual(cand["agepost-calib-v1"]["decision"], "passed_needs_owner")
+        self.assertIsNotNone(cand["agepost-calib-v1"]["calibrator"])
+        self.assertEqual(ev["promote"], "agepost-v1")
+        db, lab = portfolio()
+        with patch.object(me, "decide", return_value=(True, "fine")), patch.object(model, "AUTO_PROMOTE_CALIBRATED", True):
+            ev = me.daily(db, lab, "base-v1", SPECS, now=at(29), B=200)
+        cand = {c["name"]: c for c in ev["candidates"]}
+        best = min(("agepost-v1", "agepost-calib-v1"), key=lambda k: cand[k]["brier"])
+        self.assertEqual(ev["promote"], best, "of several that may be promoted, the lowest Brier")
+        self.assertEqual(sorted(c["decision"] for c in cand.values()), ["promoted", "rejected"])
+        if best == "agepost-calib-v1":
+            self.assertIsNotNone(ev["calibrator"], "the live calibrator is fitted for the spec that is live now")
+
+    def test_verdicts_before_registration_never_judge_a_candidate(self):
+        db, lab = portfolio()
+        specs = dict(SPECS, **{"agepost-v1": dict(SPECS["agepost-v1"], registered_at="2026-11-24")})
+        ev = me.daily(db, lab, "base-v1", specs, now=at(29), B=200)
+        cand = {c["name"]: c for c in ev["candidates"]}
+        later = db.execute("SELECT COUNT(*) FROM gsc_history WHERE inspected_at >= '2026-11-25'").fetchone()[0]
+        self.assertEqual((cand["agepost-v1"]["cut"], cand["agepost-v1"]["n"]), ("2026-11-25", later))
+        week = db.execute("SELECT COUNT(*) FROM gsc_history WHERE inspected_at >= '2026-11-22'").fetchone()[0]
+        self.assertEqual(ev["live"]["n"], week)
+
+    def test_runs_once_per_utc_day(self):
+        db, lab = portfolio()
+        self.assertIsNotNone(me.daily(db, lab, "base-v1", SPECS, now=at(29, 1), B=200))
+        n = self.rows(db)
+        self.assertIsNone(me.daily(db, lab, "base-v1", SPECS, now=at(29, 23), B=200))
+        self.assertEqual(self.rows(db), n)
+        self.assertIsNotNone(me.daily(db, lab, "base-v1", SPECS, now=at(30, 0), B=200), "a new UTC day runs again")
+
+    def test_live_and_candidate_are_scored_on_the_same_pages(self):
+        db, lab = portfolio()
+        seen = []
+        real = me.fit_and_score
+
+        def spy(spec, train, test, inl=None):
+            if test and min(r[2] for r in test) >= "2026-11-22":               # scored on the cut 22 Nov, not a calibrator window
+                seen.append((spec.inter, tuple(r[0]["url"] for r in test)))
+            return real(spec, train, test, inl)
+        with patch.object(me, "fit_and_score", side_effect=spy):
+            ev = me.daily(db, lab, "base-v1", SPECS, now=at(29), B=200)
+        by_inter = dict(seen)
+        self.assertEqual(set(by_inter), {(), (("is_post", "log_age"),)})
+        self.assertTrue(by_inter[()] == by_inter[(("is_post", "log_age"),)], "identical pages, in the same order")
+        self.assertEqual(len(by_inter[()]), {c["name"]: c for c in ev["candidates"]}["agepost-v1"]["n"])
+
+    def test_old_rows_are_deleted(self):
+        db, lab = portfolio()
+        db.execute("INSERT INTO model_eval(evaluated_at, spec, role) VALUES('2026-05-01T00:00:00+00:00', 'base-v1', 'live')")
+        me.daily(db, lab, "base-v1", SPECS, now=at(29), B=200)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM model_eval WHERE evaluated_at < '2026-06-01'").fetchone()[0], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

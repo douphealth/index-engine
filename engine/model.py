@@ -44,6 +44,24 @@ NAMES = [f[0] for f in FEATURES]
 MIN_CLASS = 20
 MIN_AUC = 0.60
 
+# Model specifications. A spec is never edited after registration: a change is a new name. engine/modeleval.daily
+# judges each one only on Google verdicts given after the day it was registered, against the live spec on the same
+# pages, and promotes one only by its fixed rule. inter: products of two features (vector order); calib
+# "temporal_platt": odds through a calibrator fitted on the last 7 days of verdicts. The three registered on 3 Dec 2026
+# came out of the study of that day (engine/modeleval.study): is_post x log_age helped at all five cut dates because
+# log_age is a real publish date for posts but "first seen by the engine" for everything else.
+SPECS = {
+    "base-v1": {"inter": (), "calib": "", "registered_at": None},
+    "calib-v1": {"inter": (), "calib": "temporal_platt", "registered_at": "2026-12-03"},
+    "agepost-v1": {"inter": (("is_post", "log_age"),), "calib": "", "registered_at": "2026-12-03"},
+    "agepost-calib-v1": {"inter": (("is_post", "log_age"),), "calib": "temporal_platt", "registered_at": "2026-12-03"},
+}
+DEFAULT_SPEC = "base-v1"
+# Calibrated odds mean something new (the chance Google's next look, about a week away, finds the page indexed) and
+# are lower: a calibrated spec that passes the rule waits for the owner's approval ('passed_needs_owner') until this
+# is True.
+AUTO_PROMOTE_CALIBRATED = False
+
 
 def _site_counts(sites, y):
     counts = defaultdict(lambda: [0.0, 0])
@@ -119,10 +137,20 @@ def frame(db):
     return out
 
 
-def vector(raw):
-    return [raw["site_rate"], math.log1p(raw["inl_indexed"]), math.log1p(raw["inl_body"]), math.log1p(raw["inl_all"]),
-            math.log1p(raw["words"]), raw["near_dup"], raw["thin"], raw["trust"], math.log1p(raw["bing_impr"]),
-            raw["bing_click"], math.log1p(max(0, raw["age"])), raw["depth"], raw["in_sitemap"], raw["is_post"]]
+def vector(raw, inter=()):
+    """The 14 transformed features, then one product per interaction (a, b) of two of them (a spec's 'inter')."""
+    v = [raw["site_rate"], math.log1p(raw["inl_indexed"]), math.log1p(raw["inl_body"]), math.log1p(raw["inl_all"]),
+         math.log1p(raw["words"]), raw["near_dup"], raw["thin"], raw["trust"], math.log1p(raw["bing_impr"]),
+         raw["bing_click"], math.log1p(max(0, raw["age"])), raw["depth"], raw["in_sitemap"], raw["is_post"]]
+    return v + [v[NAMES.index(a)] * v[NAMES.index(b)] for a, b in inter]
+
+
+def refresh_inter(X, inter=()):
+    """Recompute the product columns of X (in place, and returned) after a feature column changed, e.g. site_rate
+    rebuilt per fold: a product must use the value the model actually sees."""
+    for k, (a, b) in enumerate(inter):
+        X[:, len(NAMES) + k] = X[:, NAMES.index(a)] * X[:, NAMES.index(b)]
+    return X
 
 
 def _sigmoid(z):
