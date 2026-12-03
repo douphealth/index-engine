@@ -2319,13 +2319,18 @@ function viewConnections() {
   const sourceCards = Object.entries(r.sources || {}).map(([name, info]) => h("article", { class: "qcard" },
     h("div", { class: "qcard-head" }, h("span", { text: NAME[name] || name.replace(/_/g, " ") }), status(info.status)),
     info.detail ? h("div", { class: "qcard-why", text: info.detail }) : null, howto(info.status, info.fix)));
-  const COLS = [["google", "Google"], ["bing", "Bing"], ["indexnow", "IndexNow"], ["wordpress", "WordPress"], ["cf_analytics", "Cloudflare analytics"], ["cf_dns", "Cloudflare DNS"]];
+  // ga4: engine/doctor.py's Google Analytics column (what the last full run found: ok, no_property, ambiguous, no_access,
+  // api_disabled, error, or unverified before the first look).
+  const COLS = [["google", "Google"], ["bing", "Bing"], ["indexnow", "IndexNow"], ["wordpress", "WordPress"], ["cf_analytics", "Cloudflare analytics"],
+    ["cf_dns", "Cloudflare DNS"], ["ga4", "Google Analytics"]];
+  const WORD = { no_property: "none found", ambiguous: "more than one property", no_access: "no access", api_disabled: "switched off" };
+  const word = (v) => WORD[v] || String(v || "unverified").replace(/_/g, " ");
   const cols = COLS.filter(([k]) => (r.sites || []).some((s) => s[k] !== undefined));
   const siteCard = (s) => {
     const bad = cols.filter(([k]) => tone(s[k] || "unverified") !== "s-ok");
     return h("article", { class: `qcard ${bad.some(([k]) => tone(s[k]) === "s-bad") ? "s-warn" : ""}` },
       h("div", { class: "qcard-head" }, h("span", { text: s.site }), bad.length ? null : h("span", { class: "chip s-ok", text: "all working" })),
-      h("div", { class: "row small", style: { gap: "4px 6px" } }, ...cols.map(([k, label]) => h("span", { class: `chip ${tone(s[k] || "unverified")}`, text: `${label}: ${String(s[k] || "unverified").replace(/_/g, " ")}` }))),
+      h("div", { class: "row small", style: { gap: "4px 6px" } }, ...cols.map(([k, label]) => h("span", { class: `chip ${tone(s[k] || "unverified")}`, text: `${label}: ${word(s[k])}` }))),
       ...bad.map(([k, label]) => h("div", { class: "small" }, h("b", { text: `${label}: ` }),
         ((s.detail || {})[k] ? `${s.detail[k]}. ` : ""), (s.fix || {})[k] ? `Fix: ${s.fix[k]}` : STATUS_HOWTO[s[k] || "unverified"] || "")));
   };

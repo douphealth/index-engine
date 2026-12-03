@@ -573,6 +573,27 @@ test("Connections: every setup kind has a fix line", async () => {
   }
 });
 
+test("PR6: Connections shows the connection check's Google Analytics column, in plain words with its fix", async () => {
+  await reload();
+  const row = (site, ga4, extra = {}) => ({ site, google: "ok", bing: "ok", indexnow: "ok", wordpress: "login_ok", cf_analytics: "ok", cf_dns: "ok", ga4, detail: {}, fix: {}, ...extra });
+  S.health = { checked_at: iso(Date.now() - 3600e3), mode: "online", sources: {}, sites: [
+    row("frenchyfab.com", "ok"),
+    row("signalroom.store", "no_property", { detail: { ga4: "The engine sees no Google Analytics property for this site" },
+      fix: { ga4: "No GA4 property visible to the engine streams this site" } }),
+    row("tenderatlas.shop", "error", { detail: { ga4: "Google Analytics could not be reached" }, fix: { ga4: "Google Analytics could not be read; the next daily run tries again." } })] };
+  try {
+    await go("#/connections");
+    const card = (site) => app().querySelectorAll("article.qcard").find((a) => a.querySelector(".qcard-head").textContent.startsWith(site));
+    const chip = (site) => card(site).querySelectorAll(".chip").find((c) => c.textContent.startsWith("Google Analytics: "));
+    assert.ok(chip("frenchyfab.com"), "the column is shown");
+    assert.deepEqual([chip("frenchyfab.com").textContent, chip("frenchyfab.com").className], ["Google Analytics: ok", "chip s-ok"]);
+    assert.match(card("frenchyfab.com").textContent, /all working/);
+    assert.deepEqual([chip("signalroom.store").textContent, chip("signalroom.store").className], ["Google Analytics: none found", "chip s-warn"]);
+    assert.match(card("signalroom.store").textContent, /Google Analytics: The engine sees no Google Analytics property for this site\. Fix: No GA4 property/);
+    assert.equal(chip("tenderatlas.shop").className, "chip s-bad");
+  } finally { S.health = null; }
+});
+
 test("Pages: one site's table, with broken, conflict and owner-decision counts instead of one total", async () => {
   await reload();
   const n = NET.calls.length;
