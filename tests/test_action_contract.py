@@ -121,6 +121,29 @@ class Verification(unittest.TestCase):
         self.assertEqual(len(rows), 400)
         self.assertEqual((rows[0][1], rows[-1][1]), ("c000", "c399"), "the newest 400")
 
+    def test_a_change_google_judged_keeps_its_row_past_30_days_and_ahead_of_the_cap(self):
+        """PF3 follow-up: a change's card reads 'verified' only from its row, so the rows Google judged after the change
+        stay for 120 days and go in before the cap fills. The 30 days and the cap cut rows with no verdict yet, whose
+        card reads the same without them (awaiting or overdue, from its own applied date). On the audit DB 463 changes
+        fell in 30 days, so a plain newest-400 cut dropped judged ones, and 6 verified links were 30-40 days old."""
+        now = dt.datetime.now(dt.timezone.utc)
+
+        def ago(days=0, minutes=0):
+            return (now - dt.timedelta(days=days, minutes=minutes)).isoformat()
+        for lid, days in (("seen40", 40), ("seen130", 130), ("plain40", 40)):
+            url = f"https://{SITE}/{lid}/"
+            self.db.execute("INSERT INTO link_ops(id, site, target, status, applied_at) VALUES(?, ?, ?, 'applied', ?)",
+                            (lid, SITE, url, ago(days)))
+            if lid.startswith("seen"):
+                self.inspect(url, ago(days - 5), "PASS", "Submitted and indexed")
+        for i in range(5):
+            self.db.execute("INSERT INTO cleanup_ops(id, site, url, status, applied_at) VALUES(?, ?, ?, 'applied', ?)",
+                            (f"c{i}", SITE, f"https://{SITE}/c{i}/", ago(minutes=i + 1)))
+        self.assertEqual([r[1] for r in actioncards.verification(self.db)["rows"]], ["c0", "c1", "c2", "c3", "c4", "seen40"])
+        rows = actioncards.verification(self.db, cap=4)["rows"]
+        self.assertEqual([r[1] for r in rows], ["c0", "c1", "c2", "seen40"], "newest first; the cap cut c3 and c4")
+        self.assertEqual(dict(zip(actioncards.VERIFICATION_COLS, rows[-1]))["google"], "indexed")
+
 
 def decision(**kw):
     d = {"id": f"diagnose:{SITE}:thin-pages", "producer": "diagnose", "kind": "content", "tier": 2, "site": SITE,

@@ -38,11 +38,15 @@ QUEUE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 CURRENCY = re.compile(r"^[A-Z]{3}$")
 
 VERIFICATION_COLS = ["kind", "id", "site", "url", "applied_at", "status", "live", "inspected_at", "google"]
-# summary.verification is re-sent with every summary: the changes of the last 30 days, at most the 400 newest. That
-# covers the 14 days the dashboard waits for a later inspection (actions-model.js VERIFY_DAYS) at the measured pace
-# (24.7 changes a day, 3 Dec 2026) and keeps the summary bounded: 400 rows are about 70 KB (120 days and 3,000 rows
-# would have reached about 588 KB at that pace).
+# summary.verification is re-sent with every summary, so it is bounded: at most 400 rows, about 70 KB (120 days and
+# 3,000 rows would have reached about 588 KB at the measured 24.7 changes a day, 3 Dec 2026). A change's card reads
+# 'verified' (or 'not indexed in a later inspection') only from its row, so the rows Google judged after the change go
+# in first and stay VERIFICATION_SEEN_DAYS (about 3 a day: ~100 on the audit DB). The rest, with no verdict yet, fill
+# the cap from the newest within VERIFICATION_DAYS: without its row such a card reads the same (awaiting or overdue,
+# from its own applied date) and loses only its live-on-the-page note. That covers the 14 days the dashboard waits for
+# a later inspection (actions-model.js VERIFY_DAYS) at that pace.
 VERIFICATION_DAYS = 30
+VERIFICATION_SEEN_DAYS = 120
 VERIFICATION_CAP = 400
 REVENUE_FOLDER = "Index-Engine-Revenue"
 REVENUE_STATES = ("unknown", "too_little_traffic", "zero", "ok")
@@ -88,11 +92,13 @@ _GOOGLE = """CASE WHEN COALESCE(g.verdict, '') = '' AND COALESCE(g.coverage, '')
 # Google's last crawl, so one made after the change that reports an older crawl has not seen the change (on 3 Dec 2026,
 # 370 of 469 changes inspected since had no crawl since). Without one, inspected_at and google are both null.
 _SEEN = "julianday(g.inspected_at) > julianday({at}) AND julianday(g.last_crawl) > julianday({at})"
-_AFTER = "CASE WHEN " + _SEEN + " THEN g.inspected_at END, CASE WHEN " + _SEEN + " THEN " + _GOOGLE + " END"
+_AFTER = "CASE WHEN " + _SEEN + " THEN g.inspected_at END AS inspected_at, CASE WHEN " + _SEEN + " THEN " + _GOOGLE +     " END AS google"
 _RECENT = "julianday({at}) >= julianday('now', ?)"
+# Within the longer window, judged rows first, then the newest; verification() puts the kept rows newest first.
 VERIFICATION_SQL = f"""
-SELECT 'link', l.id, l.site, l.target, l.applied_at, l.status,
-       CASE WHEN l.result LIKE '%visible to visitors%' THEN 1 ELSE 0 END, {_AFTER.format(at='l.applied_at')}
+SELECT * FROM (
+SELECT 'link' AS kind, l.id AS id, l.site AS site, l.target AS url, l.applied_at AS applied_at, l.status AS status,
+       CASE WHEN l.result LIKE '%visible to visitors%' THEN 1 ELSE 0 END AS live, {_AFTER.format(at='l.applied_at')}
   FROM link_ops l LEFT JOIN gsc g ON g.url = l.target WHERE {_RECENT.format(at='l.applied_at')}
 UNION ALL
 SELECT 'cleanup', c.id, c.site, c.url, c.applied_at, c.status,
@@ -105,20 +111,23 @@ SELECT 'prune', p.id, p.site, p.url, p.applied_at, p.status, p.verified, {_AFTER
 UNION ALL
 SELECT 'request', NULL, o.site, o.url, o.requested_at, 'requested', NULL, {_AFTER.format(at='o.requested_at')}
   FROM owner_state o LEFT JOIN gsc g ON g.url = o.url
- WHERE o.requested_at IS NOT NULL AND {_RECENT.format(at='o.requested_at')}
-ORDER BY 5 DESC, 1, 4
+ WHERE o.requested_at IS NOT NULL AND {_RECENT.format(at='o.requested_at')})
+WHERE google IS NOT NULL OR julianday(applied_at) >= julianday('now', ?)
+ORDER BY google IS NULL, applied_at DESC, kind, url
 LIMIT ?"""
 
 
-def verification(db, since_days=VERIFICATION_DAYS, cap=VERIFICATION_CAP):
-    """summary.verification: {at, cols, rows} for the changes of the last since_days days, newest first, at most cap.
-    live is 1 when the change was seen on the live page, 0 when not (yet), None when it could not be checked (and for
+def verification(db, since_days=VERIFICATION_DAYS, cap=VERIFICATION_CAP, seen_days=VERIFICATION_SEEN_DAYS):
+    """summary.verification: {at, cols, rows}, newest first, at most cap: the changes Google judged after them in the last
+    seen_days days first, then the newest others of the last since_days days. live is 1 when the change was seen on the live page, 0 when not (yet), None when it could not be checked (and for
     requests). inspected_at and google (Google's verdict) are set only when an inspection after the change reports a
     crawl after it: an inspection that reports an older crawl says nothing about the change."""
-    window = f"-{int(since_days)} days"
-    rows = db.execute(VERIFICATION_SQL, (window, window, window, window, int(cap))).fetchall()
+    seen, window = f"-{int(max(seen_days, since_days))} days", f"-{int(since_days)} days"
+    rows = [list(r) for r in db.execute(VERIFICATION_SQL, (seen, seen, seen, seen, window, int(cap)))]
+    rows.sort(key=lambda r: (r[0], r[3] or ""))
+    rows.sort(key=lambda r: r[4] or "", reverse=True)             # newest first; equal times by kind, then url
     return {"at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), "cols": list(VERIFICATION_COLS),
-            "rows": [list(r) for r in rows]}
+            "rows": rows}
 
 
 # ---------------------------------------------------------------- decisions
