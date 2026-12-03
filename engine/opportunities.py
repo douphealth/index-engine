@@ -27,6 +27,7 @@ from urllib.parse import urlsplit
 
 from . import config, queries, store
 from .triage import BLOCKERS, tokens
+from .util import log
 
 MAX_POS = 20
 PRIOR_IMPR = 300            # how many impressions' worth of portfolio data a site's own curve starts from
@@ -391,8 +392,18 @@ def analyze(db, site, buckets, prior=None):
     totals["searches"] = (sum(x.get("searches") or len(x["queries"]) for x in pages)
                           + sum(len(x["queries"]) for x in gaps[:GAP_ITEMS]))
     totals["gain"] = round(sum(x["gain"] for x in pages), 1)
-    return {"items": pages[:TOP_ITEMS] + splits[:20] + gaps[:GAP_ITEMS], "totals": totals, "curves": curves, "coverage": queries.coverage(db, site),
-            "pairs": len(live), "curve_n": curve_n}
+    # Topics across pages and engines (engine/keywords.py): split_topic, fan_out and topic_gap carry no click estimate
+    # (gain None), so they stay out of the pages list and totals["gain"].
+    topics, clusters = [], []
+    try:
+        from . import keywords
+        kw = keywords.analyze(db, site, buckets, curves, brand, live=live)
+        topics, clusters = kw["items"], [keywords.compact(c) for c in kw["clusters"][:keywords.CLUSTERS_SHOWN]]
+        totals.update(kw["totals"])
+    except Exception as e:                       # never at the cost of the other opportunities
+        log(f"[keywords] {site}: topics could not be built ({type(e).__name__}: {str(e)[:160]})")
+    return {"items": pages[:TOP_ITEMS] + splits[:20] + topics + gaps[:GAP_ITEMS], "totals": totals, "curves": curves,
+            "coverage": queries.coverage(db, site), "pairs": len(live), "curve_n": curve_n, "clusters": clusters}
 
 
 def by_page(found):

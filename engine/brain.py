@@ -74,7 +74,11 @@ def analyze(db, sites):
     prior = opportunities.portfolio_curves(db)
     for site, res in results.items():
         res["opportunities"] = opportunities.analyze(db, site, res["buckets"], prior=prior)
-        # hook:keywords
+        try:                                       # keywords (K): the owner's decisions on the site's topics
+            from . import keywords
+            res.setdefault("decisions", []).extend(keywords.decisions(site, res["opportunities"]))
+        except Exception as e:
+            log(f"[keywords] {site}: decisions could not be built ({type(e).__name__}: {str(e)[:160]})")
         res["ai_access"] = aiaccess.summary(db, site)
         # hook:aeo
         res["link_gaps"] = linkgaps.analyze(db, site, res["buckets"])
