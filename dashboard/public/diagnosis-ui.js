@@ -3,7 +3,7 @@
 //   * one line: what kind of reason, the reason, and how sure the engine is;
 //   * the evidence behind it, fetched once per upload from the site's 'diagnosis' part (ctx.loadSite), each item with
 //     its source, its date and what it says; an item that argues against the reason is marked 'against';
-//   * how old the oldest evidence is, flagged when it needs refreshing.
+//   * how old the oldest evidence is (computed here, from when each source was read), flagged when it needs refreshing.
 // The full table carries only the line's columns (cls, cause, confidence, cause_action); the evidence lives in the
 // part, which holds only pages not confirmed indexed. Rows from tables without these columns show nothing.
 // Everything is built through ctx.h with text as text (never HTML); no timers, no polling.
@@ -60,7 +60,8 @@
     crawler: "Googlebot visits", google_search: "Google search", bing_search: "Bing search", bing_crawl: "Bing",
     content: "Content check", owner: "Your records",
   };
-  // The engine's fresh dict (age in days of each source at the run) and the evidence source each key stands for.
+  // The engine's fresh dict (when each source was last read: an ISO time or day; an older upload held the age in days
+  // at its run) and the evidence source each key stands for.
   const FRESH = {
     audit: ["Our check", "audit"], inspection: ["Google inspection", "google_inspection"],
     google_search: ["Google search data", "google_search"], bing_search: ["Bing search data", "bing_search"],
@@ -91,6 +92,17 @@
     return m && +m[2] >= 1 && +m[2] <= 12 ? `${+m[3]} ${MONTHS[+m[2] - 1]} ${m[1]}` : null;
   }
   const ago = (d) => (d < 1 ? "under a day" : `${Math.round(d)} ${Math.round(d) === 1 ? "day" : "days"}`);
+  const DAY_MS = 86400000;
+  /** Days from when a source was read to now: v is an ISO time (UTC when it names no zone) or day, or, from an older
+      upload, the age in days the engine computed then. null when unknown or in the future. */
+  function ageDays(v, now) {
+    if (typeof v === "number") return Number.isFinite(v) && v >= 0 ? v : null;
+    const s = str(v).trim();
+    if (!/^\d{4}-\d{2}-\d{2}/.test(s)) return null;
+    const t = Date.parse(/T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(s) ? `${s}Z` : s);
+    const d = (now - t) / DAY_MS;
+    return Number.isFinite(d) && d >= -1 / 24 ? Math.max(0, d) : null;    // a clock an hour apart is not the future
+  }
 
   /** The one-line diagnosis, or null for a row without one (an older table). */
   function line(h, row) {
@@ -128,16 +140,16 @@
     return [h("div", { class: "small" }, h("b", { text: "Evidence" }), h("ul", { class: "small" }, ...lis)), freshness(h, rec.f, items)];
   }
 
-  /** The oldest of the sources the evidence cites, with its age at the engine's run; flagged (the warn class the page
-      uses for old evidence) when the engine found the source the diagnosis rests on out of date (its 'Stale:' item). */
-  function freshness(h, f, items) {
+  /** The oldest of the sources the evidence cites, with its age now; flagged (the warn class the page uses for old
+      evidence) when the engine found the source the diagnosis rests on out of date (its 'Stale:' item). */
+  function freshness(h, f, items, now = Date.now()) {
     if (!f || typeof f !== "object") return null;
     const cited = new Set((Array.isArray(items) ? items : []).map((e) => Array.isArray(e) && e[0]));
     const keys = Object.keys(FRESH).filter((k) => cited.has(FRESH[k][1]));
     let oldest = null;
     for (const k of keys.length ? keys : Object.keys(FRESH)) {
-      const d = Number(f[k]);
-      if (f[k] === null || f[k] === undefined || f[k] === "" || !Number.isFinite(d) || d < 0) continue;
+      const d = ageDays(f[k], now);
+      if (d === null) continue;
       if (!oldest || d > oldest.d) oldest = { name: FRESH[k][0], d };
     }
     const stale = (Array.isArray(items) ? items : []).some((e) => Array.isArray(e) && e[2] === "-" && /^Stale:/.test(str(e[3])));
@@ -177,7 +189,7 @@
     return [head, next, box];
   }
 
-  const api = { line, evidence, freshness, causeText, classText, nextText, day, reset: () => cache.clear() };
+  const api = { line, evidence, freshness, ageDays, causeText, classText, nextText, day, reset: () => cache.clear() };
   globalThis.IEDiagnosis = Object.freeze(api);
   if (globalThis.IEPanels) {
     globalThis.IEPanels.register("urlDetail", "diagnosis", (ctx) => panel(ctx, false));

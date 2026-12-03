@@ -5,10 +5,13 @@ Triage (engine/triage.py) decides the bucket and the flags. This adds what triag
 history, verified crawler telemetry (crawl_hits holds only requests from Google's and Bing's published ranges), search
 performance on both engines, the owner's own exclusions, and how old each source is. Every URL gets a class, a cause, a
 confidence, an evidence chain (source, when it was observed, the fact, and whether it supports the cause, argues against
-it or is context) and one action, or 'none: intentional'.
+it or is context), when each source was last read (triage.fresh: timestamps, never ages, so an unchanged diagnosis
+stays byte-identical from one run to the next; the dashboard computes the ages) and one action, or 'none: intentional'.
 
 Rules this module keeps:
   * no network and no submission: it reads the local database and writes only triage's six diagnosis columns;
+  * every age it weighs is in whole days between UTC dates, so on unchanged data its answer changes only when the UTC
+    date does, never between two runs of one day;
   * a contradiction (Google's verdict older than other evidence) is acted on by a re-inspection, which is a read
     (google.inspection_candidates), never by a submission;
   * a submission never counts as indexed;
@@ -90,14 +93,25 @@ def _day(ts):
     return str(ts)[:10] if ts else None
 
 
-def _r(v):
-    return None if v is None else round(v, 1)
+def _today(now):
+    """The UTC date of now (an aware datetime; a naive one is taken as UTC)."""
+    return (now if now.tzinfo else now.replace(tzinfo=dt.timezone.utc)).astimezone(dt.timezone.utc).date()
 
 
-def _age(ts, now):
-    """Days from ts to now, or None."""
+def _days(ts, today):
+    """Whole days from ts's UTC date to today (a date), or None. It is the same all day long, so the diagnosis of
+    unchanged data changes only when the UTC date does."""
     d = parse_ts(ts)
-    return None if d is None else (now - d).total_seconds() / 86400
+    return None if d is None else (today - d.date()).days
+
+
+def _stamp(ts):
+    """When a source was read, for triage.fresh: a UTC time 'YYYY-MM-DDTHH:MM:SSZ', a bare day 'YYYY-MM-DD' as given,
+    or None."""
+    d = parse_ts(ts)
+    if d is None:
+        return None
+    return str(ts).strip()[:10] if len(str(ts).strip()) == 10 else d.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def inspection_stale_after(state):
@@ -215,19 +229,20 @@ def _quality(flags, lift=None):
 def decide(r, flags, x, ctx):
     """The primary cause for one URL. Pure: everything comes from the arguments.
     r: a triage.load_site row as a dict, plus 'bucket' and 'action' (triage's); flags: triage's flags; x: extras() for
-    the URL; ctx: site_context(). Returns {cls, cause, confidence, summary, action, evidence, fresh}."""
+    the URL; ctx: site_context(). Returns {cls, cause, confidence, summary, action, evidence, fresh}: fresh holds when
+    each source was last read (_stamp), never an age, so the stored row does not move with the clock."""
     b = r["bucket"]
     url = r["url"]
-    now = ctx["now"]
+    today = _today(ctx["now"])
     c = ctx["crawl"].get(url) if ctx["crawl_days"] else None
     c = c if c and c.get("g_30d") else None              # bingbot only: nothing from Googlebot
     hist = ctx["history"].get(url, [])
     clicks = (r["gsc_clicks"] or 0) + (r["bing_clicks"] or 0)
-    age = lambda ts: _age(ts, now)                       # noqa: E731
-    fresh = {"audit": _r(age(r["checked_at"])), "inspection": _r(age(r["inspected_at"])),
-             "google_search": _r(age(x.get("gsc_at"))), "bing_search": _r(age(x.get("bing_at"))),
-             "crawler": _r(age(ctx["crawl_last"])) if ctx["crawl_days"] else None,
-             "bing_crawl": _r(age(r["bing_checked"]))}
+    age = lambda ts: _days(ts, today)                    # noqa: E731
+    stamps = {"audit": r["checked_at"], "inspection": r["inspected_at"], "google_search": x.get("gsc_at"),
+              "bing_search": x.get("bing_at"), "crawler": ctx["crawl_last"] if ctx["crawl_days"] else None,
+              "bing_crawl": r["bing_checked"]}
+    fresh = {k: _stamp(v) for k, v in stamps.items()}
     st = state_of(r["coverage"], r["verdict"])
     insp_day = _day(r["inspected_at"])
     E = []
@@ -251,8 +266,8 @@ def decide(r, flags, x, ctx):
     elif ctx["crawl_days"]:
         E.append(ev("crawler", ctx["crawl_last"], f"No verified Googlebot request in the {ctx['crawl_days']} days read, "
                                                   f"up to {ctx['crawl_last']}", "0"))
-    else:
-        E.append(ev("crawler", now.isoformat(), "No crawler telemetry for this site: Googlebot's visits are not known", "0"))
+    else:                                               # no data, so no date: never the time of the run
+        E.append(ev("crawler", None, "No crawler telemetry for this site: Googlebot's visits are not known", "0"))
     if r["gsc_impr"] or r["gsc_clicks"]:
         E.append(ev("google_search", x.get("gsc_at") or r["impr_end"],
                     f"{r['gsc_clicks']} clicks, {r['gsc_impr']} impressions on Google in {config.PERF_DAYS} days"
@@ -264,11 +279,10 @@ def decide(r, flags, x, ctx):
         items = E + [ev(s, a, f) for s, a, f in extra] + [ev(s, a, f, "-") for s, a, f in against]
         lvl = LEVELS.index(conf)
         limit = inspection_stale_after(st) if primary == "inspection" else STALE.get(primary)
-        if primary and limit is not None and fresh.get(primary) is not None and fresh[primary] > limit:
-            lvl -= 1
-            stamp = {"audit": r["checked_at"], "inspection": r["inspected_at"], "google_search": x.get("gsc_at"),
-                     "bing_search": x.get("bing_at"), "crawler": ctx["crawl_last"], "bing_crawl": r["bing_checked"]}[primary]
-            items.append(ev(SOURCE_OF[primary], stamp, f"Stale: this evidence is {fresh[primary]:.0f} days old", "-"))
+        days = age(stamps[primary]) if primary else None
+        if limit is not None and days is not None and days > limit:
+            lvl -= 1                                    # worded by its limit, not its age: the same text every day
+            items.append(ev(SOURCE_OF[primary], stamps[primary], f"Stale: over {limit} days old", "-"))
         lvl -= len(against)
         if cls == "intentional" and clicks:
             lvl = 0                                     # clicks are at stake: the owner confirms it

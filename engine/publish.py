@@ -239,7 +239,8 @@ def build(db, results, generated_at, submitted=None, disabled=(), intel=None):
 def diagnosis(db, site):
     """(diagnosis_mix, evidence) for one site from triage's v3 columns. diagnosis_mix is {classes, causes (the
     CAUSES_TOP most common), low_confidence} or None before diagnose has run; evidence is {url: {e: [[src, at, dir,
-    fact], ...], f: {source: age in days}}} for the pages not confirmed indexed, with each 'at' as stored."""
+    fact], ...], f: {source: when it was last read, ISO or None}}} for the pages not confirmed indexed, with each 'at'
+    and each time as stored: nothing in it depends on when it is built, so an unchanged part is not uploaded again."""
     classes, causes, low, evidence = Counter(), Counter(), 0, {}
     for r in db.execute("SELECT url, cls, cause, confidence, evidence, fresh FROM triage WHERE site=? AND cls IS NOT NULL",
                         (site,)):

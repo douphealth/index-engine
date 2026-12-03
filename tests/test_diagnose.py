@@ -301,7 +301,41 @@ class Diagnose(unittest.TestCase):
         stale = [e for e in got["evidence"] if e["fact"].startswith("Stale")]
         self.assertEqual(len(stale), 1)
         self.assertEqual((stale[0]["src"], stale[0]["dir"]), ("audit", "-"))
-        self.assertEqual(got["fresh"]["audit"], 10.0)
+        self.assertEqual(stale[0]["fact"], f"Stale: over {diagnose.STALE['audit']} days old", "its limit, not its age")
+        self.assertEqual(got["fresh"]["audit"], (NOW - dt.timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                         "when the audit read it, not how old that is")
+
+    def test_freshness_is_when_each_source_was_read(self):
+        """GR2/PF2: triage.fresh holds the sources' own times (the dashboard computes the ages), never an age."""
+        f, s = self.f, "one.test"
+        u = f.page(s, coverage=CRAWLED, inspected=3, last_crawl=5, gsc_impr=4, bing_impr=2)
+        f.telemetry(s, days=4)
+        f.run(s)
+        stamp = lambda days: (NOW - dt.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")     # noqa: E731
+        self.assertEqual(f.row(u)["fresh"], {"audit": stamp(1), "inspection": stamp(3), "google_search": stamp(0.5),
+                                             "bing_search": stamp(0.5), "crawler": day(1), "bing_crawl": None})
+
+    def test_unchanged_data_gives_the_same_row_all_day(self):
+        """GR2/PF2: a diagnosis stored ages to 0.1 day, so the same data diagnosed 10 minutes or an hour later changed
+        16 to 22 of 22 diagnosis parts. Now only the UTC date can change it."""
+        f, s = self.f, "one.test"
+        noon = dt.datetime.combine(NOW.date(), dt.time(12, tzinfo=dt.timezone.utc))
+        stamp = lambda days: (noon - dt.timedelta(days=days)).isoformat()                       # noqa: E731
+        urls = [f.page(s, coverage=CRAWLED, inspected=3, last_crawl=5), f.page(s, noindex=1, checked=10),
+                f.page(s, coverage=UNKNOWN, published=5), f.page(s, coverage=INDEXED, verdict="PASS")]
+        limit = diagnose.STALE["audit"]
+        f.db.execute("UPDATE audits SET checked_at=? WHERE url=?", (stamp(1.25), urls[0]))
+        f.db.execute("UPDATE audits SET checked_at=? WHERE url=?", (stamp(limit - 0.02), urls[1]))   # over the limit at 12:29
+        rows = []
+        for later in (dt.timedelta(0), dt.timedelta(minutes=10), dt.timedelta(hours=1), dt.timedelta(hours=11, minutes=59)):
+            f.run(s, now=noon + later)
+            rows.append([tuple(f.db.execute("SELECT cls, cause, confidence, cause_action, evidence, fresh FROM triage "
+                                            "WHERE url=?", (u,)).fetchone()) for u in urls])
+        for later in rows[1:]:
+            self.assertEqual(later, rows[0])
+        self.assertEqual(rows[0][1][1:3], ("NOINDEX_IN_SITEMAP", "high"))
+        f.run(s, now=noon + dt.timedelta(hours=12))                          # the next UTC day
+        self.assertEqual(f.row(urls[1])["confidence"], "medium", f"the audit is now over {limit} days old")
 
     def test_without_telemetry_the_crawler_rules_are_skipped(self):
         f, s = self.f, "one.test"
@@ -312,7 +346,9 @@ class Diagnose(unittest.TestCase):
         got = f.row(u)
         self.assertEqual(got["cause"], "FAILURE_FIXED_NOT_RECRAWLED")
         self.assertIsNone(got["fresh"]["crawler"])
-        self.assertTrue(any(e["src"] == "crawler" and e["dir"] == "0" and "No crawler telemetry" in e["fact"] for e in got["evidence"]))
+        none = [e for e in got["evidence"] if e["src"] == "crawler"]
+        self.assertEqual([(e["dir"], e["at"]) for e in none], [("0", None)], "no data, so no date: never the run's time")
+        self.assertIn("No crawler telemetry", none[0]["fact"])
 
     def test_every_row_is_complete_and_the_run_needs_no_network(self):
         f, s = self.f, "one.test"
@@ -335,8 +371,9 @@ class Diagnose(unittest.TestCase):
             items = json.loads(r["evidence"])
             self.assertTrue(items)
             for e in items:
-                self.assertTrue(e["src"] in ("audit", "google_inspection", "google_history", "crawler", "google_search",
-                                             "bing_search", "bing_crawl", "content", "owner") and e["at"], e)
+                self.assertIn(e["src"], ("audit", "google_inspection", "google_history", "crawler", "google_search",
+                                         "bing_search", "bing_crawl", "content", "owner"))
+                self.assertTrue(e["at"] or e["fact"].startswith("No crawler telemetry"), e)    # dated unless no data
                 self.assertIn(e["dir"], ("+", "-", "0"))
             self.assertEqual(set(json.loads(r["fresh"])), {"audit", "inspection", "google_search", "bing_search", "crawler", "bing_crawl"})
 
