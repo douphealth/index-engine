@@ -27,6 +27,9 @@ STALE_STATES = ("noindex", "redirect", "not found", "404", "soft 404", "blocked"
 MANUAL_ORDER = ["GOOGLE_STALE", "UNKNOWN_TO_GOOGLE", "DISCOVERED_NOT_INDEXED", "CRAWLED_NOT_INDEXED"]
 SOFT404 = re.compile(r"\b(page not found|not found|404|nothing found|no results)\b", re.I)
 BLOCKERS = {"FETCH_FAILED", "BROKEN", "SERVER_ERROR", "REDIRECTS", "NOINDEX", "ROBOTS_BLOCKED", "CANONICAL_ELSEWHERE", "NOT_HTML"}
+# Diagnosis causes (engine/diagnose.py) that keep a page off the request list: verified Googlebot already re-fetched
+# the fixed page (the report clears by itself), or Google's verdict is older than its other evidence (re-inspect first).
+NO_REQUEST_CAUSES = ("FAILURE_FIXED_RECRAWLED", "VERDICT_OUTDATED")
 LABELS = {"NOINDEX": "noindexed", "REDIRECTS": "redirected", "BROKEN": "broken", "SERVER_ERROR": "server error",
           "ROBOTS_BLOCKED": "robots-blocked", "CANONICAL_ELSEWHERE": "canonical elsewhere", "FETCH_FAILED": "unreachable",
           "NOT_HTML": "not HTML"}
@@ -355,6 +358,30 @@ def passing_outage(rows, buckets):
     return {"day": day, "n": n, "codes": dict(codes.most_common(3)), "later": len(later)}
 
 
+KNOWN_BUCKETS = ("INDEXED", "CRAWLED_NOT_INDEXED", "DISCOVERED_NOT_INDEXED", "UNKNOWN_TO_GOOGLE", "GOOGLE_STALE",
+                 "GOOGLE_PICKED_OTHER")
+
+
+def fresh_sitemap_read(meta):
+    """The site's sitemap Search Console read most recently, when that was within 30 days; else None."""
+    reads = [sm for sm in meta.get("gsc_sitemaps") or [] if sm.get("lastDownloaded")]
+    fresh = min(reads, key=lambda sm: days_since(sm["lastDownloaded"]) or 0) if reads else None
+    return fresh if fresh and (days_since(fresh["lastDownloaded"]) or 99) <= 30 else None
+
+
+def site_judgment(counts, meta):
+    """True when Google's verdicts read as a judgment about the whole site, not a discovery problem: with at least 20
+    pages Google has a verdict on, it indexes under half, and it passed over 30% or more (crawled or discovered, not
+    indexed), or has not even queued 30% or more although it read a sitemap in the last 30 days."""
+    known = sum(counts.get(b, 0) for b in KNOWN_BUCKETS)
+    if known < 20:
+        return False
+    idx = counts.get("INDEXED", 0) / known
+    quality = (counts.get("CRAWLED_NOT_INDEXED", 0) + counts.get("DISCOVERED_NOT_INDEXED", 0)) / known
+    unknown = counts.get("UNKNOWN_TO_GOOGLE", 0) / known
+    return idx < 0.5 and (quality >= 0.3 or (unknown >= 0.3 and bool(fresh_sitemap_read(meta))))
+
+
 def site_diagnosis(counts, meta, missing=0, conflicts=0, excluded=None, blocked_earners=(0, 0), near_dup=(0, 0), thin=0,
                    trust=0, heavy=0, outage=None):
     """Plain-English verdict for the whole site. outage: passing_outage() for the site, or None."""
@@ -403,10 +430,8 @@ def site_diagnosis(counts, meta, missing=0, conflicts=0, excluded=None, blocked_
         idx = counts.get("INDEXED", 0) / known
         quality = (counts.get("CRAWLED_NOT_INDEXED", 0) + counts.get("DISCOVERED_NOT_INDEXED", 0)) / known
         unknown = counts.get("UNKNOWN_TO_GOOGLE", 0) / known
-        reads = [sm for sm in meta.get("gsc_sitemaps") or [] if sm.get("lastDownloaded")]
-        fresh = min(reads, key=lambda sm: days_since(sm["lastDownloaded"]) or 0) if reads else None
-        fresh = fresh if fresh and (days_since(fresh["lastDownloaded"]) or 99) <= 30 else None
-        if idx < 0.5 and (quality >= 0.3 or (unknown >= 0.3 and fresh)):
+        fresh = fresh_sitemap_read(meta)
+        if site_judgment(counts, meta):
             seen = (f" and has not even queued {unknown:.0%}, although it read {fresh['path'].rsplit('/', 1)[-1]} on "
                     f"{fresh['lastDownloaded'][:10]}" if unknown >= 0.2 and fresh else "")
             msgs.append(("site", f"Google indexes {idx:.0%} of the checked pages. It looked at, then passed over, {quality:.0%}{seen}. "
@@ -452,7 +477,7 @@ def run(db, sites, with_manual=True):
         dup_title = {u: next(x for x in us if x != u) for us in title_groups.values() if len(us) > 1 for u in us}
 
         owner = {o["url"]: o for o in db.execute("SELECT url, ignored, requested_at FROM owner_state")}
-        buckets, counts = {}, Counter()
+        buckets, counts, actions = {}, Counter(), {}
         db.execute("DELETE FROM triage WHERE site=?", (site,))
         for r in rows:
             bucket, flags, reason, action = classify(r, inl, coverage, dups.get(r["url"]), dup_title.get(r["url"]), site)
@@ -474,6 +499,7 @@ def run(db, sites, with_manual=True):
             if "IGNORED" in flags:
                 action = "Ignored by the owner (dashboard): never submitted, kept off the work lists. " + action
             buckets[r["url"]] = (bucket, flags)
+            actions[r["url"]] = action
             counts[bucket] += 1
             db.execute("INSERT INTO triage(url, site, bucket, flags, reason, action, value, google, bing) VALUES(?,?,?,?,?,?,?,?,?)",
                        (r["url"], site, bucket, ",".join(flags), reason, action, value_score(r),
@@ -498,7 +524,8 @@ def run(db, sites, with_manual=True):
         db.execute("INSERT INTO snapshots VALUES(?,?,?)", (now, site, json.dumps(snap)))
         db.commit()
         results[site] = {"counts": counts, "diagnosis": diag, "plan": plan, "manual": manual, "dups": dups,
-                         "snapshot": snap, "meta": meta, "rows": rows, "buckets": buckets, "owner": owner}
+                         "snapshot": snap, "meta": meta, "rows": rows, "buckets": buckets, "owner": owner,
+                         "actions": actions}          # {url: the action stored in triage.action} (engine/diagnose.py)
     return results
 
 
@@ -572,6 +599,10 @@ def manual_candidates(db, site, rows, buckets, owner=None, gain=None, skip_urls=
     gain = gain or {}
     skip_urls = set(skip_urls) | pruned_urls(db)
     by_url = {r["url"]: r for r in rows}
+    try:
+        cause = {u: c for u, c in db.execute("SELECT url, cause FROM triage WHERE site=?", (site,)) if c}
+    except Exception:                                 # a database from before the diagnosis columns
+        cause = {}
     eligible = []
     for u, (b, f) in buckets.items():
         r = by_url[u]
@@ -579,6 +610,8 @@ def manual_candidates(db, site, rows, buckets, owner=None, gain=None, skip_urls=
             continue                                  # a request cannot help until the page itself is fixed
         if u in skip_urls:
             continue                                  # the prune queue wants it noindexed or redirected
+        if cause.get(u) in NO_REQUEST_CAUSES:
+            continue                                  # Google already came back, or its verdict is re-read first (diagnose)
         done = owner.get(u) and owner[u]["requested_at"]
         if done and (days_since(done) or 0) < config.MANUAL_REQUEUE_DAYS:
             continue                                  # the owner requested it in Search Console recently

@@ -297,20 +297,27 @@ def _path(url):
 
 
 def pages(db, site):
-    """{url: {"g_last", "g_7d", "g_30d", "b_last", "b_30d", "g_errors_7d"}} for the site's known URLs that a crawler
-    fetched in the kept days. A URL is matched by its path, with and without the trailing slash."""
+    """{url: {"g_last", "g_7d", "g_30d", "b_last", "b_30d", "g_errors_7d", "g_ok_last", "g_bad"}} for the site's known
+    URLs that a crawler fetched in the kept days. A URL is matched by its path, with and without the trailing slash.
+    g_ok_last: the last day verified Googlebot got an answer under 400; g_bad: {day: status} for the days it got 400 or
+    more (429, a slow-down request, is not the page's fault and is left out; the highest status of a day is kept)."""
     _migrate(db)
     last = db.execute("SELECT MAX(day) FROM crawl_days WHERE site=?", (site,)).fetchone()[0]
     if not last:
         return {}
     week = (dt.date.fromisoformat(last) - dt.timedelta(days=6)).isoformat()
-    by_path = defaultdict(lambda: {"g_last": None, "g_7d": 0, "g_30d": 0, "b_last": None, "b_30d": 0, "g_errors_7d": 0})
+    by_path = defaultdict(lambda: {"g_last": None, "g_7d": 0, "g_30d": 0, "b_last": None, "b_30d": 0, "g_errors_7d": 0,
+                                   "g_ok_last": None, "g_bad": {}})
     for r in db.execute("SELECT day, bot, path, status, hits FROM crawl_hits WHERE site=?", (site,)):
         p = r["path"].rstrip("/") or "/"
         x = by_path[p]
         if r["bot"] == "google":
             x["g_30d"] += r["hits"]
             x["g_last"] = max(x["g_last"] or "", r["day"])
+            if r["status"] < 400:
+                x["g_ok_last"] = max(x["g_ok_last"] or "", r["day"])
+            elif r["status"] != 429:
+                x["g_bad"][r["day"]] = max(x["g_bad"].get(r["day"], 0), r["status"])
             if r["day"] >= week:
                 x["g_7d"] += r["hits"]
                 x["g_errors_7d"] += r["hits"] if r["status"] >= 500 or r["status"] == 429 else 0
@@ -321,8 +328,16 @@ def pages(db, site):
     for r in db.execute("SELECT url FROM urls WHERE site=?", (site,)):
         p = _path(r["url"]).rstrip("/") or "/"
         if p in by_path:
-            out[r["url"]] = dict(by_path[p])
+            x = by_path[p]
+            out[r["url"]] = dict(x, g_bad=dict(x["g_bad"]))
     return out
+
+
+def telemetry_span(db, site):
+    """(last day read, days read) of the site's crawler telemetry; (None, 0) when there is none."""
+    _migrate(db)
+    last, n = db.execute("SELECT MAX(day), COUNT(*) FROM crawl_days WHERE site=?", (site,)).fetchone()
+    return last, n or 0
 
 
 MISSING_KINDS = (("plugin or theme file", lambda p: p.startswith("/wp-content/plugins/") or p.startswith("/wp-content/themes/")),

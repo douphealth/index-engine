@@ -41,9 +41,69 @@ test("counts what is worth acting on: broken pages, sitemap conflicts and owner 
   t.rows[3][t.cols.length - 1] = 0;          // the noindex page is not in a sitemap: excluded on purpose, no conflict
   t.rows.push(["https://one.example/copy", "CRAWLED_NOT_INDEXED", "copy", "NEAR_DUPLICATE", "2026-10-30T09:00:00Z", "2026-10-30T08:00:00Z", "NEUTRAL", "", 0, 0, "", 1]);
   const { items } = build(f);
-  assert.deepEqual(M.counts(items), { broken: 2, conflicts: 2, decisions: 1, review: 5 });
+  assert.deepEqual(M.counts(items), { broken: 2, conflicts: 2, decisions: 1, contradictions: 0, review: 5 });
   assert.deepEqual(M.select(items, { focus: "broken" }).map((r) => r.bucket).sort(), ["BROKEN", "FETCH_FAILED"]);
   assert.deepEqual(M.select(items, { focus: "decisions", mode: "all" }).map((r) => r.url), ["https://one.example/copy"]);
 });
 test("an old table without in_sitemap shows no conflicts rather than guessed ones", () => { assert.equal(M.counts(build(fixture()).items).conflicts, 0); });
 test("CSV neutralizes formula payloads and quotes untrusted text", () => { const csv = M.csv([{ title: '=HYPERLINK("evil")', url: "https://one.example/", reason: "+1+1", next: "Line\nTwo" }]); assert.match(csv, /'=HYPERLINK/); assert.match(csv, /'\+1\+1/); assert.match(csv, /""evil""/); });
+
+/* v3 X4: the diagnosis columns (engine/diagnose.py). */
+const diagnosed = (extra) => {
+  const f = fixture();
+  const t = f.tables["one.example"];
+  const add = ["cls", "cause", "confidence", "cause_action"];
+  t.cols.push(...add);
+  for (const r of t.rows) r.push("", "", "", "");
+  const set = (slug, values) => { const r = t.rows.find((x) => x[0] === "https://one.example/" + slug); for (const [k, v] of Object.entries(values)) r[t.cols.indexOf(k)] = v; };
+  extra(set, t);
+  return build(f);
+};
+const item = (d, slug) => d.items.find((r) => r.url === "https://one.example/" + slug);
+test("an exclusion the engine is confident was intentional leaves the review list; a low-confidence one stays", () => {
+  const sure = diagnosed((set) => set("private", { cls: "intentional", cause: "STANDING_NOINDEX", confidence: "medium", cause_action: "none: intentional" }));
+  assert.equal(item(sure, "private").review, false);
+  assert.equal(item(sure, "private").next, "No action: intentional");
+  assert.equal(M.select(sure.items).length, 3, "the noindex page is no longer work");
+  assert.equal(M.select(sure.items, { mode: "all" }).length, 5, "it is still listed under all URLs");
+  const unsure = diagnosed((set) => set("private", { cls: "intentional", cause: "STANDING_NOINDEX", confidence: "low", cause_action: "Confirm it should stay out: it still earns 3 clicks." }));
+  assert.equal(item(unsure, "private").review, true);
+  assert.equal(item(unsure, "private").next, "Confirm it should stay out: it still earns 3 clicks.");
+  const flagged = diagnosed((set, t) => { set("private", { cls: "intentional", cause: "STANDING_NOINDEX", confidence: "high" }); t.rows[3][t.cols.indexOf("flags")] = "TRUST_RISK"; });
+  assert.equal(item(flagged, "private").review, true, "a quality flag still asks for a look");
+});
+test("a page with evidence it is indexed is not work, whatever its bucket", () => {
+  const d = diagnosed((set) => set("unknown", { cls: "indexed_ok", cause: "INDEXED_BY_IMPRESSIONS", confidence: "medium" }));
+  assert.equal(item(d, "unknown").review, false);
+  const t = diagnosed((set) => set("missing", { cls: "technical", cause: "PAGE_FAILS", confidence: "high" }));
+  assert.equal(item(t, "missing").review, true);
+});
+test("next prefers the diagnosis's action, then triage's, then the bucket's", () => {
+  const d = diagnosed((set) => { set("missing", { cause_action: "Restore the page." }); set("timeout", { cls: "technical", cause: "PAGE_FAILS" }); });
+  assert.equal(item(d, "missing").next, "Restore the page.");
+  assert.match(item(d, "timeout").next, /Check origin availability/, "no cause_action: the bucket's advice as before");
+  const f = fixture();
+  f.tables["one.example"].cols.push("action");
+  for (const r of f.tables["one.example"].rows) r.push("Triage says so.");
+  assert.equal(build(f).items[0].next, "Triage says so.");
+});
+test("Google's out-of-date verdicts are their own focus", () => {
+  const d = diagnosed((set) => set("unknown", { cls: "insufficient", cause: "VERDICT_OUTDATED", confidence: "medium", cause_action: "Re-inspect" }));
+  assert.deepEqual(M.select(d.items, { focus: "contradictions", mode: "all" }).map((r) => r.url), ["https://one.example/unknown"]);
+  assert.equal(M.counts(d.items).contradictions, 1);
+});
+test("CSV carries the class, the cause and the confidence", () => {
+  const d = diagnosed((set) => set("private", { cls: "intentional", cause: "STANDING_NOINDEX", confidence: "medium", cause_action: "none: intentional" }));
+  const lines = M.csv([item(d, "private")]).split("\r\n");
+  const head = JSON.parse("[" + lines[0] + "]");
+  const row = JSON.parse("[" + lines[1] + "]");
+  for (const [k, v] of [["cls", "intentional"], ["cause", "STANDING_NOINDEX"], ["confidence", "medium"], ["next", "No action: intentional"]]) assert.equal(row[head.indexOf(k)], v, k);
+});
+test("rows of a table without the diagnosis columns behave as before", () => {
+  const { items } = build(fixture());
+  assert.deepEqual(items.map((r) => [r.bucket, r.review]), [["FETCH_FAILED", true], ["BROKEN", true], ["NOINDEX", true], ["NOT_INSPECTED", true], ["INDEXED", false]]);
+  assert.match(items.find((r) => r.bucket === "NOINDEX").next, /before removing noindex/);
+  assert.deepEqual(M.counts(items), { broken: 2, conflicts: 0, decisions: 0, contradictions: 0, review: 4 });
+  const lines = M.csv(items).split("\r\n");
+  assert.equal(JSON.parse("[" + lines[3] + "]")[JSON.parse("[" + lines[0] + "]").indexOf("cls")], "", "empty cells, not 'undefined'");
+});
