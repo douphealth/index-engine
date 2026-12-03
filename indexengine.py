@@ -1116,8 +1116,12 @@ def pipeline(db, args, sites):
         if props:
             google.pull_performance(db, gclient, props)
             queries.pull_google(db, gclient, props)                # every (query, page) pair: one call per property
-            measured.measure(db, gclient, props)                   # did the links the engine applied work? (read-only)
-            # hook:ledger-measure
+            _mcache = {}; measured.measure(db, gclient, props, cache=_mcache)   # did the links the engine applied work? (read-only)
+            try:                                                   # every change's outcomes at 7/28/56 days (read-only)
+                from engine import ledger
+                ledger.measure(db, gclient, props, cache=_mcache)
+            except Exception as e:
+                log(f"[ledger] measuring earlier changes failed: {type(e).__name__}: {str(e)[:160]}")
         if bsites:
             bing.pull_performance(db, bclient, bsites)
             bing.pull_inbound_links(db, bclient, bsites)           # weekly: pages other sites link to (prune plan safety)

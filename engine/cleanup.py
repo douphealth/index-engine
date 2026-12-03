@@ -418,6 +418,7 @@ def apply(db, items, settings, clients, report, undo_only=False):
         auto_done[r["site"]] += 1 if r["auto"] else 0
     fails, blocked = defaultdict(int), defaultdict(int)
     touched = set()
+    brake = store.get_meta(db, "__engine__").get("cleanup_brake")    # measured harm (results._brake): approved only
     for it in items:
         site, wpc = it["site"], clients.get(it["site"])
         if undo_only and it["status"] != "undo":
@@ -429,7 +430,7 @@ def apply(db, items, settings, clients, report, undo_only=False):
             continue
         auto = it["status"] == "proposed"
         if auto:
-            if not autonomous_for(settings, site) or breaker(db, site) or owner_only(it):
+            if brake or not autonomous_for(settings, site) or breaker(db, site) or owner_only(it):
                 continue
             if not wpc:
                 blocked[site] += 1

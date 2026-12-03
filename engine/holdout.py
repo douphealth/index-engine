@@ -14,10 +14,21 @@ a page between arms. After HOLD_DAYS a held page is released and treated like an
 arm for pages that were not in Google's index when they were enrolled: the share Google indexed within OUTCOME_DAYS.
 Because some treat-arm pages wait for approval or a daily cap, the comparison is "offered the change" against "held
 back" (intention to treat): if anything it understates the effect of the change itself.
+
+The outcome is read the way the action ledger reads it (engine/ledger.py): Google's verdict at its first inspection
+after since + OUTCOME_DAYS, so pages inspected more often do not get more chances. Pages that already had a change
+before they were enrolled are left out of both arms (excluded_pretreated). Compliance is the share of each arm's pages
+that actually got the change within OUTCOME_DAYS; the effect on pages that got it (CACE) is the difference between the
+arms divided by the difference in compliance, given only when that difference is at least MIN_COMPLIANCE: below it the
+interval is too wide to say anything. A result is 'ready' (it can set the link ranking) only with a CACE.
 """
 import datetime as dt
 import hashlib
 import math
+import zlib
+from collections import defaultdict
+
+import numpy as np
 
 from . import config
 from .util import norm, now_iso, parse_ts
@@ -25,6 +36,8 @@ from .util import norm, now_iso, parse_ts
 HOLD_DAYS = 31
 OUTCOME_DAYS = 30
 MIN_ARM = 15                   # pages measured in the smaller arm before the result counts
+MIN_COMPLIANCE = 0.2           # treat-minus-hold share of pages that got the change, below which no CACE is given
+BOOT = 2000
 NOT_INDEXED = ("crawled", "discovered", "unknown")
 
 
@@ -86,36 +99,92 @@ def _z_p(x1, n1, x2, n2):
     return round(math.erfc(z / math.sqrt(2)), 4)
 
 
+def _changes(db):
+    """{url: [(time, ledger kind)]}: every change the engine or the owner made, from the op tables and the ledger."""
+    from .ledger import _all, _ops
+    out, seen = defaultdict(list), set()
+    for o in _ops(db):
+        seen.add(o["id"])
+        out[o["url"]].append((o["t"], o["kind"]))
+    for r in _all(db, "SELECT id, url, kind, executed_at FROM action_ledger"):
+        t = parse_ts(r["executed_at"])
+        if r["id"] not in seen and t:
+            out[r["url"]].append((t, r["kind"]))
+    return out
+
+
+def _pick(sorted_vals, q):
+    return round(float(sorted_vals[min(len(sorted_vals) - 1, int(q * len(sorted_vals)))]), 4)
+
+
+def effects(treat, hold, key, B=BOOT):
+    """(itt_ci, cace, cace_ci, cace_reason) from [(indexed 0/1, got the change 0/1)] per arm. 90% intervals by
+    resampling each arm on its own (seeded by crc32(key))."""
+    if not treat or not hold:
+        return None, None, None, "not measured yet"
+    T, H = np.asarray(treat, float), np.asarray(hold, float)
+    itt, comp = T[:, 0].mean() - H[:, 0].mean(), T[:, 1].mean() - H[:, 1].mean()
+    rng = np.random.default_rng(zlib.crc32(key.encode()))
+    ti, hi = rng.integers(0, len(T), (B, len(T))), rng.integers(0, len(H), (B, len(H)))
+    itt_b = T[:, 0][ti].mean(1) - H[:, 0][hi].mean(1)
+    itt_ci = [_pick(np.sort(itt_b), 0.05), _pick(np.sort(itt_b), 0.95)]
+    if comp < MIN_COMPLIANCE:
+        return itt_ci, None, None, "too few offered pages got the change"
+    comp_b = T[:, 1][ti].mean(1) - H[:, 1][hi].mean(1)
+    ok = np.abs(comp_b) > 1e-9
+    cace_b = np.sort(itt_b[ok] / comp_b[ok])
+    return itt_ci, round(float(itt / comp), 3), [_pick(cace_b, 0.05), _pick(cace_b, 0.95)], None
+
+
 def summary(db, now=None):
-    """{kind: {...}} per kind of change: pages enrolled per arm, and once measurable, the share indexed per arm,
-    the difference (lift) and its p-value. 'ready' says whether the smaller arm has MIN_ARM measured pages."""
-    from .results import _history, _indexed_between
+    """{kind: {...}} per kind of change: pages enrolled per arm, pages left out because they were changed before they
+    were enrolled, compliance per arm, and once measurable the share indexed per arm (at the first inspection after the
+    outcome window), the difference (lift, with itt_ci), its p-value and the effect on pages that got the change (cace,
+    cace_ci, or cace_reason). 'ready' says whether the smaller arm has MIN_ARM measured pages and a CACE exists."""
+    from .ledger import _History, _grace
     now = now or dt.datetime.now(dt.timezone.utc)
     rows = db.execute("SELECT kind, url, arm, since, state FROM experiment").fetchall()
     if not rows:
         return {}
-    hist = _history(db)
-    out = {}
+    hist, changes = _History(db), _changes(db)
+    out, pairs = {}, defaultdict(lambda: {"treat": [], "hold": []})
     for r in rows:
-        k = out.setdefault(r["kind"], {"enrolled": {"treat": 0, "hold": 0}, "treat": [0, 0], "hold": [0, 0], "next": None})
+        k = out.setdefault(r["kind"], {"enrolled": {"treat": 0, "hold": 0}, "next": None, "excluded_pretreated": 0,
+                                       "unobserved": 0, "_comp": {"treat": [0, 0], "hold": [0, 0]}})
         k["enrolled"][r["arm"]] += 1
         since = parse_ts(r["since"])
-        if not since or r["state"] not in NOT_INDEXED:
+        if not since:
+            continue
+        mine = changes.get(r["url"], ())
+        if any(t < since for t, _kind in mine):
+            k["excluded_pretreated"] += 1
+            continue
+        if r["state"] not in NOT_INDEXED:
             continue
         end = since + dt.timedelta(days=OUTCOME_DAYS)
-        if end + dt.timedelta(days=3) > now:                # Google's data trails by a few days
-            k["next"] = min(k["next"] or end.date().isoformat(), end.date().isoformat())
+        got = int(any(kind == r["kind"] and since <= t <= end for t, kind in mine))
+        c = k["_comp"][r["arm"]]
+        c[0], c[1] = c[0] + 1, c[1] + got
+        due = end + dt.timedelta(days=_grace(r["state"]))
+        if due > now:
+            k["next"] = min(k["next"] or due.date().isoformat(), due.date().isoformat())
             continue
-        a = k[r["arm"]]
-        a[0] += 1
-        a[1] += 1 if _indexed_between(hist.get(r["url"], []), since, end) else 0
-    for k in out.values():
-        (nt, it), (nh, ih) = k["treat"], k["hold"]
+        seen = hist.first_after(r["url"], end, due)
+        if seen is None:
+            k["unobserved"] += 1                        # Google did not look in the days after: not counted
+            continue
+        pairs[r["kind"]][r["arm"]].append((int(seen == "indexed"), got))
+    for kind, k in out.items():
+        t, h = pairs[kind]["treat"], pairs[kind]["hold"]
+        nt, it, nh, ih = len(t), sum(y for y, _ in t), len(h), sum(y for y, _ in h)
         k["treat"] = {"n": nt, "indexed": it, "rate": round(it / nt, 3) if nt else None}
         k["hold"] = {"n": nh, "indexed": ih, "rate": round(ih / nh, 3) if nh else None}
         k["lift"] = round(it / nt - ih / nh, 3) if nt and nh else None
         k["p_value"] = _z_p(it, nt, ih, nh)
-        k["ready"] = min(nt, nh) >= MIN_ARM
+        comp = k.pop("_comp")
+        k["compliance"] = {a: round(c[1] / c[0], 3) if c[0] else None for a, c in comp.items()}
+        k["itt_ci"], k["cace"], k["cace_ci"], k["cace_reason"] = effects(t, h, f"holdout|{kind}")
+        k["ready"] = min(nt, nh) >= MIN_ARM and k["cace"] is not None
     out["_meta"] = {"pct": config.HOLDOUT_PCT, "hold_days": HOLD_DAYS, "outcome_days": OUTCOME_DAYS, "min_arm": MIN_ARM,
-                    "at": now_iso()}
+                    "min_compliance": MIN_COMPLIANCE, "at": now_iso()}
     return out

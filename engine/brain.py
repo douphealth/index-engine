@@ -75,9 +75,21 @@ def analyze(db, sites):
     except Exception as e:
         log(f'[diagnose] failed: {str(e)[:160]}')
     pruned, demoted = prune_targets(db, results), demoted_sites(results)
-    # hook:learning
-    meta, actions, gains, potential = model.score(db, request_rate=impact.request_rate(db), skip_urls=pruned,
-                                                  no_request_sites=demoted)
+    try:
+        from . import ledger
+        ledger.sync(db)
+        _led = ledger.summary(db)
+        learned = measured.summary(db)
+        learned["ledger"] = _led
+        _cal = learned["calibration"] = measured.calibration(db, learned, led=_led)
+    except Exception as e:                         # never at the cost of the analysis
+        log(f"[ledger] could not update the action ledger: {type(e).__name__}: {str(e)[:160]}")
+        learned = measured.summary(db)
+        learned["calibration"] = measured.calibration(db, learned)
+        _cal = learned["calibration"]
+    meta, actions, gains, potential = model.score(
+        db, request_rate=min(0.9, max(0.01, impact.request_rate(db) * _cal.get("request", 1.0))), skip_urls=pruned,
+        no_request_sites=demoted, calibration=_cal)
     prior = opportunities.portfolio_curves(db)
     for site, res in results.items():
         res["opportunities"] = opportunities.analyze(db, site, res["buckets"], prior=prior)
@@ -113,8 +125,6 @@ def analyze(db, sites):
     for site, items in triage.manual_portfolio(db, results, gains["request"], skip=demoted, skip_urls=pruned).items():
         results[site]["manual"] = items
     db.commit()
-    learned = measured.summary(db)
-    learned["calibration"] = measured.calibration(db, learned)
     imp = impact.compute(db)
     listing = triage.listing_outcomes(db, days=imp.get("days", 30))
     imp["requests"].update(listed=listing["listed"], crawled_after_listing=listing["crawled_after_listing"])

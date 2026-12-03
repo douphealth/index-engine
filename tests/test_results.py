@@ -123,20 +123,34 @@ class MeasureTest(unittest.TestCase):
 
 
 class CalibrationTest(unittest.TestCase):
-    def summary(self, kind, n, value):
-        if kind == "growth":
-            return {"growth": {"n": n, "median_impr_lift": value}, "index": None}
-        return {"growth": None, "index": {"n": n, "lift": value}}
+    """Only a measured effect whose 90% interval excludes neutral moves a multiplier, by the interval's nearer end."""
+
+    def led(self, kind="link", metric="index", n=20, ci=(-0.03, 0.22), effect=0.1):
+        return {"kinds": {kind: {"28": {metric: {"n": n, "effect": effect, "ci": list(ci)}}}}}
+
+    def test_an_interval_containing_neutral_changes_nothing(self):
+        got = results.calibration(None, exp={}, led=self.led(ci=(-0.03, 0.22)))
+        self.assertEqual(got["index"], 1.0)
+        self.assertEqual(got["source"]["index"], "ledger")
+        self.assertEqual(got["detail"]["index"], {"n": 20, "effect": 0.1, "ci": [-0.03, 0.22], "source": "ledger"})
+
+    def test_a_clear_effect_moves_by_its_nearer_end(self):
+        self.assertEqual(results.calibration(None, exp={}, led=self.led(ci=(0.2, 0.4)))["index"], results._multiplier(0.2, 20))
+        self.assertEqual(results.calibration(None, exp={}, led=self.led(n=40, ci=(-0.3, -0.1)))["index"], 0.5)
+        got = results.calibration(None, exp={}, led=self.led("link", "google_impr", ci=(0.3, 0.9)))
+        self.assertEqual((got["growth"], got["index"]), (results._multiplier(0.3, 20), 1.0))
+        got = results.calibration(None, exp={}, led=self.led("request", "index", ci=(0.2, 0.5)))
+        self.assertEqual((got["request"], got["source"]["request"]), (results._multiplier(0.2, 20), "ledger"))
 
     def test_small_samples_change_nothing(self):
-        got = results.calibration(None, self.summary("growth", 14, 0.9), exp={})
-        self.assertEqual((got["growth"], got["index"]), (1.0, 1.0))
+        got = results.calibration(None, exp={}, led=self.led(n=14, ci=(0.5, 0.9)))
+        self.assertEqual((got["index"], got["source"]["index"]), (1.0, "none"))
+        self.assertEqual(results.calibration(None, exp={}, led={})["growth"], 1.0)
 
-    def test_measured_effects_move_the_ranking_both_ways(self):
-        self.assertEqual(results.calibration(None, self.summary("growth", 20, 0.3), exp={})["growth"], 1.5)
-        self.assertEqual(results.calibration(None, self.summary("growth", 20, -0.1), exp={})["growth"], 0.5)
-        self.assertEqual(results.calibration(None, self.summary("index", 20, 0.2), exp={})["index"], 1.5)
-        self.assertEqual(results.calibration(None, self.summary("index", 20, 0.0), exp={})["index"], 0.714)
+    def test_the_legacy_summary_without_an_interval_no_longer_moves_anything(self):
+        old = {"growth": {"n": 20, "median_impr_lift": 0.3}, "index": {"n": 20, "lift": 0.2}}
+        got = results.calibration(None, old, exp={}, led={})
+        self.assertEqual((got["growth"], got["index"], got["source"]["index"]), (1.0, 1.0, "none"))
 
     def test_sign_test(self):
         self.assertEqual(results._sign_p(10, 10), 0.002)
