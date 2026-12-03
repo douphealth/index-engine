@@ -134,8 +134,8 @@ WORDS = ["Shoes", "shoes", "SHOES", "berries", "Ies", "lies", "glass", "boxes", 
 
 
 class CacheTest(unittest.TestCase):
-    """links.stem is kept for recently seen words, with a bound: a long-running engine does not grow with every new word,
-    and a cached answer is the function's own answer."""
+    """links.stem, anchor_key and _target_key are kept for recently seen arguments, with a bound: a long-running engine
+    does not grow with every new word, and a cached answer is the function's own answer."""
 
     def test_stem_is_cached_with_a_bound_and_answers_as_before(self):
         info = links.stem.cache_info()
@@ -147,6 +147,25 @@ class CacheTest(unittest.TestCase):
         for i in range(info.maxsize + 50):
             links.stem(f"w{i}s")
         self.assertLessEqual(links.stem.cache_info().currsize, info.maxsize)
+
+    def test_anchor_and_address_keys_are_cached_with_a_bound_and_answer_as_before(self):
+        for f in (links.anchor_key, links._target_key):
+            self.assertIsInstance(f.cache_info().maxsize, int)
+        for text in ["Pythagorean Numerology", "pythagorean numerology", None, "", "How Often to  Water", "Women&#8217;s Shoes"] * 2:
+            self.assertEqual(links.anchor_key(text), links.anchor_key.__wrapped__(text), text)
+        for url in [TARGET, TARGET + "#top", "HTTPS://Plants.Test:443/a/", "mailto:x@plants.test", "", None, "/relative/"] * 2:
+            self.assertEqual(links._target_key(url), links._target_key.__wrapped__(url), url)
+        raw = "".join(f'<p>See <a href="{u}">{t}</a>.</p>' for u, t in [(TARGET, "How Often to Water"), (TARGET + "#x", "how often to water"),
+                                                                     ("https://Plants.test/b", "B&amp;Q <b>Shoes</b>"), ("/rel", "Rel")] * 3)
+        with patch.object(links, "anchor_key", links.anchor_key.__wrapped__), \
+                patch.object(links, "_target_key", links._target_key.__wrapped__), patch.object(links, "stem", links.stem.__wrapped__):
+            uncached = links.out_anchors(raw)
+        self.assertEqual(links.out_anchors(raw), uncached)
+        self.assertEqual(links.out_anchors(raw), uncached)
+        size = links.anchor_key.cache_info().maxsize
+        for i in range(size + 50):
+            links.anchor_key(f"wording {i}")
+        self.assertLessEqual(links.anchor_key.cache_info().currsize, size)
 
 
 def link(status="proposed", n=1, site="plantastichaven.com", anchor="how often to water philodendron"):
