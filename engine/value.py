@@ -13,17 +13,23 @@ site_values(db, sites)      {site: V} over the 90 days ending two days ago:
                                   revenue per visit across channels). Imported 'sale' rows are ignored when GA4 already
                                   records purchases, so a sale is never counted twice.
                               state, first match wins: unknown (no source, more than one currency, imports without
-                              GA4 visits to apportion them, or GA4 records no revenue and nothing was imported);
-                              too_little_traffic (C < 100); zero (tracked, nothing earned); ok.
-                              per_click v = R / C, 90% interval from Garwood bounds on the order count N
-                              (Wilson-Hilferty chi-square quantiles), null when N is not known. rho = organic visits per
-                              search click; above 1.5 other search engines are in GA4's count and v reads high.
+                              GA4 visits to apportion them, an imported source covering fewer than 28 days of the
+                              window, or GA4 records no revenue and nothing was imported); too_little_traffic (C < 100,
+                              or fewer than 100 clicks on the days an imported source covers); zero (tracked, nothing
+                              earned); ok.
+                              per_click v = R_ga4 / C + the sum over imported sources of R_s / C_s, where C_s is the
+                              search clicks of the days the source's files cover: a day no file covers is not a day
+                              without revenue (coverage = {source: days}). revenue = R as reported, never extrapolated.
+                              90% interval from Garwood bounds on the order count N (Wilson-Hilferty chi-square
+                              quantiles), null when N is not known. rho = organic visits per search click; above 1.5
+                              other search engines are in GA4's count and v reads high.
 annotate(db, site, opp, V, buckets)
                             each opportunity item gains a 90% click interval (Wilson bounds on the site's own
                             click-through at each position, from the impressions behind it: opp['curve_n']), the
                             effort in minutes, a risk from the clicks the page already gets (what a botched change can
                             lose), owner-click-only for strict sites, and money only when V.state == 'ok':
-                            page value v_p = (R_p + 50 v) / (C_p + 50), 'page' when the page has 50+ clicks of its own.
+                            page value v_p = (R_p + 50 v) / (C_p + 50), 'page' when the page has 50+ clicks of its own
+                            (a page's imported revenue is put on the window's footing by C / C_s, as in v).
                             p_reach stays null and calibrated false: nothing has measured how often such work succeeds,
                             so every figure is 'if it reaches the top 3'.
 rank(results, actions, values, skip_urls)
@@ -53,6 +59,7 @@ Z = 1.645                       # 90% two-sided
 K_PAGE = 50                     # clicks' worth of the site value a page's own value starts from
 K_INDEX_PAGES = 30              # indexed pages' worth of the portfolio mean a site's mean starts from
 MIN_CLICKS = 100                # search clicks in the window before a value per click is judged
+MIN_COVER_DAYS = 28             # days of the window an imported source must cover before it backs a value per click
 RHO_FLAG = 1.5
 GA4_STALE_DAYS = 7              # GA4 rows whose window ends more than this before ours are not used
 RISK_BANDS = (10, 30)           # page clicks in 28 days: medium from 10, high from 30
@@ -138,9 +145,11 @@ def site_values(db, sites, end=None):
     window = {"start": start.isoformat(), "end": end.isoformat(), "days": WINDOW_DAYS}
     sites = list(sites)
     want = set(sites)
-    clicks = {r[0]: r[1] or 0 for r in db.execute(
-        "SELECT site, SUM(clicks) FROM traffic_daily WHERE day BETWEEN ? AND ? GROUP BY site",
-        (start.isoformat(), end.isoformat()))}
+    daily = defaultdict(dict)                   # {site: {day: search clicks}}: imports count over the days they cover
+    for site, day, c in db.execute("SELECT site, day, SUM(clicks) FROM traffic_daily WHERE day BETWEEN ? AND ? "
+                                   "GROUP BY site, day", (start.isoformat(), end.isoformat())):
+        daily[site][day] = c or 0
+    clicks = {site: sum(d.values()) for site, d in daily.items()}
     ga = {(r[0], r[1]): r for r in db.execute(
         'SELECT site, channel, SUM(sessions), SUM(transactions), SUM(purchase_revenue), SUM(total_revenue), MAX("end") '
         "FROM ga4_pages GROUP BY site, channel")}
@@ -168,7 +177,7 @@ def site_values(db, sites, end=None):
         meta = store.get_meta(db, site).get("ga4")
         meta = meta if isinstance(meta, dict) else None
         out[site] = V = _site_value(site, meta, clicks.get(site, 0), ga.get((site, "organic")), ga.get((site, "all")),
-                                    imports.get(site, []), start, end, window)
+                                    imports.get(site, []), start, end, window, daily.get(site, {}))
         n, c, c2 = means.get(site, (0, 0, 0))
         m = (c + K_INDEX_PAGES * m_port) / (n + K_INDEX_PAGES)
         e2 = (c2 + K_INDEX_PAGES * e2_port) / (n + K_INDEX_PAGES)
@@ -181,7 +190,32 @@ def site_values(db, sites, end=None):
     return out
 
 
-def _site_value(site, ga4, C, org, alls, rows, start, end, window):
+def _covered(rows, start, end, daily):
+    """{source: (days, clicks)}: the days of the window an imported source's rows cover, and the search clicks of those
+    days."""
+    spans = defaultdict(list)
+    for r in rows:
+        a, b = max(dt.date.fromisoformat(r[5]), start), min(dt.date.fromisoformat(r[6]), end)
+        if a <= b:
+            spans[r[1]].append((a, b))
+    out = {}
+    for src, periods in spans.items():
+        merged = []
+        for a, b in sorted(periods):
+            if merged and a <= merged[-1][1] + dt.timedelta(days=1):
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
+        days = clicks = 0
+        for a, b in merged:
+            n = (b - a).days + 1
+            days += n
+            clicks += sum(daily.get((a + dt.timedelta(days=i)).isoformat(), 0) or 0 for i in range(n))
+        out[src] = (days, clicks)
+    return out
+
+
+def _site_value(site, ga4, C, org, alls, rows, start, end, window, daily=None):
     V = {"state": "unknown", "currency": None, "per_click": None, "lo": None, "hi": None, "revenue": None,
          "orders": None, "clicks": int(C or 0), "window": window, "sources": [], "rho": None, "why": None}
     ga_ok = bool(ga4) and ga4.get("state") == "ok" and org is not None and alls is not None \
@@ -195,6 +229,7 @@ def _site_value(site, ga4, C, org, alls, rows, start, end, window):
         V["rho"] = round(s_org / C, 3)
     used, ignored_sales, n_known = [], 0, True
     r_i = n_i = 0.0
+    r_src = defaultdict(float)
     for r in rows:
         _id, source, kind, _s, _url, a, b, amount, orders, _cur = r
         if kind == "sale" and purchases > 0:
@@ -205,6 +240,7 @@ def _site_value(site, ga4, C, org, alls, rows, start, end, window):
             continue
         used.append(r)
         r_i += amount * frac
+        r_src[source] += amount * frac
         if orders is None:
             n_known = False
         else:
@@ -228,10 +264,28 @@ def _site_value(site, ga4, C, org, alls, rows, start, end, window):
         V["why"] = ("Imported revenue cannot be split between search visitors and other visitors without Google "
                     "Analytics visit counts for this site")
         return V
+    # Imported revenue counts over the days its files cover: a day no file covers is not a day without revenue.
+    cover = _covered(used, start, end, daily or {})
+    thin = sorted((d, s) for s, (d, _c) in cover.items() if d < MIN_COVER_DAYS)
+    if thin:
+        d, s = thin[0]
+        V["why"] = (f"The revenue imported from {s} covers only {d} of the last {WINDOW_DAYS} days: at least "
+                    f"{MIN_COVER_DAYS} are needed to judge a value per click (a monthly total needs its start and end "
+                    "dates)")
+        return V
     V["currency"], V["sources"] = currencies[0], sources
+    if cover:
+        V["coverage"] = {s: d for s, (d, _c) in sorted(cover.items())}
     if C < MIN_CLICKS:
         V["state"] = "too_little_traffic"
         V["why"] = f"{C} search clicks in {WINDOW_DAYS} days: fewer than {MIN_CLICKS}, too few to judge a value per click"
+        return V
+    few = sorted((c, s, d) for s, (d, c) in cover.items() if c < MIN_CLICKS)
+    if few:
+        c, s, d = few[0]
+        V["state"] = "too_little_traffic"
+        V["why"] = (f"{c} search clicks on the {d} days the revenue imported from {s} covers: fewer than {MIN_CLICKS}, "
+                    "too few to judge a value per click")
         return V
     share = (s_org / s_all) if used else 0.0
     R = (r_g if tracked else 0.0) + r_i * share
@@ -239,17 +293,26 @@ def _site_value(site, ga4, C, org, alls, rows, start, end, window):
     if tracked and r_g > 0 and n_g <= 0:
         n_known = False                    # GA4 revenue without transactions (ads, subscriptions): no order count
     V["revenue"], V["orders"] = round(R, 2), (round(N, 1) if n_known else None)
-    if R <= 0:
+    # GA4 covers the whole window; each imported source counts over the clicks of the days it covers.
+    v = (r_g / C if tracked else 0.0) + sum(r_src[s] * share / c for s, (_d, c) in cover.items())
+    if R <= 0 or v <= 0:
         V.update(state="zero", per_click=0.0,
                  why=f"Revenue is tracked, and none came from search visitors in {WINDOW_DAYS} days")
         return V
-    v = R / C
     V.update(state="ok", per_click=round(v, 4))
+    V["_scale"] = {s: C / c for s, (_d, c) in cover.items()}       # a page's imported revenue on the same footing
     if n_known and N > 0:
         lo, hi = garwood(N)
         V["lo"], V["hi"] = round(v * lo / N, 4), round(v * hi / N, 4)
     parts = ["Google Analytics" if tracked else None, "imported revenue" if used else None]
-    V["why"] = (f"From {' and '.join(p for p in parts if p)} over {WINDOW_DAYS} days"
+    partial = {s: d for s, (d, _c) in sorted(cover.items()) if d < WINDOW_DAYS}
+    if partial:
+        days = ", ".join(f"{s}: {d} of the {WINDOW_DAYS} days" for s, d in partial.items())
+        head = (f"From Google Analytics over {WINDOW_DAYS} days and " if tracked else "From ") + \
+            f"imported revenue over the days its files cover ({days})"
+    else:
+        head = f"From {' and '.join(p for p in parts if p)} over {WINDOW_DAYS} days"
+    V["why"] = (head
                 + ("" if V["lo"] is not None else "; no order count, so no range")
                 + (f"; organic visits are {V['rho']}x search clicks, so other search engines are in the count and "
                    "the value per click reads high" if (V["rho"] or 0) > RHO_FLAG else ""))
@@ -271,10 +334,12 @@ def _page_data(db, sites, out, ga, imports, b90, start, end):
             rev[site][url] += total or 0.0
     for site in sites:
         share = out[site].get("search_share", 1.0 if imports.get(site) else 0.0)
+        scale = out[site].get("_scale") or {}
         for r in imports.get(site, []):
             if r[4] and r[1] in {s["source"] for s in out[site]["sources"]} and \
                     {"source": r[1], "import_id": r[0]} in out[site]["sources"]:
-                rev[site][r[4]] += r[7] * _overlap(r[5], r[6], start, end) * share
+                # Over the clicks of the days the source covers, like the site's value: scaled to the window's clicks.
+                rev[site][r[4]] += r[7] * _overlap(r[5], r[6], start, end) * share * scale.get(r[1], 1.0)
         urls = set(gsc[site]) | set(b90.get(site, {})) | set(rev[site])
         out[site]["_pages"] = {u: (rev[site].get(u, 0.0), gsc[site].get(u, 0) + b90.get(site, {}).get(u, 0)) for u in urls}
 

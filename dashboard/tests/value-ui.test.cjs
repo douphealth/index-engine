@@ -151,6 +151,20 @@ test("a site's page: the value line in plain words", () => {
   assert.equal(text(P.render("site", { site: "other.com", s: {}, summary: { revenue: { sites: {} } }, h })), "");
 });
 
+test("revenue from files that cover part of the 90 days never reads as 90 days of revenue", () => {
+  const P = load();
+  const V = { state: "ok", currency: "EUR", per_click: 0.5, lo: 0.33, hi: 0.73, revenue: 150, clicks: 900,
+    window: { start: "2026-09-03", end: "2026-12-01", days: 90 }, sources: [{ source: "amazon", import_id: "i1" }], coverage: { amazon: 30 } };
+  const line = text(P.render("site", { site: "example.com", s: {}, summary: { revenue: { sites: { "example.com": V } } }, h }));
+  assert.match(line, /from your revenue files over the days the data covers \(revenue files: amazon 30 of 90 days\)\./);
+  assert.doesNotMatch(line, /over 90 days/);
+  const t = text(growth(P, { revenue: revenue({ sites: { "example.com": V } }) }));
+  assert.match(t, /€150 from search on the days your data covers \(revenue files: amazon 30 of 90 days\)/);
+  assert.doesNotMatch(t, /in 90 days/);
+  const whole = { ...V, coverage: { amazon: 90 } };
+  assert.match(text(growth(P, { revenue: revenue({ sites: { "example.com": whole } }) })), /€150 from search in 90 days/);
+});
+
 test("an item with money but a missing currency is never shown as money", () => {
   const P = load();
   const odd = item({ id: "x1", money: 10, money_lo: 5, money_hi: 15, value: { basis: "page", sources: [] } });

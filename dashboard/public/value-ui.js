@@ -41,6 +41,12 @@
   const effort = (m) => { const n = num(m); return n === null ? null : n >= 60 ? `about ${Math.round(n / 6) / 10} h` : `about ${n} min`; };
   const reason = (why) => String(why || "no revenue data for this site").replace(/^no revenue data:\s*/i, "").replace(/\.$/, "");
   const ymd = (s) => (typeof s === "string" ? s.slice(0, 10) : "");
+  const days = (V) => (V.window || {}).days || 90;
+  // Imported revenue counts over the days its files cover: say so when that is less than the whole window.
+  const covered = (V) => {
+    const parts = Object.entries((V && V.coverage) || {}).filter(([, d]) => num(d) !== null && d < days(V));
+    return parts.length ? `revenue files: ${parts.map(([s, d]) => `${s} ${d} of ${days(V)} days`).join(", ")}` : "";
+  };
   // The cents show below 10 (for a range, when its top is below 10, so both ends read alike).
   function money(v, cur, top) {
     const n = num(v), ref = num(top) === null ? n : num(top);
@@ -132,7 +138,7 @@
     const ga4 = rev.ga4 || {}, values = rev.sites || {};
     const sites = [...new Set([...Object.keys(ga4), ...Object.keys(values)])].sort();
     const tracked = (g) => (g.revenue_tracked === true ? "records revenue" : g.revenue_tracked === false ? "no revenue recorded" : "not checked yet");
-    const total = (v) => (v && v.state === "ok" && money(v.revenue, v.currency) ? `${money(v.revenue, v.currency)} from search in ${(v.window || {}).days || 90} days` : null);
+    const total = (v) => (v && v.state === "ok" && money(v.revenue, v.currency) ? `${money(v.revenue, v.currency)} from search ${covered(v) ? `on the days your data covers (${covered(v)})` : `in ${days(v)} days`}` : null);
     const rows = sites.map((s) => {
       const g = ga4[s] || {}, v = values[s] || {};
       return h("tr", {},
@@ -168,7 +174,8 @@
     if (V.state === "ok" && money(V.per_click, V.currency)) {
       const lo = money(V.lo, V.currency, V.hi), hi = money(V.hi, V.currency);
       text = `Revenue: about ${money(V.per_click, V.currency)} per search click` + (lo && hi ? ` (90% range ${lo} to ${hi})` : "") +
-        `, from ${(V.sources || []).some((s) => s && s.source === "ga4") ? "Google Analytics" : "your revenue files"} over ${(V.window || {}).days || 90} days.`;
+        `, from ${(V.sources || []).some((s) => s && s.source === "ga4") ? "Google Analytics" : "your revenue files"} ` +
+        (covered(V) ? `over the days the data covers (${covered(V)}).` : `over ${days(V)} days.`);
     } else if (V.state === "zero") {
       text = "Revenue: tracked, and none came from search visitors in the last 90 days.";
     } else if (V.state === "too_little_traffic") {
