@@ -1045,3 +1045,33 @@ test("D5: the site table says 'Traffic score' (not money), and the Odds title cl
   await go("#/site/tenderatlas.shop");
   assert.equal(th("Odds").getAttribute("title"), "Chance Google's next look (within about a week) finds it indexed, calibrated on recent verdicts");
 });
+
+test("D3: a dismissal on another device reaches this one at its next poll, through the state version alone", async () => {
+  await reload((summary) => {
+    summary.sites.find((s) => s.site === "frenchyfab.com").opportunities = { close_to_top: 2, low_ctr: 0, long_tail: 0, gain: 30,
+      top: [{ kind: "close_to_top", src: "google", url: "https://frenchyfab.com/b/", query: "bulldog", pos: 6, impr: 300, gain: 30 }] };
+  });
+  const stateReads = (from) => NET.calls.slice(from).filter((c) => c.url === "/api/state").length;
+  const bump = (etag, rows) => { NET.state = { ...NET.state, action_state: rows }; NET.stateEtag = etag; NET.status = { ...NET.status, state_etag: etag }; };
+  try {
+    await go("#/actions?kind=growth");
+    assert.ok(cardEl("opps:frenchyfab.com"));
+    let n = NET.calls.length;
+    await A.poll(); await settle();
+    assert.equal(stateReads(n), 0, "same version: the poll reads /api/status only");
+    // The phone dismissed it: the server's row and version moved.
+    bump('"s2-2-1"', [{ key: "opps:frenchyfab.com", site: "frenchyfab.com", status: "dismissed", until: null, updated_at: iso(Date.now()) }]);
+    n = NET.calls.length;
+    await A.poll(); await settle();
+    assert.equal(stateReads(n), 1, "one /api/state read for the new version");
+    assert.equal(cardEl("opps:frenchyfab.com"), null, "hidden here too");
+    // Restored on the phone: back at the next poll.
+    bump('"s2-3-1"', []);
+    n = NET.calls.length;
+    await A.poll(); await settle();
+    assert.equal(stateReads(n), 1);
+    assert.equal(AM.build(S.summary, S.st, Date.now()).byKey.get("opps:frenchyfab.com").segment, "proposed");
+    await go("#/actions?kind=growth&site=frenchyfab.com"); // the kind list lost 'growth' while it was hidden
+    assert.ok(cardEl("opps:frenchyfab.com"));
+  } finally { bump('"s2-1-1"', []); }
+});
