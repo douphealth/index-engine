@@ -2,13 +2,15 @@
 
 The table, column and index names below are the binding contract (shared_contracts section 1); a package that needs
 another one changes the contract first."""
+import datetime as dt
+import shutil
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from engine import links, store
+from engine import bing, links, store
 
 NEW_TABLES = {
     "aeo_pages": ["url", "version", "digest", "extracted_at", "changed_at", "data", "terms"],
@@ -175,6 +177,32 @@ class LinkOpsAuto(unittest.TestCase):
     def test_a_link_the_owner_approved_is_not_auto(self):
         row = self.applied("approved")
         self.assertEqual((row["status"], row["auto"]), ("applied", 0))
+
+
+class BingNinetyDays(unittest.TestCase):
+    """page_trend.b_90: a page's Bing clicks over the 90 days ending at the series end (bing.store_page_trend)."""
+
+    def test_b_90_is_the_sum_of_the_last_90_days(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        db = store.connect(Path(tmp) / "state.db")
+        self.addCleanup(db.close)
+        end = dt.date(2026, 11, 30)
+        days = [(end - dt.timedelta(days=k)).isoformat() for k in range(120)]       # newest first
+        url, old_only, known = "https://a.example/p/", "https://a.example/old/", "https://a.example/known/"
+        daily = {url: {d: (k + 1, 10) for k, d in enumerate(days)},                   # clicks k+1 on the day k back
+                 old_only: {days[70]: (5, 9)}, known: {days[80]: (4, 8)}}
+        db.execute("INSERT INTO page_trend(url, site, g_now) VALUES(?, 'a.example', 3)", (known,))
+        bing.store_page_trend(db, "a.example", daily)
+        rows = {r["url"]: r for r in db.execute("SELECT url, b_now, b_prev, b_90, b_end FROM page_trend")}
+        self.assertEqual(rows[url]["b_90"], sum(range(1, 91)))
+        self.assertEqual((rows[url]["b_now"], rows[url]["b_prev"]), (sum(range(1, 29)), sum(range(29, 57))))
+        self.assertEqual(rows[url]["b_end"], end.isoformat())
+        self.assertNotIn(old_only, rows)                    # no new row for clicks older than both 28-day windows ...
+        self.assertEqual(rows[known]["b_90"], 4)            # ... but a page already listed keeps them
+        bing.store_page_trend(db, "a.example", {url: {days[0]: (2, 3)}})
+        self.assertEqual({r[0]: r[1] for r in db.execute("SELECT url, b_90 FROM page_trend")},
+                         {url: 2, known: 0})
 
 
 if __name__ == "__main__":

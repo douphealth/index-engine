@@ -44,6 +44,24 @@ class CurveTests(unittest.TestCase):
         thin = op.ctr_curve([(0, 5, 1)], prior=prior)               # 5 impressions at position 1, no click
         self.assertGreater(thin[0], 0.15)                           # one unlucky handful does not make position 1 worthless
 
+    def test_curve_n_counts_the_impressions_behind_each_position(self):
+        db = db_with(BASE)
+        n = op.analyze(db, "site.example", LIVE(db), prior={})["curve_n"]
+        self.assertEqual(list(n), ["bing"])
+        self.assertEqual(n["bing"][:8], [1000, 1000, 1000, 1000, 0, 1000, 0, 1000])
+        self.assertEqual(sum(n["bing"]), 7000)
+        with_prior = op.analyze(db, "site.example", LIVE(db), prior={"bing": [0.1] * op.MAX_POS})["curve_n"]
+        self.assertEqual(with_prior["bing"], [x + op.PRIOR_IMPR for x in n["bing"]])
+
+    def test_the_summary_top_keeps_estimate_fields_when_present(self):
+        opp = {"totals": {}, "items": [{"kind": "close_to_top", "url": "u", "gain": 3.0, "clicks_lo": 1, "clicks_hi": 5,
+                                        "risk": "low", "money": None, "currency": "EUR", "other": 1}]}
+        top = op.site_summary(opp)["top"][0]
+        self.assertEqual((top["clicks_lo"], top["clicks_hi"], top["risk"], top["money"], top["currency"]),
+                         (1, 5, "low", None, "EUR"))
+        self.assertNotIn("other", top)
+        self.assertNotIn("effort_min", top)
+
     def test_binomial_tail(self):
         self.assertAlmostEqual(op.p_at_most(0, 10, 0.5), 0.5 ** 10, places=9)
         self.assertAlmostEqual(op.p_at_most(10, 10, 0.3), 1.0, places=9)

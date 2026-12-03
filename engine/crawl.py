@@ -348,7 +348,7 @@ def moved_to(db, site, path):
     return hits[0] if len(hits) == 1 else None
 
 
-def site_summary(db, site):
+def site_summary(db, site, known=None):
     """Per-day crawler totals and what the site answered Googlebot, for the dashboard. None without telemetry."""
     _migrate(db)
     days = [r[0] for r in db.execute("SELECT day FROM crawl_days WHERE site=? ORDER BY day", (site,))]
@@ -366,7 +366,7 @@ def site_summary(db, site):
                 status[str(r["status"])] += r["n"]
         else:
             s[2] += r["n"]
-    known = pages(db, site)
+    known = pages(db, site) if known is None else known
     n_urls = db.execute("SELECT COUNT(*) FROM urls WHERE site=?", (site,)).fetchone()[0]
     g7 = sum(series[d][0] for d in days if d >= week)
     def blocked(url):                                    # the new address is noindex: a 301 gains nothing yet

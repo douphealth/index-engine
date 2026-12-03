@@ -314,11 +314,16 @@ def analyze(db, site, buckets, prior=None):
                          WHERE q.site=? AND q.pos IS NOT NULL""", (site,)).fetchall()
     live = [r for r in rows if r["url"] in buckets and buckets[r["url"]][0] not in BLOCKERS
             and "IGNORED" not in buckets[r["url"]][1]]
-    curves = {}
+    curves, curve_n = {}, {}
     for src in ENGINE:
         own = [(r["clicks"], r["impr"], r["pos"]) for r in live if r["src"] == src]
         if own:
             curves[src] = ctr_curve(own, prior=prior.get(src))
+            # The impressions behind each position's click-through (the prior's weight included when there is one).
+            n = [PRIOR_IMPR if prior.get(src) else 0] * MAX_POS
+            for _c, i, p in own:
+                n[_bucket(p) - 1] += i or 0
+            curve_n[src] = n
     items = []
     for r in live:
         q, i, c, pos, src = r["query"], r["impr"], r["clicks"], r["pos"], r["src"]
@@ -387,7 +392,7 @@ def analyze(db, site, buckets, prior=None):
                           + sum(len(x["queries"]) for x in gaps[:GAP_ITEMS]))
     totals["gain"] = round(sum(x["gain"] for x in pages), 1)
     return {"items": pages[:TOP_ITEMS] + splits[:20] + gaps[:GAP_ITEMS], "totals": totals, "curves": curves, "coverage": queries.coverage(db, site),
-            "pairs": len(live)}
+            "pairs": len(live), "curve_n": curve_n}
 
 
 def by_page(found):
@@ -414,5 +419,7 @@ def site_summary(opp):
     """The compact per-site view for the dashboard summary."""
     if not opp:
         return None
-    top = [{k: x.get(k) for k in ("kind", "src", "url", "query", "pos", "impr", "gain")} for x in opp["items"][:3]]
+    top = [dict({k: x.get(k) for k in ("kind", "src", "url", "query", "pos", "impr", "gain")},
+                **{k: x[k] for k in ("clicks_lo", "clicks_hi", "effort_min", "risk", "list", "money", "money_lo", "money_hi",
+                                     "currency") if k in x}) for x in opp["items"][:3]]
     return {**opp["totals"], "coverage": opp.get("coverage"), "pairs": opp.get("pairs", 0), "top": top}

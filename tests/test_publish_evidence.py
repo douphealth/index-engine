@@ -9,7 +9,7 @@ from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
 
-from engine import config, publish, store
+from engine import config, crawl, publish, store
 
 
 class PublishEvidenceTests(unittest.TestCase):
@@ -64,12 +64,134 @@ class PublishEvidenceTests(unittest.TestCase):
         self.assertEqual(publish.COLS[:15], ['url', 'bucket', 'flags', 'reason', 'action', 'value', 'google', 'bing',
                                           'kind', 'in_sitemap', 'words', 'title', 'odds', 'why', 'trust'])
 
+    def test_the_first_39_columns_keep_their_places_and_the_diagnosis_is_appended(self):
+        self.assertEqual(len(publish.COLS), 43)
+        self.assertEqual(publish.COLS[:39], PR16_COLS)
+        self.assertEqual(publish.COLS[39:], ["cls", "cause", "confidence", "cause_action"])
+        row = self.exported()
+        for key in publish.COLS[39:]:
+            self.assertEqual(row[key], "")                  # diagnose has not run: nothing, never a guess
+        self.db.execute("UPDATE triage SET cls='content', cause='THIN', confidence='low', cause_action='Expand it'")
+        row = self.exported()
+        self.assertEqual([row[k] for k in publish.COLS[39:]], ["content", "THIN", "low", "Expand it"])
+
     def test_a_quick_tick_summary_keeps_the_previous_full_run_time(self):
         store.set_meta(self.db, '__engine__', full_run_at='2026-11-27T09:00:00+00:00', full_run_trigger='schedule')
         summary, _, _ = publish.build(self.db, self.results, '2026-11-30T13:01:00+00:00')
         self.assertEqual(summary['generated_at'], '2026-11-30T13:01:00+00:00')
         self.assertEqual((summary['full_run_at'], summary['full_run_trigger']), ('2026-11-27T09:00:00+00:00', 'schedule'))
         self.assertEqual(summary['sites'][0]['table_at'], '2026-11-30T13:01:00+00:00')
+
+
+PR16_COLS = ["url", "bucket", "flags", "reason", "action", "value", "google", "bing", "kind", "in_sitemap", "words", "title",
+             "odds", "why", "trust", "checked_at", "http_status", "canonical_state", "canonical", "robots_google", "noindex",
+             "inspected_at", "google_verdict", "google_coverage", "google_error", "google_canonical", "last_crawl",
+             "gsc_clicks", "gsc_impr", "gsc_at", "bing_clicks", "bing_impr", "bing_at", "linked_at", "gsc_link",
+             "googlebot_last", "googlebot_7d", "googlebot_30d", "bingbot_last"]
+
+
+class V3PayloadTests(unittest.TestCase):
+    """The v3 additions: the crawl summary read once per site, the diagnosis evidence as its own part, the AEO result."""
+
+    SITE = "example.com"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = store.connect(Path(self.tmp.name) / "state.db")
+        crawl._migrate(self.db)
+        rows = [("one", "INDEXED", "indexed_ok", "INDEXED_CONFIRMED", "high"),
+                ("two", "CRAWLED_NOT_INDEXED", "content", "THIN_CONTENT", "low"),
+                ("three", "DISCOVERED_NOT_INDEXED", "technical", "NOINDEX", "high"),
+                ("four", "INDEXED", None, None, None)]
+        for i, (path, bucket, cls, cause, conf) in enumerate(rows):
+            url = f"https://{self.SITE}/{path}/"
+            evidence = json.dumps([{"src": "audit", "at": "2026-11-20T08:00:00+00:00", "fact": "noindex in the page", "dir": "-"},
+                                   {"src": "google_inspection", "at": None, "fact": "not inspected", "dir": "0"}])
+            fresh = json.dumps({"audit": 13, "inspection": None, "google_search": 2, "bing_search": None, "crawler": 1,
+                                "bing_crawl": None})
+            self.db.execute("INSERT INTO urls(url,site,kind,in_sitemap) VALUES(?,?,?,?)", (url, self.SITE, "post", 1))
+            self.db.execute("INSERT INTO triage(url,site,bucket,value,cls,cause,confidence,cause_action,evidence,fresh) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?)", (url, self.SITE, bucket, 10 - i, cls, cause, conf,
+                                                            "none: intentional" if cls == "technical" else "Expand it",
+                                                            evidence if cls else None, fresh if cls else None))
+            self.db.execute("INSERT INTO crawl_hits(site, day, bot, path, status, hits) VALUES(?,?,?,?,?,?)",
+                            (self.SITE, "2026-12-01", "google", f"/{path}/", 200, i + 1))
+        self.db.execute("INSERT INTO crawl_days(site, day, read_at, rows, verified) VALUES(?,?,?,?,1)",
+                        (self.SITE, "2026-12-01", "2026-12-02T00:00:00+00:00", 4))
+        self.db.commit()
+        self.results = {self.SITE: {"meta": {}, "snapshot": {"total": 4, "bing_earners": 0}, "counts": {"INDEXED": 2},
+                                    "diagnosis": [["noindex", "1 page is noindex"]], "plan": [], "dups": {}, "manual": []}}
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def build(self):
+        return publish.build(self.db, self.results, "2026-12-03T12:00:00+00:00")
+
+    def test_crawl_pages_is_read_once_per_site_and_the_summaries_are_unchanged(self):
+        real = crawl.pages
+        with patch.object(publish.crawl, "pages", side_effect=real) as pages:
+            summary, tables, _ = self.build()
+        self.assertEqual(pages.call_count, 1)
+        old = crawl.site_summary(self.db, self.SITE)                 # the pr16 call pattern
+        self.assertIsNotNone(old)
+        self.assertEqual(tables[self.SITE]["crawl"], old)
+        self.assertEqual(summary["sites"][0]["crawl"], {k: v for k, v in old.items() if k != "series"})
+        idx = publish.COLS.index("googlebot_30d")
+        self.assertEqual([r[idx] for r in tables[self.SITE]["rows"]], [1, 2, 3, 4])
+
+    def test_the_diagnosis_part_holds_the_pages_not_confirmed_indexed_with_their_own_dates(self):
+        summary, tables, _ = self.build()
+        part = publish.parts(tables[self.SITE])["diagnosis"]
+        self.assertEqual((part["part"], part["site"], part["generated_at"], part["schema_version"]),
+                         ("diagnosis", self.SITE, "2026-12-03T12:00:00+00:00", 2))
+        self.assertEqual(sorted(part["rows"]), [f"https://{self.SITE}/three/", f"https://{self.SITE}/two/"])
+        row = part["rows"][f"https://{self.SITE}/two/"]
+        self.assertEqual(row["e"], [["audit", "2026-11-20T08:00:00+00:00", "-", "noindex in the page"],
+                                    ["google_inspection", None, "0", "not inspected"]])
+        self.assertEqual(row["f"]["audit"], 13)
+        self.assertNotIn("2026-12-03", json.dumps(part["rows"]))       # never the upload time
+
+    def test_the_full_site_table_never_carries_the_evidence(self):
+        _, tables, _ = self.build()
+        dash = Recorder()
+        publish.Upload(dash).site("site:example.com", tables[self.SITE])
+        self.assertNotIn("_diagnosis", dash.bodies["site:example.com"])
+        self.assertIn("site:example.com:diagnosis", dash.bodies)
+        self.assertNotIn("_diagnosis", publish.full_table(tables[self.SITE]))
+
+    def test_the_site_diagnosis_list_stays_and_the_mix_is_separate(self):
+        summary, _, _ = self.build()
+        site = summary["sites"][0]
+        self.assertEqual(site["diagnosis"], [["noindex", "1 page is noindex"]])
+        self.assertEqual(site["diagnosis_mix"], {"classes": {"content": 1, "indexed_ok": 1, "technical": 1},
+                                                 "causes": {"INDEXED_CONFIRMED": 1, "NOINDEX": 1, "THIN_CONTENT": 1},
+                                                 "low_confidence": 1})
+        self.db.execute("UPDATE triage SET cls=NULL")
+        summary, tables, _ = self.build()
+        self.assertIsNone(summary["sites"][0]["diagnosis_mix"])
+        self.assertNotIn("diagnosis", publish.parts(tables[self.SITE]))
+
+    def test_the_aeo_result_travels_in_the_table_its_part_and_the_summary(self):
+        summary, tables, _ = self.build()
+        self.assertIsNone(summary["sites"][0]["aeo"])
+        self.assertNotIn("aeo", tables[self.SITE])
+        self.assertNotIn("aeo", publish.parts(tables[self.SITE]))
+        self.results[self.SITE]["aeo"] = {"version": "aeo-1", "median": 41, "summary": {"version": "aeo-1", "median": 41}}
+        summary, tables, _ = self.build()
+        self.assertEqual(summary["sites"][0]["aeo"], {"version": "aeo-1", "median": 41})
+        self.assertEqual(tables[self.SITE]["aeo"]["median"], 41)
+        self.assertEqual(publish.parts(tables[self.SITE])["aeo"]["aeo"]["median"], 41)
+
+
+class Recorder:
+    def __init__(self):
+        self.bodies = {}
+
+    def put(self, key, body):
+        self.bodies[key] = body
+        return {"ok": True}
 
 
 class SetupGapTests(unittest.TestCase):
@@ -150,6 +272,24 @@ class SetupGapTests(unittest.TestCase):
                                         'bing_site': 'https://y.com/'})
         self.assertEqual([(r['kind'], r['status']) for r in s['setup']], [('gsc_access', 'failed')])
         self.assertIn('2026-11-29', s['setup'][0]['detail'])
+
+    def test_ga4_that_cannot_be_read_is_a_setup_gap_with_its_fix(self):
+        meta = {'gsc_property': 'p', 'bing_site': 'b', 'ga4': {'state': 'api_disabled', 'why': 'HTTP 403 SERVICE_DISABLED'}}
+        rows = [r for r in publish.setup_gaps('x.com', meta) if r['kind'] == 'ga4']
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['status'], 'failed')
+        self.assertEqual(rows[0]['fix'], 'Enable the Google Analytics Data API in the Google Cloud project of the engine '
+                                         'service account')
+        self.assertEqual(set(rows[0]), {'kind', 'status', 'detail', 'fix'})
+        for state, status, fix in (('no_property', 'missing', 'No GA4 property visible'),
+                                   ('no_access', 'failed', 'Give the engine service account Viewer access'),
+                                   ('ambiguous', 'failed', 'Index-Engine-Revenue/ga4_properties.json'),
+                                   ('error', 'failed', 'GA4 could not be read: timeout')):
+            row = publish.setup_gaps('x.com', dict(meta, ga4={'state': state, 'why': 'timeout'}))[-1]
+            self.assertEqual((row['kind'], row['status']), ('ga4', status), state)
+            self.assertIn(fix, row['fix'])
+        self.assertEqual(publish.setup_gaps('x.com', dict(meta, ga4={'state': 'ok'})), [])
+        self.assertEqual(publish.setup_gaps('x.com', {'gsc_property': 'p', 'bing_site': 'b'}), [])
 
     @unittest.skipUnless(os.environ.get('INDEX_ENGINE_DB_COPY'), 'set INDEX_ENGINE_DB_COPY to a copy of out/index_engine.db')
     def test_against_a_copy_of_the_live_database(self):

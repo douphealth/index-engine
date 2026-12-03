@@ -1,12 +1,12 @@
 // The engine uploads its results: summary, log, health, site:<domain>, the parts of a site's table
-// (site:<domain>:prune|opportunities|crawl|revival) and each run's own log (log:<run id>, kept 14 days).
+// (site:<domain>:prune|opportunities|crawl|revival|diagnosis|aeo) and each run's own log (log:<run id>, kept 14 days).
 // Streamed straight into KV (no parsing). Gzipped uploads (X-Content-Gzip: 1) are stored as-is and served with
 // Content-Encoding: gzip.
 import { handle, json } from "../../../../lib/http.js";
 
 const MAX_BYTES = 20 * 1024 * 1024;
 const RUN_LOG_TTL_S = 14 * 24 * 3600;
-const SITE_KEY = /^site:[a-z0-9.-]{3,80}(:(prune|opportunities|crawl|revival))?$/;
+const SITE_KEY = /^site:[a-z0-9.-]{3,80}(:(prune|opportunities|crawl|revival|diagnosis|aeo))?$/;
 export const RUN_LOG_KEY = /^log:\d{1,10}$/;
 
 export function validKey(key) {

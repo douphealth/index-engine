@@ -17,6 +17,7 @@ from .util import days_since, err_text, fetched, log, norm, now_iso, parse_ts, r
 BASE = "https://ssl.bing.com/webmaster/api.svc/json/"
 # GetUrlInfo is never tried again: its limit is per account, and a ThrottleUser answer must end the check at once.
 NO_RETRY = {"GetUrlInfo"}
+B90_DAYS = 90               # page_trend.b_90: a page's Bing clicks over this many days ending at the series end
 
 
 class BingClient:
@@ -272,26 +273,33 @@ def pull_inbound_links(db, client, bsites, force=False):
 
 def store_page_trend(db, site, daily):
     """Per-page clicks/impressions in the latest 28 days of Bing's data vs the 28 before. The window ends on the last day
-    Bing reported for the SITE (traffic_daily), so every page is measured over the same days."""
+    Bing reported for the SITE (traffic_daily), so every page is measured over the same days. b_90 is the page's clicks
+    over the 90 days ending on that day."""
     from . import traffic
     end = traffic.series_end(db, site, "bing") or max((d for v in daily.values() for d in v), default=None)
     if not end:
         return
     (n0, n1), (p0, p1) = traffic.windows(end)
-    db.execute("UPDATE page_trend SET b_now=0, b_prev=0, bi_now=0, bi_prev=0 WHERE site=?", (site,))
+    d90 = (dt.date.fromisoformat(str(end)[:10]) - dt.timedelta(days=B90_DAYS - 1)).isoformat()
+    db.execute("UPDATE page_trend SET b_now=0, b_prev=0, bi_now=0, bi_prev=0, b_90=0 WHERE site=?", (site,))
     now = now_iso()
     for url, days in daily.items():
         v = [0, 0, 0, 0]
+        b90 = 0
         for day, (c, i) in days.items():
             if n0 <= day <= n1:
                 v[0] += c; v[2] += i
             elif p0 <= day <= p1:
                 v[1] += c; v[3] += i
+            if d90 <= day <= n1:
+                b90 += c
         if any(v):
-            db.execute("""INSERT INTO page_trend(url, site, b_now, b_prev, bi_now, bi_prev, b_end, at) VALUES(?,?,?,?,?,?,?,?)
+            db.execute("""INSERT INTO page_trend(url, site, b_now, b_prev, bi_now, bi_prev, b_end, at, b_90) VALUES(?,?,?,?,?,?,?,?,?)
                           ON CONFLICT(url) DO UPDATE SET b_now=excluded.b_now, b_prev=excluded.b_prev, bi_now=excluded.bi_now,
-                          bi_prev=excluded.bi_prev, b_end=excluded.b_end, at=excluded.at""",
-                       (url, site, v[0], v[1], v[2], v[3], end, now))
+                          bi_prev=excluded.bi_prev, b_end=excluded.b_end, at=excluded.at, b_90=excluded.b_90""",
+                       (url, site, v[0], v[1], v[2], v[3], end, now, b90))
+        elif b90:                                # clicks only before the last 56 days: no new row, but a known page keeps them
+            db.execute("UPDATE page_trend SET b_90=? WHERE url=?", (b90, url))
 
 
 PAUSE_S = 0.4               # between GetUrlInfo calls: Bing throttles the whole account when they come too fast

@@ -40,6 +40,16 @@ def results_for(sites):
                 "diagnosis": [], "plan": [], "dups": {}, "manual": []} for s in sites}
 
 
+def diagnose(db):
+    """What engine/diagnose.py leaves in triage: one page per site not confirmed indexed, with its evidence."""
+    db.execute("UPDATE triage SET cls='indexed_ok', cause='INDEXED_CONFIRMED', confidence='high' WHERE bucket='INDEXED'")
+    db.execute("UPDATE triage SET cls='content', cause='THIN_CONTENT', confidence='medium', cause_action='Expand it', "
+               "evidence=?, fresh=? WHERE bucket!='INDEXED'",
+               (json.dumps([{"src": "audit", "at": "2026-11-29T08:00:00+00:00", "fact": "120 words", "dir": "-"}]),
+                json.dumps({"audit": 1})))
+    db.commit()
+
+
 class PushTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -139,8 +149,10 @@ class PushTests(unittest.TestCase):
     def test_each_site_also_gets_its_parts(self):
         dash = FakeDash()
         self.push(dash)
-        for part in publish.PARTS:
+        for part in publish.BASE_PARTS:
             self.assertIn(f"site:a.com:{part}", dash.keys)
+        self.assertNotIn("site:a.com:diagnosis", dash.keys)        # nothing diagnosed yet
+        self.assertNotIn("site:a.com:aeo", dash.keys)
         crawl_part = dash.bodies["site:a.com:crawl"]
         self.assertEqual(crawl_part["cols"], publish.CRAWL_PART_COLS)
         self.assertEqual(len(crawl_part["rows"]), 2)
@@ -157,6 +169,21 @@ class PushTests(unittest.TestCase):
         self.assertEqual([k for k in dash.keys if k.count(":") == 2], ["site:a.com:prune"])   # tried once, then not
         self.assertIn("summary", dash.keys)
         self.assertIn("log", dash.keys)
+
+    def test_a_dashboard_that_refuses_a_newer_part_still_gets_the_others(self):
+        diagnose(self.db)
+        for s in SITES:
+            self.results[s]["aeo"] = {"version": "aeo-1", "summary": {"version": "aeo-1"}}
+        refused = HTTPStatusError("PUT -> HTTP 400: invalid key", 400)
+        dash = FakeDash(fail={"site:a.com:diagnosis": refused})
+        _, failed = self.push(dash)
+        self.assertEqual(failed, [])
+        parts = [k for k in dash.keys if k.count(":") == 2]
+        self.assertEqual([k for k in parts if k.endswith(":diagnosis")], ["site:a.com:diagnosis"])   # tried once, then not
+        for s in SITES:
+            for part in publish.BASE_PARTS + ("aeo",):
+                self.assertIn(f"site:{s}:{part}", parts)
+        self.assertNotIn("_diagnosis", dash.bodies["site:b.com"])
 
     def test_a_dashboard_that_is_down_costs_three_tries_and_the_summary(self):
         down = requests.ConnectionError("down")
@@ -195,13 +222,32 @@ class ContentAddressedUploadTests(unittest.TestCase):
         keys = self.dash.s.keys()
         for s in SITES:
             self.assertEqual(keys.count(f"site:{s}"), 1, s)
-            for part in publish.PARTS:
+            for part in publish.BASE_PARTS:
                 self.assertEqual(keys.count(f"site:{s}:{part}"), 1)
         self.assertEqual(keys.count("summary"), 2)
         self.assertEqual((keys.count("log:1"), keys.count("log:2")), (1, 1))
         second = self.summaries()[1]
         self.assertEqual(second["generated_at"], "2026-11-30T13:10:00+00:00")
         self.assertEqual({s["table_at"] for s in second["sites"]}, {"2026-11-30T13:00:00+00:00"})
+
+    def test_the_diagnosis_and_aeo_parts_are_sent_once_while_unchanged(self):
+        for s in SITES:
+            url = f"https://{s}/two/"
+            self.db.execute("INSERT INTO urls(url,site,kind,in_sitemap) VALUES(?,?,?,?)", (url, s, "post", 1))
+            self.db.execute("INSERT INTO triage(url,site,bucket,value) VALUES(?,?,?,?)", (url, s, "CRAWLED_NOT_INDEXED", 1))
+        diagnose(self.db)
+        results = results_for(SITES)
+        for s in SITES:
+            results[s]["aeo"] = {"version": "aeo-1", "summary": {"version": "aeo-1", "median": 40}}
+        publish.push(self.dash, self.db, results, "2026-11-30T13:00:00+00:00", {}, "")
+        publish.push(self.dash, self.db, results, "2026-11-30T13:10:00+00:00", {}, "")
+        keys = self.dash.s.keys()
+        for s in SITES:
+            self.assertEqual((keys.count(f"site:{s}:diagnosis"), keys.count(f"site:{s}:aeo")), (1, 1), s)
+        self.db.execute("UPDATE triage SET evidence='[]' WHERE site='b.com'")
+        publish.push(self.dash, self.db, results, "2026-11-30T13:20:00+00:00", {}, "")
+        keys = self.dash.s.keys()
+        self.assertEqual([keys.count(f"site:{s}:diagnosis") for s in SITES], [1, 2, 1])
 
     def test_a_changed_site_is_the_only_table_sent_again(self):
         results = results_for(SITES)
