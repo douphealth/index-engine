@@ -2,7 +2,7 @@
 // /api/state answers an unchanged poll with an empty 304 and /api/status is the cheap poll; the alert list keeps every
 // open urgent alert however many warnings and good news came after it; alerts clear and are acknowledged in groups.
 const test = require("node:test"), assert = require("node:assert/strict");
-const { database, setting, call, post, iso, MIN, HOUR, DAY } = require("./d1-shim.cjs");
+const { database, kv, setting, call, post, iso, MIN, HOUR, DAY } = require("./d1-shim.cjs");
 
 async function state(db, etag) {
   const { onRequestGet } = await import("../functions/api/state.js");
@@ -27,6 +27,7 @@ function alert(db, at, severity, extra = {}) {
   return Number(r.lastInsertRowid);
 }
 const ID = "0123456789abcdef";
+const totalChanges = (db) => Number(db.sql.prepare("SELECT total_changes() AS n").get().n);
 
 test("two polls with no write in between: the second is an empty 304", async () => {
   const db = database(); try {
@@ -41,6 +42,24 @@ test("two polls with no write in between: the second is an empty 304", async () 
     assert.equal(again.body, "");
     assert.equal(again.headers.get("ETag"), etag);
     assert.equal((await state(db, `W/${etag}`)).status, 304, "a weak validator from the edge matches too");
+  } finally { db.sql.close(); }
+});
+
+test("GET /api/state writes nothing, even with an expired command and week-old good news waiting", async () => {
+  const db = database(); try {
+    link(db, ID);
+    db.sql.prepare("INSERT INTO commands (created_at, kind, options) VALUES (?, 'run', '{}')").run(iso(25 * HOUR));
+    db.sql.prepare("INSERT INTO commands (created_at, kind, options, status, picked_at) VALUES (?, 'run', '{}', 'running', ?)")
+      .run(iso(5 * HOUR), iso(4 * HOUR));
+    const good = alert(db, iso(8 * DAY), "good");
+    const before = totalChanges(db);
+    const full = await state(db);
+    assert.equal(full.status, 200);
+    assert.equal(totalChanges(db), before, "a full answer changes no row");
+    assert.equal((await state(db, full.headers.get("ETag"))).status, 304);
+    assert.equal(totalChanges(db), before, "a 304 changes no row");
+    assert.deepEqual(full.body.commands.map((c) => c.status).sort(), ["pending", "running"], "listed as they are");
+    assert.equal(full.body.alerts.find((a) => a.id === good).acked, 0, "acknowledged by the watchdog, not by a read");
   } finally { db.sql.close(); }
 });
 
@@ -145,6 +164,8 @@ test("good news older than 7 days comes back acknowledged; urgent alerts never a
     const oldInfo = alert(db, iso(9 * DAY), "info");
     const newGood = alert(db, iso(DAY), "good");
     const oldHigh = alert(db, iso(30 * DAY), "high");
+    const { runWatchdog } = await import("../lib/notify.js");
+    await runWatchdog({ DB: db.DB, DATA: kv() }, Date.now());      // the 15-minute cron acknowledges it, not the read
     const s = (await state(db)).body;
     const by = (id) => s.alerts.find((a) => a.id === id);
     assert.equal(by(oldGood).acked, 1);

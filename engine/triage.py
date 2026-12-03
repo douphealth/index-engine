@@ -71,34 +71,8 @@ def clean_title(t):
 
 def near_duplicates(pages, threshold=0.5):
     """pages: {url: sketch list}. Returns {url: (other_url, est_jaccard)} using bottom-k sketches."""
-    pages = {u: sk for u, sk in pages.items() if len(sk) >= 30}
-    if len(pages) < 2:
-        return {}
-    df = Counter(h for sk in pages.values() for h in sk)
-    cap = max(3, int(0.02 * len(pages)))
-    inv = defaultdict(list)
-    for u, sk in pages.items():
-        for h in sk:
-            if df[h] <= cap:
-                inv[h].append(u)
-    pair = Counter()
-    for us in inv.values():
-        for i in range(len(us)):
-            for j in range(i + 1, len(us)):
-                pair[(us[i], us[j]) if us[i] < us[j] else (us[j], us[i])] += 1
-    best = {}
-    for (a, b), n in pair.items():
-        if n < 5:
-            continue
-        sa, sb = set(pages[a]), set(pages[b])
-        k = min(len(sa), len(sb))
-        union_bottom = sorted(sa | sb)[:k]
-        j = sum(1 for h in union_bottom if h in sa and h in sb) / k
-        if j >= threshold:
-            for x, y in ((a, b), (b, a)):
-                if j > best.get(x, ("", 0))[1]:
-                    best[x] = (y, round(j, 2))
-    return best
+    from . import neardup
+    return neardup.near_duplicates(pages, threshold)
 
 
 def load_site(db, site):

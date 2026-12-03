@@ -1,7 +1,7 @@
 "use strict";
 // The engine's state endpoint against the real D1 schema (all migrations, in order) on node:sqlite.
 const test = require("node:test"), assert = require("node:assert/strict");
-const { database, setting, call } = require("./d1-shim.cjs");
+const { database, setting, call, iso, HOUR } = require("./d1-shim.cjs");
 
 function proposal(db, id, site, status, gain = 1) {
   const t = new Date().toISOString();
@@ -208,5 +208,37 @@ test("a site whose changes are paused gets no approved link, cleanup or prune, w
     assert.deepEqual(sites(s.links), ["live.example:approved"]);
     assert.deepEqual(sites(s.cleanups), ["live.example:approved"]);
     assert.deepEqual(sites(s.prunes), ["live.example:approved", "plantastichaven.com:undo"]);
+  } finally { db.sql.close(); }
+});
+
+test("a pending command older than 24 hours is not handed to the engine", async () => {
+  const db = database();
+  try {
+    db.sql.prepare("INSERT INTO commands (created_at, kind, options) VALUES (?, 'run', '{}')").run(iso(25 * HOUR));
+    db.sql.prepare("INSERT INTO commands (created_at, kind, options) VALUES (?, 'run', '{}')").run(iso(23 * HOUR));
+    const s = await state(db);
+    assert.deepEqual(s.commands.map((c) => c.id), [2]);
+  } finally { db.sql.close(); }
+});
+
+test("the pull writes only the heartbeat: no command is swept, no version moves", async () => {
+  const db = database();
+  try {
+    db.sql.prepare("INSERT INTO commands (created_at, kind, options) VALUES (?, 'run', '{}')").run(iso(25 * HOUR));
+    db.sql.prepare("INSERT INTO commands (created_at, kind, options, status, picked_at) VALUES (?, 'run', '{}', 'running', ?)")
+      .run(iso(5 * HOUR), iso(4 * HOUR));
+    proposal(db, "a".repeat(16), "plantastichaven.com", "proposed");
+    setting(db, "autonomous", true);
+    const changes = () => Number(db.sql.prepare("SELECT total_changes() AS n").get().n);
+    const version = () => db.sql.prepare("SELECT n FROM state_version").get().n;
+    for (const round of [1, 2]) {                 // the first pull inserts the heartbeat row, the next ones update it
+      const [c0, v0] = [changes(), version()];
+      await state(db, { "X-Engine-Host": "OWNER-PC" });
+      // The heartbeat upsert is one row; its state_version trigger skips engine_last_seen, so it adds none.
+      assert.equal(changes() - c0, 1, `round ${round}`);
+      assert.equal(version(), v0);
+    }
+    const rows = db.sql.prepare("SELECT status FROM commands ORDER BY id").all().map((r) => r.status);
+    assert.deepEqual(rows, ["pending", "running"], "left for the watchdog cron");
   } finally { db.sql.close(); }
 });
