@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from . import alerts, config, store
+from . import aeo, alerts, config, store
 from .util import days_since, get, log, norm, now_iso, parse_ts, same_page, same_site
 
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
@@ -278,7 +278,7 @@ def _fetch(url):
         return r, body, retried, t0
 
 
-def fetch_page(url, rp):
+def fetch_page(url, rp, keep_terms=False):
     rec = {"url": url, "checked_at": now_iso(), "status": None, "final_url": None, "hops": 0, "ctype": "",
            "ms": None, "noindex": 0, "noindex_src": None, "canonical": None, "canonical_state": None,
            "title": "", "h1": "", "words": 0, "sketch": "[]", "out_links": 0, "error": None, "trust": None, "links": [],
@@ -345,6 +345,12 @@ def fetch_page(url, rp):
     text = " ".join(p.text_content if use_content else p.text_body + p.text_content)[:300_000]
     hits = trust_scan(text)
     rec["trust"] = json.dumps(hits) if hits else None
+    if not rec["error"]:
+        # AI answer readiness evidence from the same HTML (engine/aeo.py); stored apart from audits by save()
+        try:
+            rec["aeo"] = aeo.extract(html, r.url, keep_terms)
+        except Exception:
+            rec["aeo"] = None
 
     links, site_host = {}, urlsplit(r.url).netloc
     for href, in_content in p.links:
@@ -595,6 +601,7 @@ def save(db, rec, lastmod):
     regressions(db, rec)
     links = rec.pop("links", [])
     rec.pop("retried", None)
+    feats = rec.pop("aeo", None)                # not an audits column: kept in aeo_pages
     rec["lastmod_at_check"] = lastmod
     since = _failed_since(db, rec)
     if since:                                   # INSERT OR REPLACE leaves a column it does not name NULL: an answer clears it
@@ -604,6 +611,11 @@ def save(db, rec, lastmod):
     db.execute("DELETE FROM links WHERE src=?", (rec["url"],))
     db.executemany("INSERT OR IGNORE INTO links(src, dst, in_content) VALUES(?,?,?)",
                    [(rec["url"], d, int(c)) for d, c in links])
+    if feats:
+        try:
+            aeo.save(db, rec["url"], *feats)
+        except Exception as e:                  # never at the cost of the audit row
+            log(f"[aeo] {rec['url']}: features not saved ({type(e).__name__}: {str(e)[:120]})")
 
 
 class Pace:
@@ -687,6 +699,7 @@ def run(db, sites, force=False, max_per_site=None):
         log(f"  {site}: {len(work[site])} pages this run, {left} more in later runs (at most "
             f"{len(work[site])} per run from this site)")
     breaker = {s: Breaker() for s in work}
+    qurls = {r[0] for r in db.execute("SELECT DISTINCT url FROM page_queries")}   # pages whose words aeo keeps
     parsers = {s: robots_parser(store.get_meta(db, s).get("robots", "")) for s in work}
     queues = {s: deque(items) for s, items in work.items()}
     pace = {s: Pace(s) for s in work}
@@ -700,7 +713,9 @@ def run(db, sites, force=False, max_per_site=None):
                 q = queues[s]
                 while q and active[s] < pace[s].limit:
                     _, url, site, lastmod = q.popleft()
-                    inflight[ex.submit(fetch_page, url, parsers[site])] = (site, lastmod)
+                    # keep_terms only when needed, so a stand-in fetch_page(url, rp) keeps working
+                    kw = {"keep_terms": True} if url in qurls else {}
+                    inflight[ex.submit(fetch_page, url, parsers[site], **kw)] = (site, lastmod)
                     active[s] += 1
                 if not q:
                     del queues[s]
