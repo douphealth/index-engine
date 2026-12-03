@@ -80,7 +80,7 @@ test("opportunity cards and kind labels", () => {
 });
 
 /* ------------------------------------------------------------------ the page: slot lines and guarded calls */
-test("index.html loads panels.js just before guide.js and keeps one slot line per area module, apart", () => {
+test("index.html loads panels.js just before guide.js and keeps one slot per area module, open or filled, apart", () => {
   const html = pub("index.html");
   const lines = html.split(/\r?\n/);
   const at = (needle) => lines.findIndex((l) => l === needle);
@@ -88,15 +88,20 @@ test("index.html loads panels.js just before guide.js and keeps one slot line pe
   assert.ok(panels > 0, "the panels.js tag, deferred");
   assert.equal(lines[panels + 1], '<script src="/guide.js" defer></script>');
   const app = at('<script src="/app.js" defer></script>');
+  let open = 0;
   for (const area of AREAS) {
-    const line = `<!-- slot:${area}-ui -->`;
-    assert.equal(lines.filter((l) => l === line).length, 1, line);
+    // Open: the slot line F placed. Filled: the area package replaced it with its deferred script tag, in the same place.
+    const slot = `<!-- slot:${area}-ui -->`, tag = `<script src="/${area}-ui.js" defer></script>`;
+    const count = lines.filter((l) => l === slot).length + lines.filter((l) => l === tag).length;
+    assert.equal(count, 1, `${area}: one slot line or one script tag`);
+    const line = lines.includes(slot) ? slot : tag;
+    if (line === slot) open += 1;
     const i = at(line);
     assert.ok(i > panels && i < app, `${line} sits after panels.js and before app.js, so a module registers before the first view`);
     assert.equal(lines[i - 1], "", `${line} has a blank line before it`);
     assert.equal(lines[i + 1], "", `${line} has a blank line after it`);
   }
-  assert.equal((html.match(/<!-- slot:/g) || []).length, AREAS.length);
+  assert.equal((html.match(/<!-- slot:/g) || []).length, open, "no other slot lines");
 });
 
 test("app.js asks each slot once, always behind the IEPanels guard", () => {

@@ -208,6 +208,13 @@ class BingNinetyDays(unittest.TestCase):
 ROOT = Path(__file__).resolve().parents[1]
 # shared_contracts section 2: each anchor line, exactly as a wave-2 package replaces it, and the line it follows (+1)
 # or precedes (-1).
+# What each package's hook block calls once it has replaced its anchor line (plan shared contracts section 2).
+WIRED = {"# hook:diagnose": "diagnose.run(db, results)", "# hook:learning": "ledger.sync(db)",
+         "# hook:keywords": "keywords.decisions(site, res[", "# hook:aeo": "aeo.analyze(db, site)",
+         "# hook:value": "value.rank(results, actions, vals", "# hook:ledger-measure": "ledger.measure(db, gclient, props",
+         "# hook:llms": "_aeo.fetch_llms(db, sites)", "# hook:revenue": "revenue.import_folder(db)"}
+# LRN may change the line next to its anchor (it shares a cache with the measure call and passes calibration to score).
+NEIGHBOUR = {"# hook:ledger-measure": "            _mcache = {}; measured.measure(db, gclient, props, cache=_mcache)"}
 HOOKS = {
     "engine/brain.py": [("    # hook:diagnose", -1, "    pruned, demoted = prune_targets(db, results), demoted_sites(results)"),
                         ("    # hook:learning", -1, "    meta, actions, gains, potential = model.score("),
@@ -287,19 +294,33 @@ class AnalysisHooks(unittest.TestCase):
                          "a URL on another site is left out and the first of two equal ids is kept")
         self.assertFalse(summary["decisions"][0]["owner_only"])
 
-    def test_every_hook_line_is_in_place_once(self):
-        found = []
+    def test_every_hook_is_open_once_or_wired_once_in_its_place(self):
+        """Each hook is either still its anchor line next to its neighbour, or the package that owns it has replaced it
+        with its call, once, inside a try block (a hook never fails the run), near the same neighbour."""
         for name, hooks in HOOKS.items():
             lines = (ROOT / name).read_text(encoding="utf-8").splitlines()
             for anchor, where, neighbour in hooks:
-                self.assertEqual(lines.count(anchor), 1, anchor)
-                i = lines.index(anchor)
-                self.assertTrue(lines[i - where].startswith(neighbour), f"{anchor!r} next to {neighbour!r}")
-                found.append(anchor.strip())
+                near = [i for i, line in enumerate(lines) if line.startswith(NEIGHBOUR.get(anchor.strip(), neighbour))]
+                self.assertEqual(len(near), 1, f"{anchor!r}: its neighbour {neighbour!r} once")
+                n = near[0]
+                if lines.count(anchor):
+                    self.assertEqual(lines.count(anchor), 1, anchor)
+                    self.assertEqual(lines.index(anchor) + where, n, f"{anchor!r} next to {neighbour!r}")
+                    continue
+                call = WIRED[anchor.strip()]
+                at = [i for i, line in enumerate(lines) if call in line]
+                self.assertEqual(len(at), 1, f"{anchor!r} replaced by one {call!r}")
+                i = at[0]
+                self.assertTrue(0 < (i - n) * where <= 16, f"{call!r} sits where {anchor!r} was, by {neighbour!r}")
+                indent = len(lines[i]) - len(lines[i].lstrip())
+                opened = [j for j in range(max(0, i - 6), i) if lines[j].strip().startswith("try:")]
+                self.assertTrue(any(len(lines[j]) - len(lines[j].lstrip()) < indent for j in opened),
+                                f"{call!r} runs inside a try block")
         anywhere = [line.strip() for p in [*sorted((ROOT / "engine").glob("*.py")), ROOT / "indexengine.py"]
                     for line in p.read_text(encoding="utf-8").splitlines() if line.strip().startswith("# hook:")]
-        self.assertEqual(sorted(anywhere), sorted(found), "no other hook lines")
-
+        known = {a.strip() for hooks in HOOKS.values() for a, _, _ in hooks}
+        self.assertEqual([h for h in anywhere if h not in known], [], "no other hook lines")
+        self.assertEqual(len(anywhere), len(set(anywhere)), "no hook line twice")
 
 if __name__ == "__main__":
     unittest.main()
