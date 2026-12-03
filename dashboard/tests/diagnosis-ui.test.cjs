@@ -234,4 +234,6 @@ test("in the app: the out-of-date answers tile filters Pages to Google's outdate
   const urls = B.app().querySelectorAll("article.qcard").map((a) => a.getAttribute("data-url"));
   assert.deepEqual(urls, [FRESH], "only the page whose Google answer is older than what we see now");
   assert.match(B.text(), /Showing: Out-of-date answers/);
+  const tiles = B.app().querySelectorAll("button.kpi-tile").map((b) => b.textContent);
+  assert.ok(tiles.some((t) => /^1Out-of-date answers/.test(t)), "the tile shows while there are some");
 });

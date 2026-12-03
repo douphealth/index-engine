@@ -2610,7 +2610,9 @@ async function viewPages(params) {
   };
   const paintMetrics = () => {
     const c = W.counts(W.select(model.items, { ...scopeOpts(), mode: "all" }));
-    metrics.replaceChildren(...FOCUS.map(([k, label, tip]) => h("button", { class: "kpi-tile", type: "button", title: tip, "aria-pressed": String(v.focus === k),
+    // Out-of-date answers only when there are some (or that filter is open): the engine re-checks them by itself.
+    const tiles = FOCUS.filter(([k]) => k !== "contradictions" || c[k] || v.focus === k);
+    metrics.replaceChildren(...tiles.map(([k, label, tip]) => h("button", { class: "kpi-tile", type: "button", title: tip, "aria-pressed": String(v.focus === k),
       style: { border: v.focus === k ? "1px solid var(--accent)" : "1px solid transparent", textAlign: "left", cursor: "pointer", font: "inherit" },
       onclick: () => { v.focus = v.focus === k ? "" : k; v.shown = SHOW_STEP; v.open = null; draw(); } },
       h("span", { class: `v ${c[k] ? (k === "broken" ? "bad" : "") : ""}`, text: fmt(c[k]) }), h("span", { class: "l" }, h("b", { text: label })))));
