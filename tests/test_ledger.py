@@ -161,5 +161,171 @@ class SyncTests(LedgerCase):
         self.assertEqual(new["next_due"], at(-7, 1))
 
 
+class FakeGSC:
+    """search_pages answers per window: before = a window ending before the change day, after = the others."""
+
+    def __init__(self, day, before, after):
+        self.day, self.before, self.after, self.calls = day, before, after, 0
+
+    def search_pages(self, prop, start, end):
+        self.calls += 1
+        data = self.before if end < self.day else self.after
+        return [{"keys": [u], "clicks": c, "impressions": i, "position": p} for u, (c, i, p) in data.items()]
+
+
+T0 = NOW - dt.timedelta(days=60)
+
+
+def when(days, base=T0):
+    return (base + dt.timedelta(days=days)).isoformat(timespec="seconds")
+
+
+CRAWLED, INDEXED, UNKNOWN = "Crawled - currently not indexed", "Submitted and indexed", "URL is unknown to Google"
+
+
+class OutcomeTests(LedgerCase):
+    """A link applied 60 days ago (reconstructed baseline) on a page Google had crawled but not indexed."""
+
+    def setUp(self):
+        super().setUp()
+        self.inspected(page(1), when(-5), CRAWLED)
+        self.link("a", page(1), when(0))
+
+    def controls(self, n, later=CRAWLED, at=30):
+        for i in range(10, 10 + n):
+            self.inspected(page(i), when(-5), CRAWLED)
+            self.inspected(page(i), when(at), later)
+
+    def outcome(self, h="28", metric="index"):
+        ledger.sync(self.db, NOW)
+        ledger.measure(self.db, now=NOW)
+        row = self.db.execute("SELECT outcomes FROM action_ledger WHERE id='link:a'").fetchone()
+        return json.loads(row["outcomes"]).get(h, {}).get(metric)
+
+    def test_the_first_look_after_the_horizon_decides_not_any_look(self):
+        self.controls(6)
+        self.inspected(page(1), when(20), INDEXED)                  # indexed in between...
+        self.inspected(page(1), when(30), CRAWLED)                  # ...but not at the first look after t+28
+        self.assertEqual(self.outcome(), {"y": 0, "c": 0.0, "n_c": 6, "match": "site+state"})
+
+    def test_the_reverse_counts_as_indexed(self):
+        self.controls(6)
+        self.inspected(page(1), when(20), CRAWLED)
+        self.inspected(page(1), when(30), INDEXED)
+        self.assertEqual(self.outcome()["y"], 1)
+
+    def test_a_control_with_its_own_change_is_dropped_and_too_few_is_a_skip(self):
+        self.controls(6)
+        self.inspected(page(1), when(30), INDEXED)
+        self.cleanup("x", page(10), when(3), 1)                     # a change inside [t-30d, t+28]: no control
+        self.assertEqual(self.outcome()["n_c"], 5)
+        self.cleanup("y", page(11), when(-20), 1)
+        self.db.execute("UPDATE action_ledger SET outcomes='{}', next_due=? WHERE id='link:a'", (when(1),))
+        self.assertEqual(self.outcome(), {"skip": "too few comparable pages"})
+
+    def test_due_dates_follow_googles_reinspection_interval(self):
+        t = T0
+        due = {s: [d for h, m, d in ledger._pending("link", t, {"google": {"state": s}}, {}) if (h, m) == (28, "index")][0]
+               for s in ("unknown", "discovered", "crawled")}
+        self.assertEqual(due["unknown"], t + dt.timedelta(days=37))
+        self.assertEqual(due["discovered"], t + dt.timedelta(days=37))
+        self.assertEqual(due["crawled"], t + dt.timedelta(days=44))
+        self.controls(6)
+        self.inspected(page(1), when(30), INDEXED)
+        ledger.sync(self.db, NOW)
+        outcomes = lambda: json.loads(self.db.execute("SELECT outcomes FROM action_ledger").fetchone()[0])  # noqa: E731
+        ledger.measure(self.db, now=T0 + dt.timedelta(days=43, hours=23))
+        self.assertNotIn("index", outcomes().get("28", {}))
+        ledger.measure(self.db, now=T0 + dt.timedelta(days=44))
+        self.assertEqual(outcomes()["28"]["index"]["y"], 1)
+
+    def test_a_change_undone_before_the_horizon_is_skipped(self):
+        self.controls(6)
+        self.inspected(page(1), when(30), INDEXED)
+        ledger.sync(self.db, T0 + dt.timedelta(days=2))
+        self.db.execute("UPDATE link_ops SET status='undone'")
+        ledger.sync(self.db, T0 + dt.timedelta(days=10))
+        ledger.measure(self.db, now=NOW)
+        out = json.loads(self.db.execute("SELECT outcomes FROM action_ledger").fetchone()[0])
+        self.assertEqual(out["28"]["index"], {"skip": "undone before the horizon"})
+        self.assertEqual(out["7"]["index"], {"skip": "undone before it was measured"})
+
+    def test_googlebot_refetch_against_the_controls(self):
+        self.controls(6)
+        days = [(T0.date() + dt.timedelta(days=d)).isoformat() for d in range(-1, 9)]
+        for d in days:
+            self.db.execute("INSERT INTO crawl_days(site, day, read_at, rows, verified) VALUES(?,?,?,0,1)", (SITE, d, d))
+        self.db.execute("INSERT INTO crawl_hits VALUES(?,?,?,?,?,?)", (SITE, days[3], "google", "/p1", 200, 1))
+        self.db.execute("INSERT INTO crawl_hits VALUES(?,?,?,?,?,?)", (SITE, days[4], "google", "/p10/", 200, 1))
+        self.db.execute("INSERT INTO crawl_hits VALUES(?,?,?,?,?,?)", (SITE, days[0], "google", "/p11/", 200, 1))  # before t
+        self.assertEqual(self.outcome("7", "refetch"), {"y": 1, "c": round(1 / 6, 4), "n_c": 6, "match": "site+state"})
+
+
+class TrafficTests(LedgerCase):
+    def test_google_traffic_is_read_once_and_shares_the_cache(self):
+        t = NOW - dt.timedelta(days=40)
+        target = page(1)
+        ctrl = {page(i): (10, 1000, 8.0) for i in range(10, 16)}
+        gsc = FakeGSC(t.date(), {target: (10, 1000, 8.0), **ctrl}, {target: (30, 2000, 5.0), **ctrl})
+        self.db.execute("INSERT INTO urls(url, site) VALUES(?,?)", (target, SITE))
+        self.link("a", target, t.isoformat(timespec="seconds"))
+        ledger.sync(self.db, NOW)
+        cache = {}
+        self.assertEqual(ledger.measure(self.db, gsc, {SITE: "sc-domain:plants.test"}, cache=cache, now=NOW), 1)
+        self.assertEqual(gsc.calls, 2)                              # before and after: equal 28-day windows
+        out = json.loads(self.db.execute("SELECT outcomes FROM action_ledger").fetchone()[0])["28"]["google"]
+        self.assertGreater(out["impr_lift"], 0.9)
+        self.assertEqual((out["before_impr"], out["site_swing"]), (1000, False))
+        self.assertEqual(ledger.measure(self.db, gsc, {SITE: "sc-domain:plants.test"}, cache=cache, now=NOW), 0)
+        self.assertEqual(gsc.calls, 2)                              # same day: nothing measured, no call made
+
+    def test_few_impressions_before_is_a_skip(self):
+        t = NOW - dt.timedelta(days=40)
+        gsc = FakeGSC(t.date(), {page(1): (0, 3, 9.0)}, {page(1): (1, 30, 5.0)})
+        self.link("a", page(1), t.isoformat(timespec="seconds"))
+        ledger.sync(self.db, NOW)
+        ledger.measure(self.db, gsc, {SITE: "p"}, now=NOW)
+        out = json.loads(self.db.execute("SELECT outcomes FROM action_ledger").fetchone()[0])["28"]["google"]
+        self.assertEqual(out["skip"], "too few Google impressions before the change")
+
+    def test_results_measure_takes_a_shared_cache(self):
+        from engine import results
+        cache = {("p", dt.date(2026, 1, 1), dt.date(2026, 1, 28)): {"x": (1, 2, 3.0)}}
+        self.assertEqual(results._pages(None, "p", dt.date(2026, 1, 1), dt.date(2026, 1, 28), cache), {"x": (1, 2, 3.0)})
+        with patch.object(results, "due", return_value=[]):
+            self.assertEqual(results.measure(self.db, None, {SITE: "p"}, cache=cache), 0)
+
+
+class SummaryTests(LedgerCase):
+    def lead(self, i, y, c, src="reconstructed", kind="link", h="28"):
+        self.db.execute("INSERT INTO action_ledger(id, kind, site, url, executed_at, actor, status, lead_id, baseline, "
+                        "baseline_src, outcomes) VALUES(?,?,?,?,?,'unknown','live',?,?,?,?)",
+                        (f"{kind}:{i}", kind, SITE, page(i), when(i), f"{kind}:{i}", json.dumps({"google": {"state": "crawled"}}),
+                         src, json.dumps({h: {"index": {"y": y, "c": c, "n_c": 9, "match": "site+state"}}})))
+
+    def test_the_interval_is_reproducible_and_excludes_zero_for_a_clear_effect(self):
+        for i in range(30):
+            self.lead(i, 1, 0.1)
+        a = ledger.summary(self.db)["kinds"]["link"]["28"]["index"]
+        b = ledger.summary(self.db)["kinds"]["link"]["28"]["index"]
+        self.assertEqual(a["ci"], b["ci"])
+        self.assertGreater(a["ci"][0], 0)
+        self.assertEqual((a["n"], a["treated"], a["control"], a["effect"], a["reconstructed"]), (30, 1.0, 0.1, 0.9, 30))
+        self.assertEqual(ledger.boot_ci([0.1, -0.2, 0.3, 0.0, 0.5], "k"), ledger.boot_ci([0.1, -0.2, 0.3, 0.0, 0.5], "k"))
+
+    def test_too_few_rows_have_no_interval(self):
+        for i in range(4):
+            self.lead(i, 1, 0.1)
+        self.assertIsNone(ledger.summary(self.db)["kinds"]["link"]["28"]["index"]["ci"])
+
+    def test_rows_carry_their_baseline_source_and_the_cache_has_no_rows(self):
+        self.lead(1, 0, 0.2, src="captured")
+        s = ledger.summary(self.db)
+        self.assertEqual(s["rows"][0]["baseline_src"], "captured")
+        cached = ledger.cached(self.db)
+        self.assertNotIn("rows", cached)
+        self.assertEqual(cached["kinds"]["link"]["28"]["index"]["n"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

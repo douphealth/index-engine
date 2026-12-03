@@ -148,15 +148,16 @@ def due(db):
     return [r for r in rows if MIN_AGE <= (days_since(r["first"]) or 0) <= MAX_AGE]
 
 
-def measure(db, client, props, max_pages=PER_RUN):
-    """Measure due pages with Google data. Returns the number measured. Read-only towards Google and the sites."""
+def measure(db, client, props, max_pages=PER_RUN, cache=None):
+    """Measure due pages with Google data. Returns the number measured. Read-only towards Google and the sites.
+    cache: Search Analytics answers by (property, start, end), shared with ledger.measure in the same run."""
     todo = [r for r in due(db) if r["site"] in props][:max_pages]
     if not todo:
         return 0
     hist = _history(db)
     all_links = db.execute("SELECT target, applied_at FROM link_ops WHERE status IN ('applied', 'undone')").fetchall()
     linked_any = {r["target"] for r in all_links}
-    cache, done = {}, 0
+    cache, done = ({} if cache is None else cache), 0
     for r in todo:
         first_t = parse_ts(r["first"])
         first = first_t.date()

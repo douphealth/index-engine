@@ -29,13 +29,18 @@ import bisect
 import datetime as dt
 import hashlib
 import json
+import math
 import sqlite3
+import statistics
+import zlib
 from collections import defaultdict
 from urllib.parse import urlsplit
 
-from . import config
+import numpy as np
+
+from . import config, store
 from .google import state_of
-from .util import log, parse_ts
+from .util import log, norm, parse_ts
 
 HORIZONS = (7, 28, 56)
 LEAD_DAYS = 56                  # later changes to a page within this many days of its lead row are folded into it
@@ -318,3 +323,253 @@ def sync(db, now=None):
     if new or undone or withdrawn:
         log(f"[ledger] {new} new changes recorded, {undone} undone, {withdrawn} requests withdrawn")
     return {"new": new, "undone": undone, "withdrawn": withdrawn}
+
+
+# ---------------------------------------------------------------- outcomes
+
+class _Data:
+    """What measure() reads, loaded once per call."""
+
+    def __init__(self, db):
+        self.db = db
+        self.hist = _History(db)
+        self.touched = defaultdict(list)
+        for r in db.execute("SELECT url, executed_at FROM action_ledger"):
+            self.touched[r["url"]].append(parse_ts(r["executed_at"]))
+        self.site_urls = defaultdict(list)
+        for r in db.execute("SELECT url, site FROM urls"):
+            self.site_urls[r["site"]].append(r["url"])
+        self.hits = defaultdict(set)
+        for r in _all(db, "SELECT site, path, day FROM crawl_hits WHERE bot='google'"):
+            self.hits[(r["site"], r["path"].rstrip("/") or "/")].add(r["day"])
+        self.cover = {r[0]: (r[1], r[2]) for r in _all(db, "SELECT site, MIN(day), MAX(day) FROM crawl_days GROUP BY site")}
+
+    def is_touched(self, url, lo, hi):
+        return any(x and lo <= x <= hi for x in self.touched.get(url, ()))
+
+    def touched_urls(self, lo, hi):
+        return {u for u, ts in self.touched.items() if any(x and lo <= x <= hi for x in ts)}
+
+    def controls(self, row, base, t, h, state):
+        """(control URLs, match): the captured ones, or for a reconstructed row every page of the site in the same
+        Google state at t. A page with its own ledger row in [t-30d, t+H] is dropped."""
+        lo, hi = t - dt.timedelta(days=CONTROL_DAYS), t + dt.timedelta(days=h)
+        if base.get("controls") is not None:
+            pool, match = [c[0] for c in base["controls"]], "odds"
+        else:
+            pool = [u for u in self.site_urls.get(row["site"], ()) if self.hist.state_at(u, t) == state]
+            match = "site+state"
+        return [u for u in pool if u != row["url"] and not self.is_touched(u, lo, hi)], match
+
+    def fetched(self, site, url, d0, d1):
+        return any(d0 < d <= d1 for d in self.hits.get((site, _path(url)), ()))
+
+
+def _index_cell(data, row, base, t, h):
+    state = base["google"]["state"]
+    a = t + dt.timedelta(days=h)
+    b = a + dt.timedelta(days=_grace(state))
+    y = data.hist.first_after(row["url"], a, b)
+    if y is None:
+        return {"skip": "Google did not look at the page in the days after"}
+    pool, match = data.controls(row, base, t, h, state)
+    seen = [s for s in (data.hist.first_after(u, a, b) for u in pool) if s is not None]
+    if len(seen) < MIN_CONTROLS:
+        return {"skip": "too few comparable pages"}
+    return {"y": int(y == "indexed"), "c": round(sum(s == "indexed" for s in seen) / len(seen), 4), "n_c": len(seen),
+            "match": match}
+
+
+def _refetch_cell(data, row, base, t, h, now):
+    """None while the crawler days after the change are not all read yet."""
+    d0, d1 = t.date().isoformat(), (t.date() + dt.timedelta(days=h)).isoformat()
+    cov = data.cover.get(row["site"])
+    if not cov or cov[0] > (t.date() + dt.timedelta(days=1)).isoformat():
+        if cov or now - t > dt.timedelta(days=h + CRAWL_KEEP):
+            return {"skip": "no crawler data for those days"}
+        return None
+    if cov[1] < d1:
+        return {"skip": "no crawler data for those days"} if now - t > dt.timedelta(days=h + CRAWL_KEEP) else None
+    pool, match = data.controls(row, base, t, h, base["google"]["state"])
+    if len(pool) < MIN_CONTROLS:
+        return {"skip": "too few comparable pages"}
+    y = data.fetched(row["site"], row["url"], d0, d1)
+    c = sum(data.fetched(row["site"], u, d0, d1) for u in pool) / len(pool)
+    return {"y": int(y), "c": round(c, 4), "n_c": len(pool), "match": match}
+
+
+def _traffic_cell(data, gclient, prop, row, t, h, cache):
+    from . import results
+    d = t.date()
+    b0, b1 = d - dt.timedelta(days=TRAFFIC_WINDOW), d - dt.timedelta(days=1)
+    a0 = d + dt.timedelta(days=1 if h == 28 else TRAFFIC_WINDOW + 1)
+    a1 = a0 + dt.timedelta(days=TRAFFIC_WINDOW - 1)
+    url = norm(row["url"]) or row["url"]
+    before = results._pages(gclient, prop, b0, b1, cache)
+    bi = before.get(url, (0, 0, None))[1]
+    if bi < MIN_BASE_IMPR:
+        return {"skip": "too few Google impressions before the change", "before_impr": bi}
+    after = results._pages(gclient, prop, a0, a1, cache)
+    touched = data.touched_urls(t - dt.timedelta(days=TRAFFIC_WINDOW), t + dt.timedelta(days=h))
+    g = results.measure_growth(url, None, before, after, {norm(u) or u for u in touched} - {url})
+    if g is None:
+        return {"skip": "too few comparable pages"}
+    swing = [abs(results._log_change(before[u][1], after.get(u, (0, 0, None))[1])) for u in g["controls"]]
+    return {"impr_lift": g["impr_lift"], "clicks_lift": g["clicks_lift"], "pos_change": g["pos_change"],
+            "before_impr": bi, "after_impr": g["after"]["impr"], "n_c": len(g["controls"]),
+            "site_swing": bool(swing and statistics.median(swing) > math.log(2))}
+
+
+def measure(db, gclient=None, props=None, cache=None, now=None, max_rows=60):
+    """Measure the due outcomes of live lead rows. Returns the number of outcomes measured (skips not counted).
+    Local reads (index verdicts, Googlebot visits) for every due row; Google traffic (Search Analytics, shared cache
+    with results.measure) for at most max_rows rows per call. Read-only towards Google."""
+    now = _now(now)
+    props = props or {}
+    cache = {} if cache is None else cache
+    rows = db.execute("SELECT * FROM action_ledger WHERE lead_id=id AND next_due IS NOT NULL AND next_due<=? "
+                      "ORDER BY next_due, id", (_iso(now),)).fetchall()
+    if not rows:
+        return 0
+    data = _Data(db)
+    done = api_rows = 0
+    for r in rows:
+        t = parse_ts(r["executed_at"])
+        base = json.loads(r["baseline"] or "{}")
+        base.setdefault("google", {}).setdefault("state", None)
+        out = json.loads(r["outcomes"] or "{}")
+        pending = _pending(r["kind"], t, base, out)
+        stamp = None
+        if r["status"] != "live":
+            gone = parse_ts(r["undone_at"])
+            why = "undone" if r["status"] == "undone" else "withdrawn"
+            for h, m, _d in pending:
+                before_h = gone is None or gone < t + dt.timedelta(days=h)
+                out.setdefault(str(h), {})[m] = {"skip": f"{why} before the horizon" if before_h
+                                                  else f"{why} before it was measured"}
+            db.execute("UPDATE action_ledger SET outcomes=?, next_due=NULL WHERE id=?", (json.dumps(out), r["id"]))
+            continue
+        traffic = []
+        for h, m, due in pending:
+            if due > now:
+                continue
+            if now - t > dt.timedelta(days=MAX_AGE):
+                res = {"skip": "too old to measure"}
+            elif m == "index":
+                res = _index_cell(data, r, base, t, h)
+            elif m == "refetch":
+                res = _refetch_cell(data, r, base, t, h, now)
+            else:
+                traffic.append(h)
+                continue
+            if res is not None:
+                out.setdefault(str(h), {})[m] = res
+                stamp = now
+                done += 0 if "skip" in res else 1
+        if traffic and gclient is not None and r["site"] in props and api_rows < max_rows:
+            api_rows += 1
+            for h in traffic:
+                try:
+                    res = _traffic_cell(data, gclient, props[r["site"]], r, t, h, cache)
+                except Exception as e:      # Google failing leaves the outcome due for the next run
+                    log(f"[ledger] {r['site']}: Google traffic for {r['url']} could not be read: "
+                        f"{type(e).__name__}: {str(e)[:120]}")
+                    break
+                out.setdefault(str(h), {})["google"] = res
+                stamp = now
+                done += 0 if "skip" in res else 1
+        if stamp:
+            db.execute("UPDATE action_ledger SET outcomes=?, next_due=?, measured_at=? WHERE id=?",
+                       (json.dumps(out), _next_due(r["kind"], t, base, out), _iso(stamp), r["id"]))
+    db.commit()
+    if done:
+        log(f"[ledger] measured {done} outcomes of earlier changes")
+    return done
+
+
+# ---------------------------------------------------------------- summary
+
+def boot_ci(xs, key, B=BOOT):
+    """90% percentile bootstrap interval of the mean, seeded by crc32(key) so a run is reproducible. None when n < 5."""
+    if len(xs) < MIN_CI:
+        return None
+    x = np.asarray(xs, float)
+    rng = np.random.default_rng(zlib.crc32(key.encode()))
+    means = np.sort(x[rng.integers(0, len(x), size=(B, len(x)))].mean(axis=1))
+    return [round(float(means[int(0.05 * B)]), 4), round(float(means[int(0.95 * B)]), 4)]
+
+
+def _r(v, k=4):
+    return None if v is None else round(float(v), k)
+
+
+def summary(db, B=BOOT, now=None):
+    """Section 3l ledger: {kinds: {kind: {'7'|'28'|'56': {metric: {n, treated, control, effect, median, ci, sites,
+    reconstructed}}}}, counts {kind: {rows, leads, live, undone, withdrawn, actors}}, next_due {kind: {H: {metric: when
+    the earliest pending reading is due}}}, rows (latest lead rows), at}. Cached without rows in site_meta '__ledger__'."""
+    now = _now(now)
+    vals = defaultdict(list)
+    counts, next_due, rows = {}, {}, []
+    for r in db.execute("SELECT id, kind, site, url, executed_at, actor, status, lead_id, baseline, baseline_src, "
+                        "outcomes, next_due FROM action_ledger ORDER BY executed_at DESC, id"):
+        c = counts.setdefault(r["kind"], {"rows": 0, "leads": 0, "live": 0, "undone": 0, "withdrawn": 0, "actors": {}})
+        c["rows"] += 1
+        c[r["status"]] = c.get(r["status"], 0) + 1
+        c["actors"][r["actor"] or "unknown"] = c["actors"].get(r["actor"] or "unknown", 0) + 1
+        if r["lead_id"] != r["id"]:
+            continue
+        c["leads"] += 1
+        base = json.loads(r["baseline"] or "{}")
+        out = json.loads(r["outcomes"] or "{}")
+        rec = r["baseline_src"] == "reconstructed"
+        for h, cells in out.items():
+            for m, cell in cells.items():
+                if "skip" in cell:
+                    continue
+                if m in ("index", "refetch"):
+                    vals[(r["kind"], h, m)].append((cell["y"] - cell["c"], cell["y"], cell["c"], r["site"], rec, False))
+                elif m == "google":
+                    for name, key in TRAFFIC.items():
+                        if cell.get(key) is not None:
+                            vals[(r["kind"], h, name)].append((cell[key], None, None, r["site"], rec,
+                                                               bool(cell.get("site_swing"))))
+        t = parse_ts(r["executed_at"])
+        if r["status"] == "live" and t:
+            base.setdefault("google", {}).setdefault("state", None)
+            nd = next_due.setdefault(r["kind"], {})
+            for h, m, d in _pending(r["kind"], t, base, out):
+                x = nd.setdefault(str(h), {})
+                x[m] = min(x.get(m) or _iso(d), _iso(d))
+        if len(rows) < ROWS:
+            g, tri = base.get("google") or {}, base.get("triage") or {}
+            rows.append({"id": r["id"], "kind": r["kind"], "site": r["site"], "url": r["url"],
+                         "executed_at": r["executed_at"], "actor": r["actor"], "status": r["status"],
+                         "baseline_src": r["baseline_src"],
+                         "baseline": {"state": g.get("state"), "odds": tri.get("odds"), "arm": base.get("arm")},
+                         "outcomes": out, "next_due": r["next_due"]})
+    kinds = {}
+    for (kind, h, m), xs in sorted(vals.items()):
+        eff = [x[0] for x in xs]
+        tr = [x[1] for x in xs if x[1] is not None]
+        co = [x[2] for x in xs if x[2] is not None]
+        cell = {"n": len(xs), "treated": _r(statistics.fmean(tr)) if tr else None,
+                "control": _r(statistics.fmean(co)) if co else None, "effect": _r(statistics.fmean(eff)),
+                "median": _r(statistics.median(eff)), "ci": boot_ci(eff, f"{kind}|{h}|{m}", B),
+                "sites": len({x[3] for x in xs}), "reconstructed": sum(1 for x in xs if x[4])}
+        if m in TRAFFIC:
+            cell["site_swing"] = sum(1 for x in xs if x[5])
+        kinds.setdefault(kind, {}).setdefault(h, {})[m] = cell
+    res = {"kinds": kinds, "counts": counts, "next_due": next_due, "at": _iso(now)}
+    store.set_meta(db, LEDGER_META, **res)
+    return dict(res, rows=rows)
+
+
+def cached(db):
+    """The last summary() (kinds, counts, next_due, at) without its rows: {} before the first one."""
+    return store.get_meta(db, LEDGER_META)
+
+
+def cell(led, kind, h, metric):
+    """One measured effect {n, effect, ci, ...} from a summary, or None."""
+    return (((led or {}).get("kinds") or {}).get(kind) or {}).get(str(h), {}).get(metric)
+
