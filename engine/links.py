@@ -8,6 +8,8 @@ crawled, not indexed" pages. Rules that keep it safe:
     nothing is written but the <a> tag around it - no new sentences, blocks or boxes;
   * sources are only pages Google indexes or that earn Bing clicks; at most 3 new links per target and 2 per source
     per run;
+  * one wording links a target at most twice (MAX_SAME_ANCHOR) and never makes up more than half of its in-text links;
+    a link the autopilot would add beyond that waits for the owner; existing links are never undone;
   * never inside headings, links, buttons, captions, quotes, tables, code, scripts or shortcodes;
   * only approved links are applied (approval in the dashboard), at most `links_per_site_per_day` per site
     (default 5, never above 10); sites in STRICT_SITES are never auto-approved (gearuptofit AGENTS.md rule 3/2);
@@ -24,7 +26,7 @@ import subprocess
 import sys
 import time
 import zlib
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -149,6 +151,14 @@ CORPUS_FULL_DAYS = 7
 MAX_PER_TARGET = 3          # the model's "add links" estimate is for about 3 new links
 MAX_PER_SOURCE = 2          # new links proposed into one page per run
 MAX_PER_SITE = 60           # proposals per site per run (each one waits for the owner's approval)
+# Anchor diversity. On 3 Dec 2026, 129 of the 357 links the engine had applied were the 3rd or later use of one wording
+# for one target (18 pages linked /pythagorean-numerology-calculator-guide/ as "Pythagorean numerology", 18 of its 22
+# in-text links). Natural links vary their wording, so new links are capped per (target, wording); with MAX_PER_TARGET
+# = 3 a target's three links of one run use at least two wordings. Existing links are never undone.
+MAX_SAME_ANCHOR = 2         # engine links per target with one wording: applied ones plus this run's proposals
+ANCHOR_SHARE = 0.5          # a new link may not make one wording more than half of a target's in-text inbound anchors ...
+ANCHOR_SHARE_MIN = 4        # ... once the target has at least this many
+ANCHORS_VERSION = "anchors-1"   # change it whenever out_anchors() (or tokens()) changes: cached anchors are redone
 STOCK_SHARE = 0.08          # a phrase found in the text of more than 8% of a site's pages is a stock phrase, not a name
 # Growth anchors: an indexed page that ranks around 4-15 for a search (engine/opportunities.py "close_to_top", and
 # "long_tail" for a topic of many small searches) gets links
@@ -398,6 +408,66 @@ def corpus(db, site):
         "SELECT url, raw FROM link_corpus WHERE site=?", (site,))}
 
 
+A_TAG = re.compile(r"<a\b([^>]*)>(.*?)</a\s*>", re.I | re.S)
+HREF = re.compile(r"""\bhref\s*=\s*(["'])(.*?)\1""", re.I | re.S)
+
+
+def anchor_key(text):
+    """An anchor's wording as its stems, the keys candidates() uses: "Pythagorean Numerology" and "pythagorean
+    numerology" are one wording."""
+    return tuple(t for t, _, _ in tokens(text or ""))
+
+
+def _target_key(url):
+    return norm(url).rstrip("/")
+
+
+def out_anchors(raw):
+    """[[href, wording]] for every link in a post's text: the address normalised without its trailing slash, the
+    wording as " ".join(anchor_key). Depends only on the content, so engine/memo.py keeps it until the post changes."""
+    out = []
+    for m in A_TAG.finditer(raw):
+        h = HREF.search(m.group(1))
+        if not h:
+            continue
+        href, key = _target_key(html.unescape(h.group(2))), anchor_key(re.sub(r"<[^>]+>", " ", m.group(2)))
+        if href and key:
+            out.append([href, " ".join(key)])
+    return out
+
+
+def anchor_use(db, site):
+    """({target: Counter(wording)} of the links the engine applied on the site, {target: Counter(wording)} of every
+    in-text link in the site's stored posts but the target's own), targets keyed by _target_key."""
+    applied = defaultdict(Counter)
+    for r in db.execute("SELECT target, anchor FROM link_ops WHERE site=? AND status='applied'", (site,)):
+        applied[_target_key(r["target"])][anchor_key(r["anchor"])] += 1
+    profile = defaultdict(Counter)
+    for src, found in memo.per_post(db, site, "out_anchors", ANCHORS_VERSION, out_anchors).items():
+        own = _target_key(src)
+        for href, key in found:
+            if href != own:
+                profile[href][tuple(key.split(" "))] += 1
+    return applied, profile
+
+
+def worn(applied, profile, picked, key):
+    """True when one more link with this wording would over-use it for a target: MAX_SAME_ANCHOR engine links with it
+    already (applied, plus picked this run), or it would be more than ANCHOR_SHARE of the target's in-text inbound
+    anchors once there are ANCHOR_SHARE_MIN of them."""
+    if applied[key] + picked[key] >= MAX_SAME_ANCHOR:
+        return True
+    total = sum(profile.values())
+    return total >= ANCHOR_SHARE_MIN and (profile[key] + 1) / (total + 1) > ANCHOR_SHARE
+
+
+def applied_with_wording(db, target, anchor):
+    """How many applied links to this target (with or without the trailing slash) use this anchor's wording."""
+    key, base = anchor_key(anchor), (target or "").rstrip("/")
+    return sum(1 for r in db.execute("SELECT anchor FROM link_ops WHERE status='applied' AND target IN (?, ?)",
+                                     (base, base + "/")) if anchor_key(r["anchor"]) == key)
+
+
 def candidate_starts(keys):
     """Index possible first words by phrase length; reusable across a site's pages."""
     starts = {n: set() for n in (5, 4, 3, 2)}
@@ -626,6 +696,8 @@ def propose(db, results, link_gain, clients, per_site=MAX_PER_SITE):
         offered = [t for t in targets if any(h[1] not in stock for h in hits.get(t, []))]
         held = holdout.assign(db, "link", site, offered, holdout.states(buckets, offered))
         per_source, made, paired = defaultdict(int), 0, set()
+        applied, profile = anchor_use(db, site) if hits else ({}, {})
+        picked_run, worn_out = defaultdict(Counter), 0
         for t in targets:
             if made >= per_site:
                 break
@@ -650,6 +722,10 @@ def propose(db, results, link_gain, clients, per_site=MAX_PER_SITE):
                     longer = find(raw, raw[a - len(prev.group(0)):b], t)
                     if longer and longer[1] == b:
                         a, b, context = longer
+                tk, wording = _target_key(t), anchor_key(raw[a:b])
+                if worn(applied.get(tk, Counter()), profile.get(tk, Counter()), picked_run[tk], wording):
+                    worn_out += 1                        # this wording is used enough for this page: try the next one
+                    continue
                 both = sorted(topic.get(t, set()) & topic.get(src, set()), key=lambda w: (df.get(w, 0), w))[:3]
                 same = f" The linking page is on the same subject (both are about {', '.join(both)})." if both else ""
                 if not both and text is not None and text.cosine(t, src) >= subject.SAME_SUBJECT:
@@ -660,13 +736,15 @@ def propose(db, results, link_gain, clients, per_site=MAX_PER_SITE):
                             "score": round(rank, 2), "gain": round(gains.get(t, 0), 4), "why": (why.get(key) or "") + same})
                 per_source[src] += 1
                 paired.add((src, t))
+                picked_run[tk][wording] += 1
                 picked += 1
                 made += 1
         n_targets = len({p["target"] for p in out if p["site"] == site})
         n_growth = len({p["target"] for p in out if p["site"] == site and p["target"] in qgains})
         log(f"[links] {site}: {made} link proposals with natural anchors for {n_targets} pages ({n_growth} of them ranking "
             f"close to the top: anchors from their searches; {len(held)} pages held back as the control group) "
-            f"({len(strength)} trusted source pages scanned, {len(stock)} stock phrases skipped, {changed} posts re-read)")
+            f"({len(strength)} trusted source pages scanned, {len(stock)} stock phrases skipped, {worn_out} repeated wording"
+            f"{'' if worn_out == 1 else 's'} skipped, {changed} posts re-read)")
     return out
 
 
@@ -830,6 +908,11 @@ def apply(db, links, settings, clients, report, undo_only=False):
             continue
         if status not in ("approved", "proposed") or done[site] >= cap:
             continue
+        if auto:                                     # the owner's approval stands; the autopilot never over-uses a wording
+            n = applied_with_wording(db, lk["target"], lk["anchor"])
+            if n >= MAX_SAME_ANCHOR:
+                log(f"[links] left for the owner: this wording already links to {lk['target']} {n} times")
+                continue
         if not wpc:
             report(lk["id"], "failed", "no WordPress login for this site", None)
             continue
