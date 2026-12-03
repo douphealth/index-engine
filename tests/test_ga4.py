@@ -33,8 +33,8 @@ def disabled(api="analyticsdata.googleapis.com"):
                                                  "reason": "SERVICE_DISABLED", "metadata": {"service": api}}]}})
 
 
-def row(page, channel, sessions, key_events=0, transactions=0, purchase=0.0, total=0.0):
-    return {"dimensionValues": [{"value": page}, {"value": channel}],
+def row(page, channel, sessions, key_events=0, transactions=0, purchase=0.0, total=0.0, host="www.gearuptofit.com"):
+    return {"dimensionValues": [{"value": host}, {"value": page}, {"value": channel}],
             "metricValues": [{"value": str(v)} for v in (sessions, key_events, transactions, purchase, total)]}
 
 
@@ -210,7 +210,7 @@ class Pull(Base):
         self.assertEqual(pages[(f"https://{G}/y/", "organic")]["sessions"], 2)
         self.assertEqual((x_org["start"], x_org["end"]), ("2026-09-03", "2026-12-01"), "90 days ending two days ago")
         body = next(c[2] for c in self.google.calls if c[1] == "properties/1:runReport" and c[2].get("dimensions"))
-        self.assertEqual([d["name"] for d in body["dimensions"]], ["landingPage", "sessionDefaultChannelGroup"])
+        self.assertEqual([d["name"] for d in body["dimensions"]], ["hostName", "landingPage", "sessionDefaultChannelGroup"])
         self.assertEqual([m["name"] for m in body["metrics"]],
                          ["sessions", "keyEvents", "transactions", "purchaseRevenue", "totalRevenue"])
         self.assertEqual(body["limit"], 100000)
@@ -229,6 +229,41 @@ class Pull(Base):
         self.assertEqual(out, {G: "error"})
         self.assertEqual(self.pages(G), before)
         self.assertEqual(self.meta(G)["property"], "properties/1", "the mapping stays")
+
+    def test_a_property_collecting_several_sites_is_read_once_and_split_by_host(self):
+        google = FakeGoogle({"properties/1": "Both"}, {"properties/1": ["https://www.gearuptofit.com", "https://micegoneguide.com"]},
+                            {"properties/1": {"displayName": "Both", "currencyCode": "USD", "timeZone": "UTC"}},
+                            reports={"properties/1": [
+                                row("/x/", "Organic Search", 10, 1, 1, 100.0, 100.0, host="micegoneguide.com"),
+                                row("/x/", "Organic Search", 4, host="www.gearuptofit.com"),
+                                row("/y/", "Direct", 3, host="gearuptofit.com"),
+                                row("/x/", "Organic Search", 2, 0, 1, 50.0, 50.0, host="(not set)"),
+                                row("/x/", "Organic Search", 1, host="micegoneguide-com.translate.goog")]},
+                            totals={"properties/1": (150.0, 150.0)})
+        self.assertEqual(ga4.resolve(self.db, self.client(google), [G, M], force=True, folder=self.folder),
+                         {G: "ok", M: "ok"})
+        self.assertEqual(ga4.pull(self.db, self.client(google), [G, M], today=TODAY), {G: "ok", M: "ok"})
+        reports = [c for c in google.calls if c[1] == "properties/1:runReport" and c[2].get("dimensions")
+                   and not c[2].get("offset")]
+        self.assertEqual(len(reports), 1, "one report for the property, not one per site")
+        m, g = self.pages(M), self.pages(G)
+        self.assertEqual((m[(f"https://{M}/x/", "organic")]["sessions"], m[(f"https://{M}/x/", "organic")]["total_revenue"]),
+                         (10, 100.0))
+        self.assertEqual(sum(r["total_revenue"] for r in g.values()), 0.0, "the other site's revenue is never credited here")
+        self.assertEqual(g[(f"https://{G}/x/", "organic")]["sessions"], 4)
+        self.assertEqual(g[(f"https://{G}/y/", "all")]["sessions"], 3)
+        for pages in (m, g):
+            self.assertEqual(sum(r["sessions"] for (u, ch), r in pages.items() if ch == "all" and u == ""), 0,
+                             "a host a shared property cannot place counts for no site")
+
+    def test_a_single_site_property_keeps_its_unplaced_hosts_but_not_another_sites(self):
+        self.google.reports["properties/1"] += [row("/x/", "Organic Search", 6, host="(not set)"),
+                                                row("/x/", "Organic Search", 9, 0, 1, 70.0, 70.0, host="micegoneguide.com")]
+        ga4.pull(self.db, self.client(self.google), [G], today=TODAY)
+        pages = self.pages(G)
+        self.assertEqual(pages[(f"https://{G}/x/", "organic")]["sessions"], 15 + 6)
+        self.assertEqual(pages[(f"https://{G}/x/", "organic")]["total_revenue"], 35.0)
+        self.assertEqual(sum(r["sessions"] for (u, ch), r in pages.items() if ch == "all"), 32 + 6)
 
     def test_no_revenue_in_365_days_is_not_tracked(self):
         self.google.totals = {"properties/1": (0, 0)}

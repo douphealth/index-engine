@@ -18,10 +18,13 @@ resolve(db, client, sites)   at most weekly per site. The properties the service
                                api_disabled  the API is switched off in the service account's Cloud project (403
                                              SERVICE_DISABLED); the owner enables it
                                error         anything else (the HTTP status and Google's reason code are kept)
-pull(db, client, sites)      full runs only. One report per mapped site: landingPage x sessionDefaultChannelGroup over the
-                             90 days ending today-2, collapsed to channel 'organic' (Organic Search) and 'all'. A landing
-                             page maps to the engine's URL (trailing slash and www. variants); '(not set)' and pages the
-                             engine does not know are summed under url '' so the site totals stay exact. A site's rows in
+pull(db, client, sites)      full runs only. One report per mapped property: hostName x landingPage x
+                             sessionDefaultChannelGroup over the 90 days ending today-2, collapsed to channel 'organic'
+                             (Organic Search) and 'all'. A row belongs to the site whose host it is on: never to another
+                             site of the engine, and a host no site has ('(not set)', a translation proxy) counts only in a
+                             property that collects one site (a shared property cannot place it, so it counts nowhere).
+                             A landing page maps to the engine's URL (trailing slash and www. variants); '(not set)' and
+                             pages the engine does not know are summed under url '' so the site totals stay exact. Rows in
                              ga4_pages are replaced only after a complete read. Weekly, a 365-day total says whether the
                              property records revenue at all (revenue_tracked): 0 there means 'not tracked', never zero.
 
@@ -48,7 +51,7 @@ TRACKED_WINDOW_DAYS = 365
 REPORT_LIMIT = 100_000
 MAX_PAGES = 5                   # report pages per site (500,000 rows); more is not a landing-page report any more
 WORKERS = 4                     # sites read at once (one report each takes 2-6 s; GA4 allows 10 at once per property)
-DIMENSIONS = ("landingPage", "sessionDefaultChannelGroup")
+DIMENSIONS = ("hostName", "landingPage", "sessionDefaultChannelGroup")
 METRICS = ("sessions", "keyEvents", "transactions", "purchaseRevenue", "totalRevenue")
 ORGANIC = "Organic Search"
 STATES = ("ok", "no_property", "ambiguous", "no_access", "api_disabled", "error")
@@ -326,12 +329,24 @@ def _report(client, prop, body):
     raise GA4Error(200, "", "TOO_MANY_ROWS", "Data")
 
 
-def _mapper(db, site):
+def _host(site):
+    return bare_host(host_of(config.site_base(site)).split(":")[0])
+
+
+def _mapper(db, site, sole=True):
+    """to_url(host, landing page) -> the engine's URL, '' for a page it does not list, or None for a row that is not
+    this site's: a row on another site of the engine never is, and in a property that collects several sites neither is
+    a row on a host none of them has ('(not set)', a translation proxy); in a property of this site alone it is."""
     alias, _seen = traffic.aliaser(db, site)
     known = {r[0] for r in db.execute("SELECT url FROM urls WHERE site=?", (site,))}
     base = config.site_base(site) + "/"
+    mine = _host(site)
+    others = {_host(s) for s in config.SITES} - {mine}
 
-    def to_url(path):
+    def to_url(host, path):
+        h = bare_host(str(host or "").strip().lower().split(":")[0])
+        if h != mine and (h in others or not sole):
+            return None
         path = (path or "").strip()
         if not path or path == "(not set)":
             return ""
@@ -349,15 +364,19 @@ def _mapper(db, site):
 
 def collapse(rows, to_url):
     """{(url, channel): [sessions, key_events, transactions, purchase_revenue, total_revenue]} with channel 'all' for
-    every row and 'organic' for Organic Search; unknown landing pages under url ''."""
+    every row and 'organic' for Organic Search; unknown landing pages under url ''; rows to_url places on no URL of
+    this site (None: another site's host) are left out."""
     out = {}
     for r in rows:
         dims = [d.get("value") for d in r.get("dimensionValues") or []]
         vals = [_num(m.get("value")) for m in r.get("metricValues") or []]
         if len(dims) != len(DIMENSIONS) or len(vals) != len(METRICS):
             continue
-        url = to_url(dims[0])
-        for channel in ("all", "organic") if dims[1] == ORGANIC else ("all",):
+        host, page, channel_group = dims
+        url = to_url(host, page)
+        if url is None:
+            continue
+        for channel in ("all", "organic") if channel_group == ORGANIC else ("all",):
             acc = out.setdefault((url, channel), [0.0] * len(METRICS))
             for i, v in enumerate(vals):
                 acc[i] += v
@@ -373,13 +392,13 @@ def _tracked(client, prop, today):
     return sum(vals) > 0
 
 
-def _read(client, prop, body, info, today):
-    """One site's landing-page report and, when due, its 365-day revenue total: (rows, metadata, tracked, tracked_at),
-    or the exception (network only: nothing here touches the database)."""
+def _read(client, prop, body, infos, today):
+    """One property's landing-page report and, when due for any of its sites, its 365-day revenue total:
+    (rows, metadata, tracked, tracked_at), or the exception (network only: nothing here touches the database)."""
     try:
         rows, meta = _report(client, prop, body)
-        tracked, tracked_at = info.get("revenue_tracked"), info.get("tracked_at")
-        if tracked is None or _due(info, TRACKED_DAYS, "tracked_at"):
+        tracked, tracked_at = infos[0].get("revenue_tracked"), infos[0].get("tracked_at")
+        if any(i.get("revenue_tracked") is None or _due(i, TRACKED_DAYS, "tracked_at") for i in infos):
             tracked, tracked_at = _tracked(client, prop, today), now_iso()
         return rows, meta, tracked, tracked_at
     except Exception as e:
@@ -388,8 +407,9 @@ def _read(client, prop, body, info, today):
 
 def pull(db, client, sites, today=None, workers=WORKERS):
     """The 90-day landing-page report of every mapped site. Returns {site: state} of the sites read.
-    The first site is read alone: when the Data API is switched off for the project, it is asked once, not per site.
-    The others are read side by side; the database is written afterwards, from this thread."""
+    One report per property, by host: a property that collects several sites is read once and its rows go to the site
+    whose host they are on. The first property is read alone: when the Data API is switched off for the project, it is
+    asked once, not per site. The others are read side by side; the database is written afterwards, from this thread."""
     start, end = _window(today)
     body = {"dateRanges": [{"startDate": start.isoformat(), "endDate": end.isoformat()}],
             "dimensions": [{"name": d} for d in DIMENSIONS], "metrics": [{"name": m} for m in METRICS]}
@@ -400,18 +420,22 @@ def pull(db, client, sites, today=None, workers=WORKERS):
             jobs.append((site, info))
     if not jobs:
         return {}
-    got = {jobs[0][0]: _read(client, jobs[0][1]["property"], body, jobs[0][1], today)}
-    first = got[jobs[0][0]]
-    rest = jobs[1:]
+    by_prop = {}
+    for site, info in jobs:
+        by_prop.setdefault(info["property"], []).append(info)
+    props = list(by_prop)
+    got = {props[0]: _read(client, props[0], body, by_prop[props[0]], today)}
+    first = got[props[0]]
+    rest = props[1:]
     if isinstance(first, GA4Error) and first.state == "api_disabled":
-        got.update({site: first for site, _ in rest})       # the switch is project-wide: no need to ask again
+        got.update({prop: first for prop in rest})          # the switch is project-wide: no need to ask again
     elif rest:
         with ThreadPoolExecutor(max_workers=max(1, min(workers, len(rest)))) as ex:
-            futures = {site: ex.submit(_read, client, info["property"], body, info, today) for site, info in rest}
-        got.update({site: f.result() for site, f in futures.items()})
+            futures = {prop: ex.submit(_read, client, prop, body, by_prop[prop], today) for prop in rest}
+        got.update({prop: f.result() for prop, f in futures.items()})
     out = {}
     for site, info in jobs:
-        res = got[site]
+        res = got[info["property"]]
         keep = {"at": info.get("at")}
         if isinstance(res, Exception):
             e = res
@@ -425,7 +449,7 @@ def pull(db, client, sites, today=None, workers=WORKERS):
             out[site] = _save(db, site, **{**info, "state": state, "why": why, **keep})["state"]
             continue
         rows, meta, tracked, tracked_at = res
-        data = collapse(rows, _mapper(db, site))
+        data = collapse(rows, _mapper(db, site, sole=len(by_prop[info["property"]]) == 1))
         fetched = now_iso()
         db.execute("DELETE FROM ga4_pages WHERE site=?", (site,))
         db.executemany('INSERT INTO ga4_pages(site, url, channel, "start", "end", sessions, key_events, transactions, '
