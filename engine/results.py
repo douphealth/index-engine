@@ -230,6 +230,16 @@ def summary(db):
 
 NEUTRAL_LIFT = 0.05             # a measured lift this size leaves the ranking as the model has it (multiplier 1)...
 LIFT_STEP = 0.05                # ... and each LIFT_STEP more (or less) moves the multiplier by 0.5, between 0.5 and 1.5
+HORIZON = "28"                  # the ledger horizon that sets the ranking
+# multiplier -> (ledger kind, metric); 'index' and 'cleanup' may also come from the randomized experiment of that kind
+CALIBRATED = {"growth": ("link", "google_impr"), "index": ("link", "index"), "request": ("request", "index"),
+              "cleanup": ("cleanup", "index")}
+RANDOMIZED = {"index": "link", "cleanup": "cleanup"}
+CAL_META, CAL_KEEP = "__calibration__", 60
+BRAKE_METRICS = (("index", "On {n} cleaned pages, the share Google had indexed at its first look 28 days later was lower "
+                           "than on similar pages left alone (90% range {lo:+.0f} to {hi:+.0f} points)."),
+                 ("google_impr", "On {n} cleaned pages, Google impressions in the 28 days after did worse than on similar "
+                                 "pages left alone (90% range {lo:+.0f}% to {hi:+.0f}%)."))
 
 
 def _multiplier(lift, n):
@@ -241,27 +251,82 @@ def _multiplier(lift, n):
     return round(max(0.5, min(1.5, 1 + 0.5 * (eff - NEUTRAL_LIFT) / LIFT_STEP)), 3)
 
 
-def calibration(db, s=None, exp=None):
-    """{kind: multiplier} for ranking links: what the engine learned from its own measured results. The randomized
-    holdout (engine/holdout.py), once it has enough pages, outranks the observational comparison for "index"."""
-    s = s or summary(db)
-    out = {"growth": 1.0, "index": 1.0, "source": {"growth": "none", "index": "none"}}
-    g = s.get("growth")
-    if g and g["n"] >= MIN_CALIBRATION:
-        out["growth"] = _multiplier(g["median_impr_lift"], g["n"])
-        out["source"]["growth"] = "observational"
-    i = s.get("index")
-    if i and i["n"] >= MIN_CALIBRATION:
-        out["index"] = _multiplier(i["lift"], i["n"])
-        out["source"]["index"] = "observational"
-    if exp is None:
+def _conservative(ci):
+    """The end of the 90% interval nearest to 'no effect' (NEUTRAL_LIFT), or neutral when the interval contains it."""
+    lo, hi = ci
+    return lo if lo > NEUTRAL_LIFT else hi if hi < NEUTRAL_LIFT else NEUTRAL_LIFT
+
+
+def calibration(db, s=None, exp=None, led=None):
+    """{growth, index, request, cleanup: multiplier, source: {name: randomized | ledger | none}, detail: {name: {n,
+    effect, ci, source}}}: what the engine learned from its own measured changes, for ranking links (growth, index),
+    manual requests (request) and cleanups (cleanup). A multiplier moves only on a measured effect whose 90% interval
+    excludes neutral, and then only by the interval's end nearest neutral, shrunk while the sample is small:
+      1. the randomized experiment's effect on pages that got the change (CACE), once it is 'ready';
+      2. else the action ledger's 28-day effect against comparable pages, from MIN_CALIBRATION lead rows;
+      3. else 1.
+    s (the legacy results.summary) is accepted for old callers; it has no interval, so it no longer moves anything.
+    led: ledger.summary() of this run, given once per run by brain.analyze: then, with a database, the result is kept in
+    site_meta '__calibration__' (last 60) and the cleanup brake is checked (_brake). Without it (links.propose) the
+    summary cached in site_meta is read and nothing is written."""
+    from . import ledger
+    record = led is not None and db is not None
+    if led is None:
+        led = ledger.cached(db) if db is not None else {}
+    if exp is None and db is not None:
         from . import holdout
         try:
             exp = holdout.summary(db)
         except Exception:
             exp = {}
-    e = (exp or {}).get("link")
-    if e and e.get("ready") and e.get("lift") is not None:
-        out["index"] = _multiplier(e["lift"], min(e["treat"]["n"], e["hold"]["n"]))
-        out["source"]["index"] = "randomized"
+    out = {name: 1.0 for name in CALIBRATED}
+    out["source"], out["detail"] = {}, {}
+    for name, (kind, metric) in CALIBRATED.items():
+        d = {"n": 0, "effect": None, "ci": None, "source": "none"}
+        e = (exp or {}).get(RANDOMIZED.get(name)) or {}
+        c = ledger.cell(led, kind, HORIZON, metric) or {}
+        if e.get("ready") and e.get("cace") is not None and e.get("cace_ci"):
+            d = {"n": min(e["treat"]["n"], e["hold"]["n"]), "effect": e["cace"], "ci": e["cace_ci"], "source": "randomized"}
+        elif (c.get("n") or 0) >= MIN_CALIBRATION and c.get("ci"):
+            d = {"n": c["n"], "effect": c["effect"], "ci": c["ci"], "source": "ledger"}
+        if d["source"] != "none":
+            out[name] = _multiplier(_conservative(d["ci"]), d["n"])
+        out["source"][name], out["detail"][name] = d["source"], d
+    if record:
+        _remember(db, out)
+        _brake(db, led)
     return out
+
+
+def _remember(db, out):
+    """Append the result to site_meta '__calibration__' when it changed or on a new day (last CAL_KEEP kept)."""
+    from . import store
+    hist = store.get_meta(db, CAL_META).get("history") or []
+    entry = {"at": now_iso(), "values": {k: out[k] for k in CALIBRATED}, "detail": out["detail"]}
+    last = hist[-1] if hist else {}
+    if last.get("values") == entry["values"] and last.get("detail") == entry["detail"] and last.get("at", "")[:10] == entry["at"][:10]:
+        return
+    store.set_meta(db, CAL_META, history=(hist + [entry])[-CAL_KEEP:])
+
+
+def _brake(db, led):
+    """Autonomous cleanups stop (meta '__engine__'.cleanup_brake, cleanup.apply skips 'proposed' items) once the ledger
+    has MIN_CALIBRATION measured cleanups at 28 days and the 90% interval of their index or impressions effect lies
+    entirely below zero, with a high alert. Cleanups the owner approves still run. The brake is released only when the
+    same evidence (at least MIN_CALIBRATION pages) no longer shows harm: it never adds autonomy on missing data."""
+    from . import alerts, ledger, store
+    cells = [(metric, words, ledger.cell(led, "cleanup", HORIZON, metric)) for metric, words in BRAKE_METRICS]
+    measured = [(m, w, c) for m, w, c in cells if c and (c.get("n") or 0) >= MIN_CALIBRATION and c.get("ci")]
+    harm = [(m, w, c) for m, w, c in measured if c["ci"][1] < 0]
+    on = store.get_meta(db, "__engine__").get("cleanup_brake")
+    if harm and not on:
+        m, words, c = harm[0]
+        why = words.format(n=c["n"], lo=c["ci"][0] * 100, hi=c["ci"][1] * 100)
+        store.set_meta(db, "__engine__", cleanup_brake={"at": now_iso(), "why": why, "metric": m, "n": c["n"], "ci": c["ci"]})
+        alerts.add(db, "", None, "cleanup_effect_negative", "high",
+                   f"Autonomous cleanups are paused. {why} This is a comparison, not proof that cleanups caused it. "
+                   "Cleanups you approve still run.")
+        log(f"[ledger] autonomous cleanups paused: {why}")
+    elif on and measured and not harm:
+        store.set_meta(db, "__engine__", cleanup_brake=None)
+        log("[ledger] autonomous cleanups resume: the measured cleanups no longer show harm")

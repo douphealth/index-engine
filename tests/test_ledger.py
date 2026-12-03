@@ -5,7 +5,7 @@ import sqlite3
 import unittest
 from unittest.mock import patch
 
-from engine import crawl, ledger, store
+from engine import alerts, cleanup, crawl, holdout, ledger, results, store
 
 UTC = dt.timezone.utc
 NOW = dt.datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
@@ -37,9 +37,9 @@ class LedgerCase(unittest.TestCase):
     def setUp(self):
         self.db = mkdb()
         self.addCleanup(self.db.close)
-        patcher = patch.object(ledger, "log")
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for patcher in (patch.object(ledger, "log"), patch.object(results, "log")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def link(self, op, url, when, status="applied", auto=None):
         self.db.execute("INSERT INTO link_ops(id, site, source, target, anchor, status, applied_at, auto) "
@@ -325,6 +325,77 @@ class SummaryTests(LedgerCase):
         cached = ledger.cached(self.db)
         self.assertNotIn("rows", cached)
         self.assertEqual(cached["kinds"]["link"]["28"]["index"]["n"], 1)
+
+
+class RecalibrationTests(LedgerCase):
+    """The randomized experiment counts only when enough offered pages got the change; measured harm brakes cleanups."""
+
+    def enrol(self, i, arm, since, indexed, state="crawled"):
+        self.db.execute("INSERT INTO experiment VALUES(?,?,?,?,?,?)", ("link", SITE, page(i), arm, since.isoformat(), state))
+        self.inspected(page(i), when(35, since), INDEXED if indexed else CRAWLED)   # Google's first look after 30 days
+
+    def test_low_compliance_keeps_the_experiment_out_and_the_ledger_decides(self):
+        t0 = NOW - dt.timedelta(days=60)
+        for i in range(23):                                         # 23 offered, 2 got a link: 8.7%
+            self.enrol(i, "treat", t0, indexed=i < 12)
+        for i in range(2):
+            self.link(f"l{i}", page(i), when(3, t0))
+        for i in range(100, 120):
+            self.enrol(i, "hold", t0, indexed=i < 104)
+        exp = holdout.summary(self.db, now=NOW)["link"]
+        self.assertEqual(exp["compliance"], {"treat": 0.087, "hold": 0.0})
+        self.assertEqual((exp["treat"]["n"], exp["hold"]["n"]), (23, 20))
+        self.assertIsNone(exp["cace"])
+        self.assertEqual(exp["cace_reason"], "too few offered pages got the change")
+        self.assertIsNotNone(exp["itt_ci"])
+        self.assertFalse(exp["ready"])
+        led = {"kinds": {"link": {"28": {"index": {"n": 20, "effect": 0.3, "ci": [0.2, 0.4]}}}}}
+        got = results.calibration(None, exp={"link": exp}, led=led)
+        self.assertEqual((got["source"]["index"], got["index"]), ("ledger", results._multiplier(0.2, 20)))
+
+    def test_a_page_changed_before_enrolment_is_in_neither_arm(self):
+        t0 = NOW - dt.timedelta(days=60)
+        self.enrol(1, "treat", t0, indexed=True)
+        self.enrol(2, "hold", t0, indexed=True)
+        self.enrol(3, "hold", t0, indexed=False)
+        self.cleanup("x", page(2), when(-3, t0), 1)                  # a change three days before it was enrolled
+        exp = holdout.summary(self.db, now=NOW)["link"]
+        self.assertEqual(exp["excluded_pretreated"], 1)
+        self.assertEqual((exp["treat"]["n"], exp["hold"]["n"], exp["hold"]["indexed"]), (1, 1, 0))
+        self.assertEqual(exp["enrolled"], {"treat": 1, "hold": 2})
+
+    def test_measured_harm_brakes_autonomous_cleanups_only(self):
+        harm = {"kinds": {"cleanup": {"28": {"index": {"n": 16, "effect": -0.12, "ci": [-0.2, -0.04]}}}}}
+        with patch.object(alerts, "log"):
+            results.calibration(self.db, exp={}, led=harm)
+        brake = store.get_meta(self.db, "__engine__")["cleanup_brake"]
+        self.assertIn("On 16 cleaned pages", brake["why"])
+        self.assertEqual(tuple(self.db.execute("SELECT kind, severity, site FROM alerts").fetchone()),
+                         ("cleanup_effect_negative", "high", ""))
+        self.assertEqual(len(store.get_meta(self.db, results.CAL_META)["history"]), 1)
+        applied = []
+        items = [{"id": "p1", "site": SITE, "url": page(1), "status": "proposed"},
+                 {"id": "a1", "site": SITE, "url": page(2), "status": "approved"}]
+        with patch.object(cleanup, "_apply_one", lambda db, it, wpc, auto: applied.append((it["id"], auto)) or (True, "ok")), \
+                patch.object(cleanup, "_log_change"), patch.object(cleanup, "_verified_before", return_value=True):
+            cleanup.apply(self.db, items, {"autonomous": True}, {SITE: object()}, lambda *a: None)
+        self.assertEqual(applied, [("a1", False)])                  # the owner's approval still counts
+        store.set_meta(self.db, "__engine__", cleanup_brake=None)
+        applied.clear()
+        with patch.object(cleanup, "_apply_one", lambda db, it, wpc, auto: applied.append((it["id"], auto)) or (True, "ok")), \
+                patch.object(cleanup, "_log_change"), patch.object(cleanup, "_verified_before", return_value=True):
+            cleanup.apply(self.db, items, {"autonomous": True}, {SITE: object()}, lambda *a: None)
+        self.assertEqual(applied, [("p1", True), ("a1", False)])
+
+    def test_the_brake_lifts_only_on_evidence(self):
+        harm = {"kinds": {"cleanup": {"28": {"index": {"n": 16, "effect": -0.12, "ci": [-0.2, -0.04]}}}}}
+        with patch.object(alerts, "log"):
+            results.calibration(self.db, exp={}, led=harm)
+        results.calibration(self.db, exp={}, led={})                # no ledger this run: the brake stays
+        self.assertTrue(store.get_meta(self.db, "__engine__")["cleanup_brake"])
+        fine = {"kinds": {"cleanup": {"28": {"index": {"n": 30, "effect": -0.02, "ci": [-0.08, 0.04]}}}}}
+        results.calibration(self.db, exp={}, led=fine)
+        self.assertIsNone(store.get_meta(self.db, "__engine__")["cleanup_brake"])
 
 
 if __name__ == "__main__":

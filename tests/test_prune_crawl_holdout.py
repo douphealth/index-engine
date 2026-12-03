@@ -378,21 +378,30 @@ class HoldoutTest(unittest.TestCase):
         for i in range(40):
             u, a = f"https://{S}/p{i}/", "hold" if i < 20 else "treat"
             db.execute("INSERT INTO experiment VALUES(?,?,?,?,?,?)", ("link", S, u, a, t0.isoformat(), "crawled"))
-            if a == "treat" and i % 2 == 0 or a == "hold" and i < 4:
-                db.execute("INSERT INTO gsc_history(url, inspected_at, coverage) VALUES(?,?,?)",
-                           (u, (t0 + dt.timedelta(days=10)).isoformat(), "Submitted and indexed"))
+            if a == "treat":                                # every offered page got its link within the 30 days
+                db.execute("INSERT INTO link_ops(id, site, source, target, status, applied_at) VALUES(?,?,?,?,?,?)",
+                           (f"op{i}", S, f"https://{S}/hub/", u, "applied", (t0 + dt.timedelta(days=2)).isoformat()))
+            indexed = a == "treat" and i % 2 == 0 or a == "hold" and i < 4
+            db.execute("INSERT INTO gsc_history(url, inspected_at, coverage) VALUES(?,?,?)",      # Google's first look
+                       (u, (t0 + dt.timedelta(days=35)).isoformat(),                               # after the 30 days
+                        "Submitted and indexed" if indexed else "Crawled - currently not indexed"))
         got = holdout.summary(db, now=dt.datetime(2026, 11, 28, tzinfo=dt.timezone.utc))["link"]
         self.assertEqual((got["treat"]["n"], got["treat"]["indexed"], got["hold"]["indexed"]), (20, 10, 4))
         self.assertAlmostEqual(got["lift"], 0.3)
+        self.assertEqual(got["compliance"], {"treat": 1.0, "hold": 0.0})
+        self.assertAlmostEqual(got["cace"], 0.3)
+        self.assertLess(got["cace_ci"][0], 0.3)
+        self.assertLess(got["itt_ci"][0], got["itt_ci"][1])
         self.assertTrue(got["ready"])
         self.assertLess(got["p_value"], 0.06)
+        self.assertEqual(got["excluded_pretreated"], 0)
 
     def test_randomized_result_outranks_the_observational_one(self):
-        obs = {"growth": None, "index": {"n": 40, "lift": -0.1}}
-        exp = {"link": {"ready": True, "lift": 0.3, "treat": {"n": 200}, "hold": {"n": 25}}}
-        got = results.calibration(None, obs, exp=exp)
+        led = {"kinds": {"link": {"28": {"index": {"n": 40, "effect": -0.2, "ci": [-0.3, -0.1]}}}}}
+        exp = {"link": {"ready": True, "lift": 0.3, "cace": 0.3, "cace_ci": [0.2, 0.42], "treat": {"n": 200}, "hold": {"n": 25}}}
+        got = results.calibration(None, exp=exp, led=led)
         self.assertEqual(got["source"]["index"], "randomized")
-        self.assertEqual(got["index"], 1.5)
+        self.assertEqual(got["index"], results._multiplier(0.2, 25))
 
     def test_setting_is_respected(self):
         with patch.object(config, "HOLDOUT_PCT", 0):
