@@ -595,8 +595,10 @@ dialog.jump-dlg { padding: 0; width: min(600px, calc(100vw - 24px)); margin-top:
 
 /* Actions (#/actions) and the card Today shares with it: chips for impact, effort, risk and evidence freshness; a
    windowed list (vlist); evidence in a bottom sheet on a phone and a sticky pane from 1100px. */
-.vl-pad { width: 100%; }
-.vl-body { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); }
+/* No scroll anchoring inside a windowed list: the browser kept "correcting" for rows it swapped in and out, and a
+   small scroll up from the bottom of a 6,000-row list ran away upwards on its own. */
+.vl-pad { width: 100%; overflow-anchor: none; }
+.vl-body { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); overflow-anchor: none; }
 .ac-meta { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; }
 .ac-meta .chip { margin: 0; }
 .chip.ac-site { font-weight: 600; color: var(--fg); overflow-wrap: anywhere; }

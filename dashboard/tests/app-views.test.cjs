@@ -1016,3 +1016,17 @@ test("the windowed list: a long list keeps only the cards near the screen", asyn
   assert.ok(Number.parseFloat(box.childNodes[2].style.height) > 100000, "the bottom spacer keeps the scroll height");
   list.detach();
 });
+
+test("D4: 601 prune rows keep at most about 60 cards in the page; the bulk count still covers all 601", async () => {
+  await reload((summary, state) => { state.prunes = Array.from({ length: 601 }, (_, i) => pruneRow(`p${i}`, "frenchyfab.com")); });
+  await go("#/prune?site=frenchyfab.com");
+  const cards = app().querySelectorAll("article").length;
+  assert.ok(cards > 0 && cards <= 60, `${cards} cards in the page for 601 rows`);
+  assert.ok(!button("Show "), "a windowed list has no Show-more pager");
+  assert.ok(button("Approve all 601"), "the bulk action counts every row, drawn or not");
+  // A short list keeps the pager.
+  await reload((summary, state) => { state.prunes = Array.from({ length: 30 }, (_, i) => pruneRow(`s${i}`, "frenchyfab.com")); });
+  await go("#/prune?site=frenchyfab.com");
+  assert.equal(app().querySelectorAll("article").length, 20);
+  assert.ok(button("Show 10 more"));
+});

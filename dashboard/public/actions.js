@@ -34,13 +34,14 @@ const ActionsUI = (() => {
   }
 
   /* ------------------------------------------------------------------ a windowed list
-     Only the items near the screen are in the page; spacers keep the scroll height. Heights are measured once drawn.
+     Only the items near the screen are in the page; spacers keep the scroll height. Heights are measured once drawn,
+     and kept by item (opts.keyOf) when the list is given new items, so an update does not move what is on screen.
      A passive scroll listener (one frame at most) and a ResizeObserver redraw it; both let go once the list leaves
      the page. */
   function vlist(container, items, renderItem, opts = {}) {
     const est = opts.estimate || 168, over = opts.overscan === undefined ? 6 : opts.overscan, gap = opts.gap === undefined ? 10 : opts.gap;
     const raf = typeof requestAnimationFrame === "function" ? requestAnimationFrame : (f) => setTimeout(f, 16);
-    const heights = [], live = new Map();
+    const heights = [], live = new Map(), keyOf = opts.keyOf || null, known = new Map();
     const top = h("div", { class: "vl-pad", "aria-hidden": "true" }), body = h("div", { class: `vl-body ${opts.bodyClass || ""}` });
     const bottom = h("div", { class: "vl-pad", "aria-hidden": "true" });
     container.replaceChildren(top, body, bottom);
@@ -51,7 +52,10 @@ const ActionsUI = (() => {
       let moved = false;
       for (const [i, el] of live) {
         const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-        if (r && r.height > 0 && Math.abs((heights[i] || 0) - (r.height + gap)) > 0.5) { heights[i] = r.height + gap; moved = true; }
+        if (r && r.height > 0 && Math.abs((heights[i] || 0) - (r.height + gap)) > 0.5) {
+          heights[i] = r.height + gap; moved = true;
+          if (keyOf) known.set(keyOf(items[i]), heights[i]);
+        }
       }
       return moved;
     }
@@ -78,6 +82,10 @@ const ActionsUI = (() => {
       if (measure()) o = offsets();
       pads(o);
     }
+    function seed() {
+      heights.length = 0;
+      if (keyOf && known.size) for (let i = 0; i < items.length; i++) { const k = known.get(keyOf(items[i])); if (k) heights[i] = k; }
+    }
     function schedule() { if (!frame) frame = raf(() => { frame = 0; if (!container.isConnected && container.isConnected !== undefined) return detach(); draw(); }); }
     function detach() {
       gone = true;
@@ -89,7 +97,7 @@ const ActionsUI = (() => {
       ro = new ResizeObserver((entries) => {
         if (!container.isConnected) return detach();
         const w = entries[0] && entries[0].contentRect ? Math.round(entries[0].contentRect.width) : 0;
-        if (w && w !== lastWidth) { lastWidth = w; heights.length = 0; schedule(); }
+        if (w && w !== lastWidth) { lastWidth = w; heights.length = 0; known.clear(); schedule(); }
       });
       ro.observe(container);
     }
@@ -97,7 +105,7 @@ const ActionsUI = (() => {
     schedule();                    // once in the page: measure against the real scroll position
     return {
       get range() { return range.slice(); },
-      update(next) { items = next; heights.length = 0; live.clear(); draw(true); },
+      update(next) { items = next; seed(); live.clear(); draw(true); },
       redraw(i) { if (live.has(i)) { const el = renderItem(items[i], i); el.setAttribute("data-vi", String(i)); live.get(i).replaceWith(el); live.set(i, el); } schedule(); },
       detach,
     };

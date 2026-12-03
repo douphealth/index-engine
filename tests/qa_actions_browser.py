@@ -133,6 +133,9 @@ def main():
             return reply({'publicKey': None, 'ntfy': False})
         if path == '/api/activity':                       # not covered here: Today counts from the state instead
             return r.fulfill(status=204, headers={'Content-Security-Policy': CSP})
+        if path.startswith('/api/data/site/') and opts.payloads:
+            table = Path(opts.payloads) / f"site_{path.rsplit('/', 1)[1]}.json"
+            return reply(json.loads(table.read_text(encoding='utf-8'))) if table.is_file() else reply({'error': 'no data yet'}, 404)
         return reply({'error': 'not found'}, 404)
 
     def serve(r):
@@ -149,21 +152,48 @@ def main():
         r.fulfill(status=200, content_type=TYPES.get(target.suffix, 'application/octet-stream'), body=target.read_bytes(),
                   headers={'Content-Security-Policy': CSP})
 
-    def app_nodes(page):
-        return page.evaluate("document.querySelectorAll('#app *').length")
+    def app_nodes(page, whole=False):
+        return page.evaluate("document.getElementsByTagName('*').length" if whole else "document.querySelectorAll('#app *').length")
 
-    def scroll_to_end(page):
-        """Scrolls in screen-sized steps to the bottom, as a person would; returns the largest #app element count seen."""
+    def scroll_to_end(page, whole=False):
+        """Scrolls in screen-sized steps to the bottom, as a person would; returns the largest #app element count seen
+        (whole=True: every element in the document, as the audit counted)."""
         most = 0
-        for _ in range(400):
-            most = max(most, app_nodes(page))
+        for _ in range(2000 if whole else 400):
+            most = max(most, app_nodes(page, whole))
             at_end = page.evaluate("innerHeight + scrollY >= document.documentElement.scrollHeight - 2")
             if at_end:
                 break
             page.mouse.wheel(0, 900)
             page.wait_for_timeout(30)
         page.wait_for_timeout(120)
-        return max(most, app_nodes(page))
+        return max(most, app_nodes(page, whole))
+
+    def long_lists(page):
+        """The audit's probe of the two longest lists, on the local payload copy: Pages for tenderatlas.shop in 'All loaded
+        URLs' (6,243 rows; baseline 50,300 elements, 2,852-3,068 ms) and the prune queue (601 rows; baseline 7,370
+        elements fully drawn). Same timing as the audit: render() plus one frame."""
+        probe = """async ([key, route]) => {
+          location.hash = route; await render();
+          const v = S.view[key]; v.shown = 100000; v.mode = 'all';
+          const t0 = performance.now(); await render(); await new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
+          return [Math.round(performance.now() - t0), document.getElementsByTagName('*').length];
+        }"""
+        runs = [page.evaluate(probe, ['__pages', '#/pages?site=tenderatlas.shop']) for _ in range(3)]
+        expect(page.locator('#app .page-head .muted')).to_contain_text('URLs')
+        measured['pages_tenderatlas_ms_1440'] = sorted(r[0] for r in runs)
+        measured['pages_tenderatlas_nodes_drawn'] = max(r[1] for r in runs)
+        measured['pages_tenderatlas_nodes_scrolled_end'] = scroll_to_end(page, whole=True)
+        assert max(measured['pages_tenderatlas_ms_1440']) <= 400, measured
+        assert measured['pages_tenderatlas_nodes_scrolled_end'] <= 2000, measured
+        checks.append(f"Pages, tenderatlas.shop, all loaded URLs: drawn in {measured['pages_tenderatlas_ms_1440']} ms, "
+                      f"at most {measured['pages_tenderatlas_nodes_scrolled_end']} elements scrolled to the end")
+        page.evaluate('scrollTo(0, 0)')
+        page.evaluate(probe, ['__prune', '#/prune'])
+        measured['prune_nodes_scrolled_end'] = scroll_to_end(page, whole=True)
+        assert measured['prune_nodes_scrolled_end'] <= 1500, measured
+        checks.append(f"#/prune with {len(owner['prunes'])} rows: at most {measured['prune_nodes_scrolled_end']} elements in the document scrolled to the end")
+        page.evaluate('scrollTo(0, 0)')
 
     def first_paint(page, hash_):
         """[ms until the first card is in the page, ms until it is painted (two animation frames later)] after the hash change."""
@@ -264,6 +294,8 @@ def main():
             assert measured['prune_nodes_1440_end'] <= MAX_APP_NODES, measured
             checks.append(f"#/prune with {len(owner['prunes'])} rows: at most {measured['prune_nodes_1440_end']} elements while scrolling to the end")
             page.evaluate('scrollTo(0, 0)')
+        else:
+            long_lists(page)
 
         for width in [375, 768, 1440]:
             page.set_viewport_size({'width': width, 'height': 900})

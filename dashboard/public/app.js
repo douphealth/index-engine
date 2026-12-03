@@ -493,8 +493,18 @@ function seg(items, active, onPick, label) {
   return h("div", { class: "seg", role: "group", "aria-label": label || "Show" }, ...items.map(([k, text]) =>
     h("button", { type: "button", "aria-pressed": String(k === active), onclick: () => onPick(k) }, text)));
 }
-/** A list of pages with a Show-more pager: returns the box; draw() paints it from the view state. */
+/** Lists longer than this draw only the rows near the screen (ActionsUI.vlist): a 6,000-row list stays a few hundred
+    elements. Shorter ones keep "Show more". */
+const LONG_LIST = 4 * SHOW_STEP;
+const windowed = (n) => n > LONG_LIST && typeof ActionsUI === "object" && typeof ActionsUI.vlist === "function";
+
+/** A list of pages with a Show-more pager, or windowed when long: returns the box; draw() paints it from the view state. */
 function pagedList(v, key, items, card, empty) {
+  if (windowed(items.length)) {
+    const box = h("div", {});
+    ActionsUI.vlist(box, items, card, { estimate: 150, overscan: 6 });
+    return box;
+  }
   const box = h("div", { class: "stack" });
   const draw = () => {
     const n = Math.min(items.length, v[key] || SHOW_STEP);
@@ -2395,8 +2405,17 @@ function pruneCsv(site, rows) {
   const cols = ["decision", "url", "title", "why", "target", "bucket", "flags", "google_clicks_90d", "google_impr_90d", "bing_clicks", "bing_impr", "words", "age_days", "inbound_links"];
   const esc = (v) => { const t = v === null || v === undefined ? "" : String(v); return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
   const text = [cols.join(","), ...rows.map((r) => cols.map((c) => esc(r[c])).join(","))].join("\n");
-  const a = h("a", { href: URL.createObjectURL(new Blob(["﻿" + text], { type: "text/csv" })), download: `prune-plan-${site}.csv` });
+  saveFile(`prune-plan-${site}.csv`, ["﻿" + text], "text/csv;charset=utf-8");
+}
+
+/** Save text as a file. h() refuses any href but http(s), # and / (crawled data), which dropped these blob: links and
+    made both CSV exports do nothing; the link is made here from local data, so it is set directly. */
+function saveFile(name, parts, type) {
+  const url = URL.createObjectURL(new Blob(parts, { type }));
+  const a = h("a", { download: name });
+  a.href = url;
   document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function viewRecovery(params, arg) {
@@ -2647,8 +2666,17 @@ async function viewPages(params) {
       h("label", { class: "stack small" }, "Note (kept in the dashboard)", note),
       h("div", {}, h("button", { class: "btn", type: "button", onclick: () => save(row, "note", { note: note.value }, "Note saved.") }, "Save note")));
   };
+  // The open row is built once and reused while its row is unchanged, so scrolling it out of a windowed list and back
+  // (or a redraw) keeps its note, focus and panels. A save rebuilds the rows, and with them this card.
+  let openEl = null, openRow = null, vl = null;
   const card = (row) => {
     const open = v.open === row.url;
+    if (open && openEl && openRow === row) return openEl;
+    const el = cardOf(row, open);
+    if (open) { openEl = el; openRow = row; }
+    return el;
+  };
+  const cardOf = (row, open) => {
     const head = h("button", { class: "btn ghost", type: "button", "aria-expanded": String(open), style: { display: "grid", justifyItems: "start", gap: "2px",
       textAlign: "left", whiteSpace: "normal", padding: "0", color: "var(--fg)", fontWeight: "600", width: "100%" },
       onclick: () => { v.open = open ? null : row.url; draw(); } },
@@ -2666,6 +2694,12 @@ async function viewPages(params) {
     const rows = W.select(model.items, options());
     count.textContent = `${fmt(rows.length)} URLs`;
     if (v.open && !rows.some((r) => r.url === v.open)) v.open = null;
+    if (windowed(rows.length)) {
+      if (vl) vl.update(rows);
+      else { listBox.className = ""; vl = ActionsUI.vlist(listBox, rows, card, { estimate: 100, overscan: 8, keyOf: (r) => r.url }); }
+      return;
+    }
+    if (vl) { vl.detach(); vl = null; listBox.className = "stack"; }
     const n = Math.min(rows.length, v.shown || SHOW_STEP);
     fill(listBox, ...(rows.length ? rows.slice(0, n).map(card) : [h("div", { class: "card empty", text: v.loadingAll ? "Loading website tables…"
       : model.coverage.some((x) => !x.loaded && (!v.site || x.site === v.site)) ? "No matching URLs in the loaded tables. Some tables are unavailable, so this is not proof of no issues."
@@ -2697,8 +2731,7 @@ async function viewPages(params) {
     v.site ? null : h("label", { class: "chk small" }, h("input", { type: "checkbox", checked: v.paused, onchange: (e) => { v.paused = e.target.checked; draw(); } }), "Include paused sites"),
     h("label", { class: "chk small" }, h("input", { type: "checkbox", checked: v.ignored, onchange: (e) => { v.ignored = e.target.checked; draw(); } }), "Include ignored"),
     h("button", { class: "btn small", type: "button", onclick: () => {
-      const url = URL.createObjectURL(new Blob(["﻿", W.csv(W.select(model.items, options()))], { type: "text/csv;charset=utf-8" }));
-      const a = h("a", { href: url, download: "pages-evidence.csv" }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+      saveFile("pages-evidence.csv", ["﻿", W.csv(W.select(model.items, options()))], "text/csv;charset=utf-8");
     } }, "Export CSV"));
   draw();
   if (v.site === "") { const seq = S.renderSeq; setTimeout(() => loadEverySite(seq), 0); }
