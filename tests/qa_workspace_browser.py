@@ -257,6 +257,16 @@ def main():
         page.locator('#app article.qcard button[aria-expanded]').first.click()
         page.get_by_label('Note for this URL').fill('Typed, not saved yet')
         page.evaluate("document.querySelector('#app article.qcard[data-vi=\"0\"]').dataset.kept = 'yes'")
+        # WD1: while the note is being typed, a scroll that moves the window keeps the focus in it (so a poll never redraws).
+        last = "[...document.querySelectorAll('#app [data-vi]')].pop().getAttribute('data-vi')"
+        before = page.evaluate(last)
+        page.mouse.move(700, 600)
+        page.mouse.wheel(0, 400)
+        page.wait_for_timeout(250)
+        assert page.evaluate(last) != before, 'the window moved'
+        focused = page.evaluate("document.activeElement && document.activeElement.getAttribute('aria-label')")
+        assert focused == 'Note for this URL', focused
+        checks.append('typing a note, a scroll that moves the windowed list keeps the focus in the note')
         most = page.evaluate("document.getElementsByTagName('*').length")
         for _ in range(60):
             page.evaluate('window.scrollTo(0, document.documentElement.scrollHeight)')

@@ -77,7 +77,15 @@ const ActionsUI = (() => {
           if (!el) { el = renderItem(items[i], i); el.setAttribute("data-vi", String(i)); live.set(i, el); }
           kids.push(el);
         }
-        body.replaceChildren(...kids);
+        // Only what enters or leaves the window is inserted or removed. An item that stays is never taken out of the
+        // page, so it keeps keyboard focus, and maybeRender's "not while typing" guard still sees the note being typed.
+        const keep = new Set(kids);
+        for (const n of [...body.childNodes]) if (!keep.has(n)) body.removeChild(n);
+        let ref = null;
+        for (let k = kids.length - 1; k >= 0; k--) {      // from the end: each new item goes before the one after it
+          if (kids[k].parentNode !== body) body.insertBefore(kids[k], ref);
+          ref = kids[k];
+        }
       }
       if (measure()) o = offsets();
       pads(o);
@@ -176,33 +184,39 @@ const ActionsUI = (() => {
   }
 
   /* ------------------------------------------------------------------ what a control does */
+  // After every write the model is built again (memo = null), whatever the signature says.
   async function actionPost(c, action, days) {
     const body = { key: c.key, site: c.site || null, action, ...(action === "snooze" ? { days } : {}) };
     const r = await api.post("/api/action", body);
     if (r && Array.isArray(r.action_state)) S.st.action_state = r.action_state;
+    memo = null;
     return r;
   }
+  /** One page's mark through /api/url. The server keeps the URL as new URL(url).toString(): its answer's url is the row's key. */
   async function urlPost(c, action) {
     const r = await api.post("/api/url", { url: c.url, site: c.site, action });
     if (r && r.url_state) {
+      const url = r.url_state.url || c.url;
       const list = S.st.url_state || (S.st.url_state = []);
-      const i = list.findIndex((u) => u.url === c.url);
+      const i = list.findIndex((u) => u.url === url);
       if (i >= 0) list[i] = r.url_state; else list.push(r.url_state);
-      if (S.urlState) S.urlState.set(c.url, r.url_state);
+      if (S.urlState) S.urlState.set(url, r.url_state);
     }
+    memo = null;
     return r;
   }
+  /** Dismiss or snooze: the card's key only, through /api/action. It never ignores the page (which would stop its
+      submissions) and never touches a queue row. */
   async function hide(c, x, btn) {
     if (btn) btn.disabled = true;
-    try {
-      if (x.via === "url") await urlPost(c, "ignore"); else await actionPost(c, x.id, x.days || 7);
-    } catch (e) { if (btn) btn.disabled = false; toast(`Not saved: ${e.message}`, 7000); return; }
+    try { await actionPost(c, x.id, x.days || 7); }
+    catch (e) { if (btn) btn.disabled = false; toast(`Not saved: ${e.message}`, 7000); return; }
     const undo = async () => {
-      try { if (x.via === "url") await urlPost(c, "unignore"); else await actionPost(c, "restore"); render(); }
+      try { await actionPost(c, "restore"); render(); }
       catch (e) { toast(`Not saved: ${e.message}`, 7000); }
     };
     const msg = x.id === "snooze" ? `Snoozed for ${x.days || 7} days. It is under “Reverted & closed” until then.`
-      : x.via === "url" ? "Page ignored: it leaves this list and the Pages lists." : "Dismissed. It is under “Reverted & closed”.";
+      : "Dismissed. It is under “Reverted & closed”.";
     if (typeof TodayUI === "object") TodayUI.undoToast(msg, undo, 8000); else toast(msg);
     renderChrome();
     render();
@@ -211,7 +225,7 @@ const ActionsUI = (() => {
     if (btn) btn.disabled = true;
     try { if (x.via === "url") await urlPost(c, "unignore"); else await actionPost(c, "restore"); }
     catch (e) { if (btn) btn.disabled = false; toast(`Not saved: ${e.message}`, 7000); return; }
-    toast("Back in the list.");
+    toast(x.via === "url" ? "The page is no longer ignored: the engine checks and submits it again." : "Back in the list.");
     render();
   }
   function bulkQuestion(c, x) {

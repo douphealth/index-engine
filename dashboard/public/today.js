@@ -514,9 +514,11 @@ const TodayUI = (() => {
     S.view.__today ||= { days: 1, all: false, sitesAll: false, requestsAll: false, activity: {} };
     const v = S.view.__today;
     const hit = v.activity[v.days];
-    const cards = IndexGuide.needsYou(S.summary, S.st, hit ? hit.data : null, now);
+    const all = IndexGuide.needsYou(S.summary, S.st, hit ? hit.data : null, now);
+    v.model = typeof ActionsUI === "object" && typeof ActionModel === "object" && S.summary ? ActionsUI.model(all) : null;
+    // What the owner dismissed or snoozed in Actions (or from a card's Evidence here) leaves Today and its counts too.
+    const cards = v.model ? ActionModel.visibleNeeds(v.model, all) : all;
     const vd = IndexGuide.verdict(S.summary, S.st, now, cards);
-    v.model = typeof ActionsUI === "object" && typeof ActionModel === "object" && S.summary ? ActionsUI.model(cards) : null;
     return h("div", { class: "today" }, todayVerdict(vd, now),
       h("div", { class: "today-col" }, todayNeeds(cards)),
       h("div", { class: "today-col" }, todayDid(), todaySites(cards, now), todayHow()));

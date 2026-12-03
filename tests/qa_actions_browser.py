@@ -53,6 +53,9 @@ def fixtures():
     fresh = {'gsc_at': ago(days=1), 'bing_at': ago(days=1), 'audit_at': ago(days=2), 'inspection_none': 0, 'inspection_over_14d': 3}
     summary_sites = [{'site': s, 'urls': 900, 'counts': {'INDEXED': 400, 'CRAWLED_NOT_INDEXED': 300, 'UNKNOWN_TO_GOOGLE': 200}, 'conflicts': 0,
                       'gsc_property': f'sc-domain:{s}', 'bing_site': f'https://{s}/', 'freshness': fresh, 'setup': [], 'table_at': ago(minutes=10)} for s in sites]
+    # One setup gap, so Today has a card that can be dismissed (the Setup card).
+    summary_sites[1]['setup'] = [{'kind': 'wp_login', 'status': 'missing', 'detail': 'No WordPress login on the PC for this site',
+                                  'fix': 'Create an Application Password for the engine'}]
     summary_sites[0]['opportunities'] = {'close_to_top': 4, 'low_ctr': 2, 'long_tail': 3, 'gain': 120, 'engine_gap': 0,
                                          'top': [{'kind': 'close_to_top', 'src': 'google', 'url': 'https://alpha.example/guide/', 'query': 'synthetic query',
                                                   'pos': 7.2, 'impr': 640, 'gain': 60}]}
@@ -247,7 +250,8 @@ def main():
         page.goto(ORIGIN + '/#/')
         expect(page.locator('.verdict-text')).to_be_visible()
         need_text = page.locator('.verdict-text').inner_text()
-        verdict = page.evaluate("IndexGuide.verdict(S.summary, S.st, Date.now(), IndexGuide.needsYou(S.summary, S.st, null, Date.now())).text")
+        verdict = page.evaluate("""IndexGuide.verdict(S.summary, S.st, Date.now(),
+            ActionModel.visibleNeeds(ActionsUI.model(), IndexGuide.needsYou(S.summary, S.st, null, Date.now()))).text""")
         assert need_text == verdict, (need_text, verdict)
         checks.append(f"Today's verdict equals IndexGuide.verdict ({need_text!r})")
         page.wait_for_load_state('networkidle')
@@ -306,9 +310,60 @@ def main():
             expect(page.locator('#app article.ac-card[data-key="opps:alpha.example"]')).to_have_count(1)
             checks.append('Dismiss posts /api/action, hides the card; Restore brings it back')
 
+            # GR4: a decision about one page is dismissed by its key; the page itself is never ignored (no /api/url write).
+            page.goto(ORIGIN + '/#/actions?kind=indexation')
+            key = 'diagnose:alpha.example:item-0'
+            card = page.locator(f'#app article.ac-card[data-key="{key}"]')
+            expect(card).to_be_visible()
+            assert card.get_by_role('button', name='Ignore this page').count() == 0
+            card.get_by_role('button', name='Dismiss', exact=True).click()
+            expect(page.locator(f'#app article.ac-card[data-key="{key}"]')).to_have_count(0)
+            assert posts[-1] == ('/api/action', {'key': key, 'site': 'alpha.example', 'action': 'dismiss'}), posts[-1]
+            assert not any(p == '/api/url' for p, _ in posts), posts
+            owner['action_state'] = []
+            checks.append('a decision about one page is dismissed by its key through /api/action; no /api/url write')
+
+            # WD2: the Setup card dismissed in Actions leaves Today, and Today's verdict and badge count one less.
+            def today_counts():
+                page.goto(ORIGIN + '/#/')
+                expect(page.locator('.verdict-text')).to_be_visible()
+                page.evaluate('async () => { S.view.__today.all = true; await render(); }')
+                return (page.locator('.verdict-text').inner_text(), page.locator('#b-today').inner_text(),
+                        page.locator('#app article[data-key="setup"]').count())
+            before = today_counts()
+            assert before[2] == 1, before
+            page.goto(ORIGIN + '/#/actions?kind=setup')
+            page.locator('#app article.ac-card[data-key="setup"]').get_by_role('button', name='Dismiss', exact=True).click()
+            expect(page.locator('#app article.ac-card[data-key="setup"]')).to_have_count(0)
+            assert posts[-1] == ('/api/action', {'key': 'setup', 'site': None, 'action': 'dismiss'}), posts[-1]
+            after = today_counts()
+            n = int(before[1])
+            assert after == (f'{n - 1} things need you.', str(n - 1), 0) and before[0] == f'{n} things need you.', (before, after)
+            owner['action_state'] = []
+            checks.append(f'a card dismissed in Actions leaves Today: {before[0]!r} -> {after[0]!r}, the badge too')
+
             # The prune queue (ops.js) with 800 rows: bounded while scrolled to the end.
             page.goto(ORIGIN + '/#/prune')
             expect(page.locator('#app article.qcard').first).to_be_visible()
+            # WD1: a focused button in a card that stays on screen keeps the focus when the windowed list moves.
+            page.mouse.move(700, 450)
+            page.mouse.wheel(0, 1500)
+            page.wait_for_timeout(250)
+            start = page.evaluate("""() => {
+                const cards = [...document.querySelectorAll('#app [data-vi]')];
+                const mid = cards.find((c) => c.getBoundingClientRect().top > innerHeight * 0.5) || cards[Math.floor(cards.length / 2)];
+                mid.querySelector('button').focus();
+                return [mid.getAttribute('data-vi'), cards[0].getAttribute('data-vi'), cards[cards.length - 1].getAttribute('data-vi')];
+            }""")
+            page.mouse.wheel(0, 300)
+            page.wait_for_timeout(250)
+            end = page.evaluate("""() => { const cards = [...document.querySelectorAll('#app [data-vi]')], a = document.activeElement;
+                return [a && a.closest('[data-vi]') ? a.closest('[data-vi]').getAttribute('data-vi') : (a ? a.tagName : null),
+                        cards[0].getAttribute('data-vi'), cards[cards.length - 1].getAttribute('data-vi')]; }""")
+            assert end[1:] != start[1:], ('the window did not move', start, end)
+            assert end[0] == start[0], ('focus lost', start, end)
+            checks.append(f'#/prune: card {start[0]} keeps the focus while the window moves from {start[1]}-{start[2]} to {end[1]}-{end[2]}')
+            page.evaluate('scrollTo(0, 0)')
             measured['prune_nodes_1440_end'] = scroll_to_end(page)
             assert measured['prune_nodes_1440_end'] <= MAX_APP_NODES, measured
             checks.append(f"#/prune with {len(owner['prunes'])} rows: at most {measured['prune_nodes_1440_end']} elements while scrolling to the end")

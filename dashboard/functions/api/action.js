@@ -27,7 +27,8 @@ export const onRequestPost = handle(async ({ request, env }) => {
   } else {
     throw new HttpError(400, "unknown action");
   }
+  // The same rows as /api/state: the newest first, so past 2000 a fresh dismissal is never the one left out.
   const [, active] = await env.DB.batch([write,
-    env.DB.prepare("SELECT key, site, status, until, updated_at FROM action_state WHERE status = 'dismissed' OR until > ? LIMIT 2000").bind(t)]);
+    env.DB.prepare("SELECT key, site, status, until, updated_at FROM action_state WHERE status = 'dismissed' OR until > ? ORDER BY updated_at DESC LIMIT 2000").bind(t)]);
   return json({ ok: true, action_state: active.results });
 });

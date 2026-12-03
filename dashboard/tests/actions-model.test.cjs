@@ -110,6 +110,16 @@ test("money: 'Revenue unknown' without the owner's revenue; shown only from a ra
   assert.equal(m.byKey.get("opps:signalroom.store").money, null);
 });
 
+test("GR7: moneyText shows the cents below 10, so a known small amount never reads as 0", () => {
+  const m = (value, low, high, currency = "EUR") => M.moneyText({ value, low, high, currency, basis: "b" });
+  assert.equal(m(0.3, 0.1, 0.45), "About €0.10-€0.45 / 4 wks · b");
+  assert.equal(m(4.5, null, null, "USD"), "About $4.50 / 4 wks · b");
+  assert.equal(m(9.99, null, null), "About €9.99 / 4 wks · b");
+  assert.equal(m(12.4, null, null), "About €12 / 4 wks · b");
+  assert.equal(m(9, 3.2, 14.6), "About €3-€15 / 4 wks · b", "a range whose top is 10 or more: whole amounts at both ends");
+  assert.match(m(0.3, null, null, "ZZZ"), /^About ZZZ\s0\.30 \/ 4 wks · b$/, "a currency without a symbol keeps its cents too");
+});
+
 test("lifecycle and verification: a PASS before the change stays applied, after it is verified; undone is reverted", () => {
   const applied = "2026-11-20T10:00:00Z";
   const row = { status: "applied", applied_at: applied };
@@ -127,6 +137,45 @@ test("lifecycle and verification: a PASS before the change stays applied, after 
   const req = M.verificationOf("request", { applied_at: applied }, { google: null, live: null }, NOW30);
   assert.match(req.label, /^Submitted/);
   assert.doesNotMatch(req.label, /indexed/i, "'submitted' is never shown as indexed");
+});
+
+test("GR6: a prune reads 'Still in Google' only when Google still indexes it; a redirect prune is verified by its redirect", () => {
+  const applied = "2026-11-20T10:00:00Z", later_ = "2026-11-25T10:00:00Z";
+  const noindex = { status: "applied", applied_at: applied, action: "noindex" }, redirect = { status: "applied", applied_at: applied, action: "redirect" };
+  const ver = (google) => ({ live: 1, google, inspected_at: later_ });
+  const label = (row, google) => M.verificationOf("prune", row, ver(google), NOW30).label;
+  // The states engine/actioncards.py gives: indexed, noindex, unknown, discovered, crawled, other (redirect, 404, ...), or none.
+  for (const g of ["crawled", "discovered", "unknown", "other", null]) {
+    assert.doesNotMatch(label(noindex, g), /Still in Google/, `noindex prune, ${g}`);
+    assert.match(label(noindex, g), /Google has not shown the noindex yet$/, `noindex prune, ${g}`);
+    assert.equal(M.lifecycle("prune", noindex, ver(g)), "applied", `noindex prune, ${g}: not verified`);
+  }
+  assert.match(label(noindex, "crawled"), /^Rule served on the live page · Not indexed in a later inspection; /);
+  assert.match(label(noindex, null), / · Inspected again; /, "no state is not called 'not indexed'");
+  assert.match(label(noindex, "indexed"), /Still in Google at a later inspection$/);
+  assert.match(label(noindex, "noindex"), /Out of Google in a later inspection; causation unproven$/);
+  assert.equal(M.lifecycle("prune", noindex, ver("noindex")), "verified");
+  // A redirect prune: Google files "Page with redirect" under 'other'; that verifies it, and a noindex state does not.
+  assert.equal(M.lifecycle("prune", redirect, ver("other")), "verified");
+  assert.match(label(redirect, "other"), /Out of Google in a later inspection; causation unproven$/);
+  for (const g of ["crawled", "discovered", "unknown", "noindex"]) {
+    assert.match(label(redirect, g), /Google has not shown the redirect yet$/, `redirect prune, ${g}`);
+    assert.equal(M.lifecycle("prune", redirect, ver(g)), "applied");
+  }
+  assert.match(label(redirect, "indexed"), /Still in Google at a later inspection$/);
+  // A group: one line per outcome, 'still in Google' only for the indexed one.
+  const rows = [noindex, noindex, noindex, redirect], vers = [ver("noindex"), ver("indexed"), ver("crawled"), ver("discovered")];
+  assert.equal(M.groupVerification("prune", rows, vers, NOW30).label,
+    "4 of 4 served on the live page · 1 out of Google in a later inspection (causation unproven) · 1 still in Google at a later inspection · " +
+    "2 where Google has not shown the rule yet");
+  // Links and cleanups keep their labels.
+  assert.match(M.verificationOf("link", { status: "applied", applied_at: applied }, ver("crawled"), NOW30).label, /Not indexed in a later inspection$/);
+  // In the queue: a redirect prune inspected as 'other' after it was applied is under Verified.
+  const { summary, state } = world();
+  state.prunes = [{ id: "r1", site: "frenchyfab.com", status: "applied", action: "redirect", target: "https://frenchyfab.com/b/", url: "https://frenchyfab.com/r1/",
+    applied_at: applied, updated_at: applied }];
+  summary.verification = { at: iso(NOW30 - H), cols: VER_COLS, rows: [["prune", "r1", "frenchyfab.com", "https://frenchyfab.com/r1/", applied, "applied", 1, later_, "other"]] };
+  assert.equal(M.build(summary, state, NOW30).byKey.get("prune:frenchyfab.com:verified").segment, "verified");
 });
 
 test("verification rows group applied, verified and requested work by site, with honest labels", () => {
@@ -244,11 +293,46 @@ test("dismiss and snooze: hidden under 'Reverted & closed' until 'until' passes;
   assert.ok(!urgent.controls.some((x) => ["dismiss", "snooze"].includes(x.id)), "urgent cards offer no dismiss");
   const open = m.byKey.get("opps:signalroom.store").controls.map((x) => x.id);
   assert.ok(open.includes("dismiss") && open.includes("snooze") && open.includes("evidence"));
-  // A decision about one page is dismissed by ignoring the page (/api/url), and that hides it.
+  // GR4: a decision about one page is dismissed by its key (/api/action), never by ignoring the page.
   const page = m.byKey.get("diagnose:frenchyfab.com:thin-page");
-  assert.equal(page.controls.find((x) => x.id === "dismiss").via, "url");
+  assert.deepEqual(page.controls.filter((x) => ["dismiss", "snooze"].includes(x.id)).map((x) => [x.id, x.label, x.via]),
+    [["snooze", "Snooze 7 days", "action"], ["dismiss", "Dismiss", "action"]]);
+  assert.ok(m.cards.every((c) => c.dismiss === null || c.dismiss === "action"), "no card is dismissed through the page");
+  // A page the owner ignored in Pages still hides its decision, and says that bringing it back un-ignores the page.
   state.url_state = [{ url: page.url, site: "frenchyfab.com", ignored: 1 }];
-  assert.equal(M.build(summary, state, NOW30).byKey.get(page.key).hidden.via, "url");
+  const ignored = M.build(summary, state, NOW30).byKey.get(page.key);
+  assert.equal(ignored.hidden.via, "url");
+  assert.deepEqual(ignored.controls.filter((x) => x.id === "restore").map((x) => [x.label, x.via]), [["Stop ignoring the page", "url"]]);
+});
+
+test("WD4: a dismissed or snoozed action_state row never hides an approval-queue card", () => {
+  const { summary, state } = world();
+  // The review's example: an engine decision whose id equals a group key (producer 'link', id 'link:<site>:auto').
+  const keys = ["prune:frenchyfab.com", "cleanup:mysticaldigits.com", "link:frenchyfab.com:auto", "link:frenchyfab.com:applied"];
+  const before = M.build(summary, state, NOW30);
+  const segments = keys.map((k) => before.byKey.get(k).segment);
+  assert.deepEqual(segments, ["proposed", "proposed", "approved", "applied"]);
+  state.action_state = keys.map((key, i) => ({ key, site: key.split(":")[1], status: i % 2 ? "snoozed" : "dismissed",
+    until: i % 2 ? iso(NOW30 + 3 * DAY) : null, updated_at: iso(NOW30 - H) }));
+  const m = M.build(summary, state, NOW30);
+  for (const [i, k] of keys.entries()) {
+    const c = m.byKey.get(k);
+    assert.deepEqual([c.segment, c.hidden], [segments[i], null], k);
+    assert.ok(!c.controls.some((x) => x.id === "restore"), `${k}: nothing to restore`);
+  }
+});
+
+test("WD3: a page ignored under the URL /api/url stores hides its decision, however the decision writes that URL", () => {
+  const { summary, state } = world();
+  const raws = ["https://frenchyfab.com/café/", "https://FrenchyFab.com/upper/", "https://frenchyfab.com/a b/", "https://frenchyfab.com/plain/"];
+  summary.decisions = raws.map((url, i) => decision("aeo", "frenchyfab.com", `p${i}`, { kind: "aeo", url }));
+  assert.equal(M.cleanDecisions(summary).length, raws.length, "every URL keeps the contract");
+  state.url_state = raws.map((url) => ({ url: new URL(url).toString(), site: "frenchyfab.com", ignored: 1 }));   // as the server keeps it
+  const m = M.build(summary, state, NOW30);
+  for (const [i, url] of raws.entries()) {
+    const c = m.byKey.get(`aeo:frenchyfab.com:p${i}`);
+    assert.deepEqual([c.segment, c.hidden && c.hidden.via], ["closed", "url"], url);
+  }
 });
 
 test("windowRange: the drawn slice covers the viewport plus the overscan, at both ends", () => {

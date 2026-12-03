@@ -29,6 +29,8 @@
   const httpsOn = (url, site) => {
     try { const u = new URL(url); return u.protocol === "https:" && bare(u.hostname) === bare(site); } catch { return false; }
   };
+  /** A URL as /api/url stores it (new URL(u).toString()), so a decision's URL and an ignored page compare alike. */
+  const normUrl = (u) => { try { return new URL(String(u)).href; } catch { return String(u || ""); } };
 
   /* ---------------------------------------------------------------- freshness */
   // Days: [fresh up to, aging up to]; older is stale. Inspections and audits are re-run every two weeks (REQUEUE_DAYS),
@@ -171,10 +173,14 @@
   }
   function moneyText(m) {
     if (!m) return "Revenue unknown";
+    const both = isNum(m.low) && isNum(m.high);
+    // Cents below 10 (for a range, when its top is below 10, so both ends read alike), as value-ui.js money() shows
+    // them: a known 0.30 is never "€0".
+    const d = Math.abs(Number(both ? m.high : m.value)) < 10 ? 2 : 0;
     let f;
-    try { f = new Intl.NumberFormat("en-US", { style: "currency", currency: m.currency, maximumFractionDigits: 0 }); }
-    catch { f = { format: (x) => `${m.currency} ${fmt(Math.round(x))}` }; }
-    const range = isNum(m.low) && isNum(m.high) ? `${f.format(m.low)}-${f.format(m.high)}` : f.format(m.value);
+    try { f = new Intl.NumberFormat("en-US", { style: "currency", currency: m.currency, minimumFractionDigits: d, maximumFractionDigits: d }); }
+    catch { f = { format: (x) => `${m.currency} ${d ? Number(x).toFixed(d) : fmt(Math.round(x))}` }; }
+    const range = both ? `${f.format(m.low)}-${f.format(m.high)}` : f.format(m.value);
     return `About ${range} / 4 wks · ${m.basis}`;
   }
 
@@ -201,12 +207,15 @@
   }
 
   /* ---------------------------------------------------------------- lifecycle and verification */
+  /** Google's state (engine/actioncards.py _GOOGLE) that a later inspection shows once the change did its job: a link or
+      a cleanup 'indexed'; a noindex prune 'noindex'; a redirect prune 'other', where Google's "Page with redirect" lands. */
+  const wantOf = (kind, row) => (kind !== "prune" ? "indexed" : (row || {}).action === "redirect" ? "other" : "noindex");
   /** proposed | approved | applied | verified | reverted | failed | dismissed, from a queue row and its verification
-      row. 'verified' needs a Google inspection after the change that found it indexed (a prune: noindex). */
+      row. 'verified' needs a Google inspection after the change that found the state wantOf names. */
   function lifecycle(kind, row, ver) {
     switch ((row || {}).status) {
       case "approved": case "undo": return "approved";
-      case "applied": return ver && ver.google === (kind === "prune" ? "noindex" : "indexed") && later(ver.inspected_at, row.applied_at || ver.applied_at)
+      case "applied": return ver && ver.google === wantOf(kind, row) && later(ver.inspected_at, row.applied_at || ver.applied_at)
         ? "verified" : "applied";
       case "undone": return "reverted";
       case "rejected": return "dismissed";
@@ -215,37 +224,46 @@
     }
   }
   const GOOGLE_LABEL = { indexed: "Indexed in a later inspection; causation unproven", not_indexed: "Not indexed in a later inspection",
-    noindex: "Out of Google in a later inspection; causation unproven", not_noindex: "Still in Google at a later inspection",
+    out: "Out of Google in a later inspection; causation unproven", still_indexed: "Still in Google at a later inspection",
     awaiting: "Awaiting a later Google inspection", overdue: `No Google inspection in the ${VERIFY_DAYS} days since` };
-  /** {live: true|false|null, google: indexed|not_indexed|noindex|not_noindex|awaiting|overdue|null, at, label}. A request
-      (or an IndexNow submission) is only ever 'submitted'. */
+  /** A prune that a later inspection finds neither indexed nor in the state it aims at (crawled, discovered, unknown, or
+      no state at all): out of the index or not known, but not yet shown as the noindex or redirect. Never "still in Google". */
+  const notShownLabel = (row, google) => `${google ? "Not indexed in a later inspection" : "Inspected again"}; Google has not shown the ${
+    (row || {}).action === "redirect" ? "redirect" : "noindex"} yet`;
+  /** {live: true|false|null, google: indexed|not_indexed (links, cleanups) | out|still_indexed|not_shown (prunes) |
+      awaiting|overdue|null, at, label}. A request (or an IndexNow submission) is only ever 'submitted'. */
   function verificationOf(kind, row, ver, now) {
     row = row || {};
     const applied = row.applied_at || (ver && ver.applied_at) || null;
     const live = !ver || ver.live === null || ver.live === undefined ? null : ver.live === 1 || ver.live === true;
-    const want = kind === "prune" ? "noindex" : "indexed";
+    const want = wantOf(kind, row);
     let google = null, at = null;
-    if (ver && later(ver.inspected_at, applied)) { google = ver.google === want ? want : `not_${want}`; at = ver.inspected_at; }
-    else if (Number.isFinite(toMs(applied))) google = (now - toMs(applied)) / DAY < VERIFY_DAYS ? "awaiting" : "overdue";
+    if (ver && later(ver.inspected_at, applied)) {
+      at = ver.inspected_at;
+      if (kind !== "prune") google = ver.google === want ? want : `not_${want}`;
+      else google = ver.google === want ? "out" : ver.google === "indexed" ? "still_indexed" : "not_shown";
+    } else if (Number.isFinite(toMs(applied))) google = (now - toMs(applied)) / DAY < VERIFY_DAYS ? "awaiting" : "overdue";
     const parts = [];
     if (kind === "request") parts.push("Submitted");
     else if (live === true) parts.push(kind === "prune" ? "Rule served on the live page" : "Live on the page");
     else if (live === false) parts.push(kind === "prune" ? "Rule not seen on the live page" : "Not seen on the live page");
-    if (google) parts.push(GOOGLE_LABEL[google]);
+    if (google) parts.push(google === "not_shown" ? notShownLabel(row, ver.google) : GOOGLE_LABEL[google]);
     return { live, google, at, label: parts.join(" · ") || "Not checked yet" };
   }
   /** One line for a group of changes: "12 of 14 live · 3 indexed in a later inspection (causation unproven) · 9 awaiting". */
   function groupVerification(kind, rows, vers, now) {
     const v = rows.map((r, i) => verificationOf(kind, r, vers[i], now));
     const n = v.length, c = (f) => v.filter(f).length;
-    const want = kind === "prune" ? "noindex" : "indexed";
+    const prune = kind === "prune";
     const parts = [];
     if (kind === "request") parts.push(`${plural(n, "page")} submitted`);
-    else if (v.some((x) => x.live !== null)) parts.push(`${fmt(c((x) => x.live === true))} of ${fmt(n)} ${kind === "prune" ? "served on the live page" : "live"}`);
-    const ok = c((x) => x.google === want);
-    if (ok) parts.push(`${fmt(ok)} ${kind === "prune" ? "out of Google" : "indexed"} in a later inspection (causation unproven)`);
-    const not = c((x) => x.google === `not_${want}`);
-    if (not) parts.push(`${fmt(not)} ${kind === "prune" ? "still in Google" : "not indexed"} at a later inspection`);
+    else if (v.some((x) => x.live !== null)) parts.push(`${fmt(c((x) => x.live === true))} of ${fmt(n)} ${prune ? "served on the live page" : "live"}`);
+    const ok = c((x) => x.google === (prune ? "out" : "indexed"));
+    if (ok) parts.push(`${fmt(ok)} ${prune ? "out of Google" : "indexed"} in a later inspection (causation unproven)`);
+    const not = c((x) => x.google === (prune ? "still_indexed" : "not_indexed"));
+    if (not) parts.push(`${fmt(not)} ${prune ? "still in Google" : "not indexed"} at a later inspection`);
+    const pending = prune ? c((x) => x.google === "not_shown") : 0;
+    if (pending) parts.push(`${fmt(pending)} where Google has not shown the rule yet`);
     if (c((x) => x.google === "awaiting")) parts.push(`${fmt(c((x) => x.google === "awaiting"))} awaiting a later Google inspection`);
     if (c((x) => x.google === "overdue")) parts.push(`${fmt(c((x) => x.google === "overdue"))} with no inspection in ${VERIFY_DAYS} days`);
     const ats = v.map((x) => x.at).filter(Boolean).sort();
@@ -305,11 +323,12 @@
     }
     if (card.href && !(card.cta && card.cta.href === card.href)) out.push({ id: "open", label: card.queue ? "Open the queue" : "Open", href: card.href });
     out.push({ id: "evidence", label: "Evidence" });
-    if (card.hidden) out.push({ id: "restore", label: "Restore", via: card.hidden.via });
+    // Dismiss and snooze act on the card's own key only (/api/action): never on the page (its submissions) or a queue.
+    // A card hidden because its page was ignored in Pages says so: bringing it back un-ignores that page.
+    if (card.hidden) out.push({ id: "restore", label: card.hidden.via === "url" ? "Stop ignoring the page" : "Restore", via: card.hidden.via });
     else if (card.dismiss) {
-      // A snooze always goes through /api/action; dismissing one page marks it ignored (/api/url), like the Pages view.
       out.push({ id: "snooze", label: "Snooze 7 days", via: "action", days: 7 });
-      out.push({ id: "dismiss", label: card.dismiss === "url" ? "Ignore this page" : "Dismiss", via: card.dismiss });
+      out.push({ id: "dismiss", label: "Dismiss", via: "action" });
     }
     return out;
   }
@@ -405,7 +424,7 @@
       ver.set(o.kind === "request" ? `request:${o.url}` : `${o.kind}:${o.id}`, o);
     }
     const actionState = new Map(array(state.action_state).filter((a) => a && typeof a.key === "string").map((a) => [a.key, a]));
-    const ignored = new Set(array(state.url_state).filter((u) => u && Number(u.ignored) === 1).map((u) => u.url));
+    const ignored = new Set(array(state.url_state).filter((u) => u && Number(u.ignored) === 1).map((u) => normUrl(u.url)));
     return { summary, state, now, sites, site: (s) => bySite.get(s) || null, disabled, strict, autonomous,
       cleanAuto: (s) => autonomous && !strict(s), linkAuto: (s) => linkAutopilot && !strict(s),
       modelConf: modelGood ? "medium" : "low", modelQuality: model.quality || "unknown", holdoutOk, ranked, ver, actionState, ignored,
@@ -463,14 +482,15 @@
     card.freshness = worstFreshness(card.evidence, ctx.now);
     card.gate = gate(card, ctx);
     card.money = card.money && revenueOk(ctx, card.site) ? card.money : null;
-    // An urgent card is never hidden: a snooze or dismissal waits until it is no longer urgent.
-    const st = card.tier === 0 ? null : ctx.actionState.get(card.key);
+    // An urgent card is never hidden: a snooze or dismissal waits until it is no longer urgent. An approval-queue card is
+    // never hidden either: its rows are decided only through the queue's own buttons, whatever action_state holds.
+    const st = card.tier === 0 || card.queue ? null : ctx.actionState.get(card.key);
     card.hidden = null;
-    if (card.tier > 0 && !card.queue && card.url && ctx.ignored.has(card.url)) card.hidden = { status: "dismissed", via: "url", at: null, until: null };
+    if (card.tier > 0 && !card.queue && card.url && ctx.ignored.has(normUrl(card.url))) card.hidden = { status: "dismissed", via: "url", at: null, until: null };
     else if (st && st.status === "dismissed") card.hidden = { status: "dismissed", via: "action", at: st.updated_at || null, until: null };
     else if (st && st.status === "snoozed" && toMs(st.until) > ctx.now) card.hidden = { status: "snoozed", via: "action", at: st.updated_at || null, until: st.until };
     card.dismiss = !card.queue && card.tier > 0 && KEY_RE.test(card.key) && (card.source === "decision" || DISMISSABLE.has(card.kind))
-      ? (card.url ? "url" : "action") : null;
+      ? "action" : null;
     card.segment = card.hidden ? "closed" : card.auto && card.status === "proposed" ? "approved" : SEGMENT[card.status] || "proposed";
     card.controls = controls(card);
     return card;
@@ -680,6 +700,15 @@
     if (!model || !need) return null;
     return model.byKey.get(need.key) || model.cards.find((c) => c.aliases.includes(need.key)) || null;
   }
+  /** Today's cards without the ones the owner dismissed or snoozed (their card here is hidden), so Today, its badge and
+      #/actions agree. An urgent card always stays: finish() never hides tier 0, and a 'bad' one is kept whatever it maps to. */
+  function visibleNeeds(model, needs) {
+    return array(needs).filter((n) => {
+      if (!n || n.severity === "bad") return true;
+      const c = cardFor(model, n);
+      return !(c && c.hidden);
+    });
+  }
   /** The ids an 'Approve all' over these cards may send: waiting queue rows of one kind that may go in bulk. */
   function bulkIds(cards, kind) {
     return array(cards).filter((c) => c.queue && c.queue.kind === kind && c.queue.status === "proposed" && c.gate.inBulk && !c.gate.auto)
@@ -711,7 +740,7 @@
   const api = Object.freeze({
     BULK_LIMIT, VERIFY_DAYS, FRESH, STATUSES, FAMILY_LABEL, LIFECYCLE_LABEL, SOURCE_LABEL, SOURCE_NAME, UNIT_ORDER, KEY_RE,
     freshness, worstFreshness, freshText, agoText, impactOf, impactText, moneyText, effortOf, effortText, riskOf, lifecycle, verificationOf,
-    groupVerification, gate, controls, rankedMoney, rowButtons, cleanDecision, cleanDecisions, context, build, cardFor, bulkIds, offsetsOf, windowRange,
+    groupVerification, gate, controls, rankedMoney, rowButtons, cleanDecision, cleanDecisions, context, build, cardFor, visibleNeeds, bulkIds, offsetsOf, windowRange,
   });
   root.ActionModel = api;
   if (typeof module !== "undefined" && module.exports) module.exports = api;

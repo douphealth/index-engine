@@ -268,7 +268,9 @@ function signature() {
     .map(([k, v]) => `${k}=${v && v.updated_at}`).sort().join(";");
   return JSON.stringify([ids(st.links, (l) => `${l.id}${l.status}${(l.result || "").length}`), ids(st.prunes, (p) => `${p.id}${p.status}`),
     ids(st.cleanups, (c) => `${c.id}${c.status}`), ids(st.commands, (c) => `${c.id}${c.status}`), ids((st.runs || []).slice(0, 5), (r) => `${r.id}${r.status}`),
-    ids(st.alerts, (a) => `${a.id}${a.acked}${a.resolved_at ? 1 : 0}`), ids(st.fixes, (f) => `${f.id}${f.status}`), (st.url_state || []).length,
+    ids(st.alerts, (a) => `${a.id}${a.acked}${a.resolved_at ? 1 : 0}`), ids(st.fixes, (f) => `${f.id}${f.status}`),
+    // Each page's own marks, not only how many rows there are: an ignore or a request mark replaces its row in place.
+    ids(st.url_state, (u) => `${u.url}|${Number(u.ignored) === 1 ? 1 : 0}|${u.requested_at || ""}|${u.updated_at || ""}`),
     settings, S.summary && S.summary.generated_at, ids(st.action_state, (a) => `${a.key}=${a.status}@${a.until || ""}`),
     S.summary && S.summary.verification && S.summary.verification.at]);
 }
@@ -418,10 +420,16 @@ function bucketBar(counts, onPick, active) {
 /* ------------------------------------------------------------------ chrome */
 /** The status chip, the badges and the side menu's status line, all from IndexGuide. Runs after every poll (every
     minute, whether or not the dashboard answered), so "4 min ago" stays true. */
+/** Today's cards (IndexGuide.needsYou) without those dismissed or snoozed in Actions; an urgent one always stays. Today,
+    its badge and the header chip count this same list. */
+function visibleNeeds(cards) {
+  if (!S.summary || typeof ActionsUI !== "object" || typeof ActionModel !== "object" || typeof ActionModel.visibleNeeds !== "function") return cards;
+  return ActionModel.visibleNeeds(ActionsUI.model(), cards);
+}
 function renderChrome() {
   if (!S.st) return;
   const now = Date.now();
-  const cards = IndexGuide.needsYou(S.summary, S.st, null, now);
+  const cards = visibleNeeds(IndexGuide.needsYou(S.summary, S.st, null, now));
   const vd = IndexGuide.verdict(S.summary, S.st, now, cards);
   const b = IndexGuide.badges(S.summary, S.st, now, cards);
   const c = (S.status && S.status.counts) || null;
@@ -2311,13 +2319,18 @@ function viewConnections() {
   const sourceCards = Object.entries(r.sources || {}).map(([name, info]) => h("article", { class: "qcard" },
     h("div", { class: "qcard-head" }, h("span", { text: NAME[name] || name.replace(/_/g, " ") }), status(info.status)),
     info.detail ? h("div", { class: "qcard-why", text: info.detail }) : null, howto(info.status, info.fix)));
-  const COLS = [["google", "Google"], ["bing", "Bing"], ["indexnow", "IndexNow"], ["wordpress", "WordPress"], ["cf_analytics", "Cloudflare analytics"], ["cf_dns", "Cloudflare DNS"]];
+  // ga4: engine/doctor.py's Google Analytics column (what the last full run found: ok, no_property, ambiguous, no_access,
+  // api_disabled, error, or unverified before the first look).
+  const COLS = [["google", "Google"], ["bing", "Bing"], ["indexnow", "IndexNow"], ["wordpress", "WordPress"], ["cf_analytics", "Cloudflare analytics"],
+    ["cf_dns", "Cloudflare DNS"], ["ga4", "Google Analytics"]];
+  const WORD = { no_property: "none found", ambiguous: "more than one property", no_access: "no access", api_disabled: "switched off" };
+  const word = (v) => WORD[v] || String(v || "unverified").replace(/_/g, " ");
   const cols = COLS.filter(([k]) => (r.sites || []).some((s) => s[k] !== undefined));
   const siteCard = (s) => {
     const bad = cols.filter(([k]) => tone(s[k] || "unverified") !== "s-ok");
     return h("article", { class: `qcard ${bad.some(([k]) => tone(s[k]) === "s-bad") ? "s-warn" : ""}` },
       h("div", { class: "qcard-head" }, h("span", { text: s.site }), bad.length ? null : h("span", { class: "chip s-ok", text: "all working" })),
-      h("div", { class: "row small", style: { gap: "4px 6px" } }, ...cols.map(([k, label]) => h("span", { class: `chip ${tone(s[k] || "unverified")}`, text: `${label}: ${String(s[k] || "unverified").replace(/_/g, " ")}` }))),
+      h("div", { class: "row small", style: { gap: "4px 6px" } }, ...cols.map(([k, label]) => h("span", { class: `chip ${tone(s[k] || "unverified")}`, text: `${label}: ${word(s[k])}` }))),
       ...bad.map(([k, label]) => h("div", { class: "small" }, h("b", { text: `${label}: ` }),
         ((s.detail || {})[k] ? `${s.detail[k]}. ` : ""), (s.fix || {})[k] ? `Fix: ${s.fix[k]}` : STATUS_HOWTO[s[k] || "unverified"] || "")));
   };
@@ -2410,7 +2423,15 @@ function visLine(e, name) {
 }
 function pruneCsv(site, rows) {
   const cols = ["decision", "url", "title", "why", "target", "bucket", "flags", "google_clicks_90d", "google_impr_90d", "bing_clicks", "bing_impr", "words", "age_days", "inbound_links"];
-  const esc = (v) => { const t = v === null || v === undefined ? "" : String(v); return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
+  // The Pages CSV's cell rule (IndexWorkspace.csv): crawled text that starts like a formula (=, +, -, @, or a tab or CR
+  // first) gets a leading ' so a spreadsheet shows it as text; quotes, commas and line breaks (CR too) are quoted. Numbers
+  // stay numbers.
+  const esc = (v) => {
+    if (typeof v === "number") return Number.isFinite(v) ? String(v) : "";
+    let t = v === null || v === undefined ? "" : String(v);
+    if (/^\s*[=+@-]/.test(t) || /^[\t\r\n]/.test(t)) t = `'${t}`;
+    return /[",\r\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
+  };
   const text = [cols.join(","), ...rows.map((r) => cols.map((c) => esc(r[c])).join(","))].join("\n");
   saveFile(`prune-plan-${site}.csv`, ["﻿" + text], "text/csv;charset=utf-8");
 }

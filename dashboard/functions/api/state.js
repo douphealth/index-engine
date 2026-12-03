@@ -56,7 +56,8 @@ export const onRequestGet = handle(async ({ request, env }) => {
     // Prune queue: in flight first, then open (sites in order), then the newest history.
     env.DB.prepare(`SELECT * FROM prune_proposals ORDER BY CASE status WHEN 'approved' THEN 0 WHEN 'undo' THEN 0 WHEN 'failed' THEN 1
                     WHEN 'undo_failed' THEN 1 WHEN 'proposed' THEN 2 ELSE 3 END, site, updated_at DESC LIMIT 3000`),
-    env.DB.prepare("SELECT key, site, status, until, updated_at FROM action_state WHERE status='dismissed' OR until > ? LIMIT 2000").bind(ago(0)),
+    // Dismissed rows are never pruned: past 2000 the newest are the ones kept, so a fresh dismissal always arrives.
+    env.DB.prepare("SELECT key, site, status, until, updated_at FROM action_state WHERE status='dismissed' OR until > ? ORDER BY updated_at DESC LIMIT 2000").bind(ago(0)),
     stateVersion(env),
   ]);
   const s = {};
