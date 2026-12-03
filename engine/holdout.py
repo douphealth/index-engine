@@ -20,7 +20,11 @@ after since + OUTCOME_DAYS, so pages inspected more often do not get more chance
 before they were enrolled are left out of both arms (excluded_pretreated). Compliance is the share of each arm's pages
 that actually got the change within OUTCOME_DAYS; the effect on pages that got it (CACE) is the difference between the
 arms divided by the difference in compliance, given only when that difference is at least MIN_COMPLIANCE: below it the
-interval is too wide to say anything. A result is 'ready' (it can set the link ranking) only with a CACE.
+interval is too wide to say anything. The compliance in that ratio is the one of the measured pages (compliance_measured,
+published next to the compliance of every enrolled page). An effect on a share cannot exceed 100 points: a CACE beyond
+that means an assumption of the comparison fails (for example, getting the change depends on how the page would have
+done), so it is not given; one whose 90% range reaches beyond is given but not used. A result is 'ready' (it can set the
+link ranking) only with a CACE and no such reason.
 """
 import datetime as dt
 import hashlib
@@ -119,7 +123,8 @@ def _pick(sorted_vals, q):
 
 def effects(treat, hold, key, B=BOOT):
     """(itt_ci, cace, cace_ci, cace_reason) from [(indexed 0/1, got the change 0/1)] per arm. 90% intervals by
-    resampling each arm on its own (seeded by crc32(key))."""
+    resampling each arm on its own (seeded by crc32(key)). A CACE beyond +-1 is impossible for a share: none is given;
+    an interval reaching beyond +-1 comes with a reason, so the result is not ready."""
     if not treat or not hold:
         return None, None, None, "not measured yet"
     T, H = np.asarray(treat, float), np.asarray(hold, float)
@@ -130,17 +135,23 @@ def effects(treat, hold, key, B=BOOT):
     itt_ci = [_pick(np.sort(itt_b), 0.05), _pick(np.sort(itt_b), 0.95)]
     if comp < MIN_COMPLIANCE:
         return itt_ci, None, None, "too few offered pages got the change"
+    if abs(itt) > comp:
+        return itt_ci, None, None, (f"the two groups differ by {itt * 100:+.0f} points, more than the change could explain "
+                                    f"when only {comp:.0%} more of the offered pages got it, so the comparison is not used")
     comp_b = T[:, 1][ti].mean(1) - H[:, 1][hi].mean(1)
     ok = np.abs(comp_b) > 1e-9
     cace_b = np.sort(itt_b[ok] / comp_b[ok])
-    return itt_ci, round(float(itt / comp), 3), [_pick(cace_b, 0.05), _pick(cace_b, 0.95)], None
+    ci = [_pick(cace_b, 0.05), _pick(cace_b, 0.95)]
+    why = "its 90% range is still too wide to use" if ci[0] < -1 or ci[1] > 1 else None
+    return itt_ci, round(float(itt / comp), 3), ci, why
 
 
 def summary(db, now=None):
     """{kind: {...}} per kind of change: pages enrolled per arm, pages left out because they were changed before they
     were enrolled, compliance per arm, and once measurable the share indexed per arm (at the first inspection after the
     outcome window), the difference (lift, with itt_ci), its p-value and the effect on pages that got the change (cace,
-    cace_ci, or cace_reason). 'ready' says whether the smaller arm has MIN_ARM measured pages and a CACE exists."""
+    cace_ci, cace_reason), with the compliance it divides by (compliance_measured: among the measured pages). 'ready'
+    says whether the smaller arm has MIN_ARM measured pages and a usable CACE (one without a reason) exists."""
     from .ledger import _History, _grace
     now = now or dt.datetime.now(dt.timezone.utc)
     rows = db.execute("SELECT kind, url, arm, since, state FROM experiment").fetchall()
@@ -183,8 +194,10 @@ def summary(db, now=None):
         k["p_value"] = _z_p(it, nt, ih, nh)
         comp = k.pop("_comp")
         k["compliance"] = {a: round(c[1] / c[0], 3) if c[0] else None for a, c in comp.items()}
+        k["compliance_measured"] = {a: round(sum(g for _, g in v) / len(v), 3) if v else None
+                                    for a, v in (("treat", t), ("hold", h))}
         k["itt_ci"], k["cace"], k["cace_ci"], k["cace_reason"] = effects(t, h, f"holdout|{kind}")
-        k["ready"] = min(nt, nh) >= MIN_ARM and k["cace"] is not None
+        k["ready"] = min(nt, nh) >= MIN_ARM and k["cace"] is not None and k["cace_reason"] is None
     out["_meta"] = {"pct": config.HOLDOUT_PCT, "hold_days": HOLD_DAYS, "outcome_days": OUTCOME_DAYS, "min_arm": MIN_ARM,
                     "min_compliance": MIN_COMPLIANCE, "at": now_iso()}
     return out

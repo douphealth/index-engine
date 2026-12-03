@@ -26,7 +26,7 @@ const find = (n, pred, out = []) => {
 };
 
 const MODEL = {
-  quality: "fair", auc: 0.795, forecast_quality: "no better than the site average", oof: { brier: 0.157, ece: 0.0431 },
+  quality: "fair", auc: 0.795, forecast_quality: "no better than a flat guess", oof: { brier: 0.157, ece: 0.0431 },
   live: { name: "base-v1", since: "2026-12-05T16:00:00+00:00", calibrated: false, calibrator: null,
     why: "The model the engine has always used; no other model has forecast Google's later verdicts better yet." },
   forecast: { evaluated_at: "2026-12-05T16:00:00+00:00", cut: "2026-11-28", n: 6605, indexed: 1021, brier: 0.1426, ece: 0.1037,
@@ -36,6 +36,8 @@ const MODEL = {
     { name: "agepost-v1", decision: "rejected", n: 2400, cut: "2026-12-04", brier: 0.15, diff: 0.002, lo: -0.001, hi: 0.004, ece: 0.1, auc: 0.6, reason: "Brier not lower by 0.001 beyond noise" },
     { name: "agepost-calib-v1", decision: "passed_needs_owner", n: 2400, cut: "2026-12-04", brier: 0.12, diff: -0.02, lo: -0.03, hi: -0.01, ece: 0.02, auc: 0.6, reason: "passed: ..." },
     { name: "calib-v2", decision: "promoted", n: 2400, cut: "2026-12-04", evaluated_at: "2027-01-09T16:00:00+00:00" },
+    { name: "agepost-v2", decision: "confirming", n: 2100, cut: "2026-12-04", brier: 0.13, diff: -0.004, lo: -0.007, hi: -0.001, ece: 0.05, auc: 0.6, reason: "passed on the verdicts from 2026-12-04 to 2026-12-15: ..." },
+    { name: "agepost-v3", decision: "waiting", n: 5134, cut: "2026-12-15T16:00:00+00:00", one_site: true, reason: "most of the later verdicts come from one site (tenderatlas.shop: 70%), ..." },
   ],
 };
 
@@ -69,19 +71,28 @@ const results = (summary) => { const { P } = load(); return P.render("results", 
 test("the plan panel names the live model, why, the later-verdict check and every candidate", () => {
   const out = plan(MODEL), t = text(out);
   assert.match(t, /Live model: Standard since 5 Dec 2026\. The model the engine has always used/);
-  assert.match(t, /Checked against 6,605 pages Google judged after 28 Nov 2026: no better than the site average \(4% worse than each site's average\)/);
+  assert.match(t, /Checked against 6,605 pages Google judged after 28 Nov 2026: no better than a flat guess for every page \(the share of all pages indexed before then\), 4% worse\./);
   assert.match(t, /Standard, calibrated on the last 7 days of Google verdicts: waiting \(412 later verdicts so far\)/);
   assert.match(t, /Age by page type: rejected/);
   assert.match(t, /Age by page type, calibrated: passed, waiting for your approval of the new odds meaning/);
   assert.match(t, /promoted on 9 Jan 2027/);
+  assert.match(t, /a newer model: passed a first check; it must pass again on later verdicts before it may replace the live model\./);
+  assert.match(t, /a newer model: waiting \(5,134 later verdicts so far, most of them from one site, so it waits for more days of verdicts\)\./);
+  assert.match(t, /agepost-v3 \(from 15 Dec 2026\)/, "a stretch starting mid-day shows its day");
+  assert.match(t, /Standard, calibrated on the last 7 days of Google verdicts: waiting \(412 later verdicts so far\)\./, "no one-site words without the flag");
 });
 
-test("a skill at or below zero reads 'no better than the site average'; a positive one says how much better", () => {
+test("a skill at or below zero reads 'no better than a flat guess'; a positive one says how much better", () => {
   const worse = text(plan({ ...MODEL, forecast: { ...MODEL.forecast, skill: -0.03 } }));
-  assert.match(worse, /no better than the site average \(3% worse/);
+  assert.match(worse, /no better than a flat guess for every page \(the share of all pages indexed before then\), 3% worse\./);
   const better = text(plan({ ...MODEL, forecast: { ...MODEL.forecast, skill: 0.051 } }));
-  assert.match(better, /: 5% better than each site's average\./);
+  assert.match(better, /: 5% better than a flat guess for every page \(the share of all pages indexed before then\)\./);
   assert.doesNotMatch(better, /no better/);
+  const same = text(plan({ ...MODEL, forecast: { ...MODEL.forecast, skill: 0 } }));
+  assert.match(same, /no better than a flat guess for every page \(the share of all pages indexed before then\)\./);
+  // ST4: the comparison is ONE rate for all sites, so no line may claim a per-site average
+  for (const t of [worse, better, same]) assert.doesNotMatch(t, /site's average|site average/);
+  assert.match(worse, /for one flat rate for all sites/);
 });
 
 test("without a forecast the panel says it was not checked yet", () => {
@@ -106,7 +117,7 @@ test("results: n under 15 reads 'not enough data yet', a measured cell gives bot
   assert.match(t, /not enough data yet \(9 of 15\)/);
   assert.match(t, /indexed at Google's first look after 7 days: 1% against 1% for similar pages; difference 0 points \(90% range -1 points to \+2 points\) \(98 pages\)/);
   assert.match(t, /Googlebot came back within 7 days: 6% against 8% for similar pages; difference -2 points/);
-  assert.match(t, /Google impressions: \+12% beyond similar pages \(90% range \+2% to \+25%\) \(18 pages\); 1 during a site-wide swing/);
+  assert.match(t, /Google impressions: \+12% for the typical page, beyond similar pages \(90% range \+2% to \+25%\) \(18 pages\); 1 during a site-wide swing/);
   assert.match(t, /98 with a reconstructed baseline/);
   assert.match(t, /not enough data yet \(0 of 15\).*first readings from 28 Dec 2026/);
   const past = text(results({ results: { ledger: { ...LEDGER, next_due: { cleanup: { "28": { google: "2026-11-24T06:00:10+00:00" } } } } } }));
@@ -135,6 +146,22 @@ test("compliance 0.087 gives the low-compliance sentence; a CACE gives its effec
   assert.match(e, /Internal links: 7% of the offered pages got the change \(held back: 0%\); too few offered pages got the change \(7%\)/,
     "known low compliance is said before any outcome is measured");
   assert.match(e, /Content cleanups: 42% .*; not measured yet; first pages measurable from 6 Jan 2027/);
+});
+
+test("an impossible or too uncertain effect is not shown as a result, and the measured share is said when it differs", () => {
+  const exp = {
+    link: { enrolled: { treat: 155, hold: 21 }, compliance: { treat: 0.3, hold: 0 }, compliance_measured: { treat: 0.25, hold: 0 },
+      cace: 0.75, cace_ci: [-0.33, 1.5], cace_reason: "its 90% range is still too wide to use", ready: false },
+    cleanup: { enrolled: { treat: 228, hold: 26 }, compliance: { treat: 0.423, hold: 0 }, compliance_measured: { treat: 0.423, hold: 0 },
+      cace: null, cace_ci: null, ready: false,
+      cace_reason: "the two groups differ by +93 points, more than the change could explain when only 42% more of the offered pages got it, so the comparison is not used" },
+    _meta: { min_compliance: 0.2 },
+  };
+  const t = text(results({ results: { ledger: LEDGER }, experiment: exp }));
+  assert.match(t, /Internal links: 30% of the offered pages got the change \(held back: 0%\); of the pages measured so far, 25% \(held back: 0%\); effect on the pages that got it: \+75 points \(90% range -33 points to \+150 points\); not used yet: its 90% range is still too wide to use\./);
+  assert.match(t, /Content cleanups: 42% of the offered pages got the change \(held back: 0%\); the two groups differ by \+93 points, more than the change could explain .*so the comparison is not used\./);
+  assert.doesNotMatch(t, /Content cleanups[^.]*of the pages measured so far/, "equal shares are said once");
+  assert.doesNotMatch(t, /\+219 points|not measured yet; first/);
 });
 
 test("an empty or missing ledger reads 'No action measured yet'", () => {

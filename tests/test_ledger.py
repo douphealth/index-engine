@@ -55,6 +55,17 @@ class LedgerCase(unittest.TestCase):
         self.db.execute("INSERT INTO gsc_history VALUES(?,?,?)", (url, when, coverage))
         self.db.execute("INSERT OR IGNORE INTO urls(url, site) VALUES(?,?)", (url, SITE))
 
+    def traffic(self, i, log, kind="link", stored_log=True):
+        import math
+        cell = {"impr_lift": round(math.expm1(log), 3), "clicks_lift": round(math.expm1(log), 3), "pos_change": -1.0,
+                "before_impr": 50, "after_impr": 60, "n_c": 5, "site_swing": False}
+        if stored_log:
+            cell.update(impr_log=log, clicks_log=log)
+        self.db.execute("INSERT INTO action_ledger(id, kind, site, url, executed_at, actor, status, lead_id, baseline, "
+                        "baseline_src, outcomes) VALUES(?,?,?,?,?,'unknown','live',?,?,'captured',?)",
+                        (f"{kind}:{i}", kind, SITE, page(i), when(i), f"{kind}:{i}", json.dumps({"google": {"state": "indexed"}}),
+                         json.dumps({"28": {"google": cell}})))
+
     def rows(self, kind=None):
         sql = "SELECT * FROM action_ledger" + (" WHERE kind=?" if kind else "") + " ORDER BY executed_at, id"
         return [dict(r) for r in self.db.execute(sql, (kind,) if kind else ())]
@@ -315,6 +326,20 @@ class SummaryTests(LedgerCase):
         self.assertEqual((a["n"], a["treated"], a["control"], a["effect"], a["reconstructed"]), (30, 1.0, 0.1, 0.9, 30))
         self.assertEqual(ledger.boot_ci([0.1, -0.2, 0.3, 0.0, 0.5], "k"), ledger.boot_ci([0.1, -0.2, 0.3, 0.0, 0.5], "k"))
 
+    def test_traffic_effects_average_the_log_changes_not_the_lifts(self):
+        # ST1: half the pages lost 63%, half gained 172% (log -1 and +1): the typical page did not change. The mean of
+        # the lifts would say +54%.
+        for i in range(40):
+            self.traffic(i, 1.0 if i % 2 else -1.0, stored_log=i < 30)   # the last 10: older cells with the lift only
+        c = ledger.summary(self.db)["kinds"]["link"]["28"]
+        imp = c["google_impr"]
+        self.assertEqual(imp["n"], 40)
+        self.assertAlmostEqual(imp["effect"], 0.0, places=3)
+        self.assertLess(imp["ci"][0], 0)
+        self.assertGreater(imp["ci"][1], 0)
+        self.assertAlmostEqual(c["google_clicks"]["effect"], 0.0, places=3)
+        self.assertEqual(c["google_pos"]["effect"], -1.0)               # a position change stays as it is
+
     def test_too_few_rows_have_no_interval(self):
         for i in range(4):
             self.lead(i, 1, 0.1)
@@ -396,6 +421,20 @@ class RecalibrationTests(LedgerCase):
                 patch.object(cleanup, "_log_change"), patch.object(cleanup, "_verified_before", return_value=True):
             cleanup.apply(self.db, items, {"autonomous": True}, {SITE: object()}, lambda *a: None)
         self.assertEqual(applied, [("p1", True), ("a1", False)])
+
+    def test_the_brake_sees_impressions_lost_on_the_typical_cleaned_page(self):
+        # ST1: the typical cleaned page lost a quarter of its impressions (mean log change -0.3), but the mean of the
+        # lifts is +6%: averaged as lifts, the brake could not see it.
+        for i in range(40):
+            self.traffic(i, 0.6 if i % 2 else -1.2, kind="cleanup")
+        led = ledger.summary(self.db)
+        cell = led["kinds"]["cleanup"]["28"]["google_impr"]
+        self.assertLess(cell["ci"][1], 0)
+        with patch.object(alerts, "log"):
+            results.calibration(self.db, exp={}, led=led)
+        brake = store.get_meta(self.db, "__engine__")["cleanup_brake"]
+        self.assertEqual(brake["metric"], "google_impr")
+        self.assertIn("the typical page's Google impressions", brake["why"])
 
     def test_the_brake_lifts_only_on_evidence(self):
         harm = {"kinds": {"cleanup": {"28": {"index": {"n": 16, "effect": -0.12, "ci": [-0.2, -0.04]}}}}}

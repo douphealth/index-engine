@@ -52,6 +52,17 @@ class GrowthMathTest(unittest.TestCase):
         out = results.measure_growth(T, None, before, after, set())
         self.assertAlmostEqual(out["impr_lift"], 0.0, places=2)
 
+    def test_each_page_carries_its_log_change_for_averaging(self):
+        # ST1: the lift exp(x) - 1 of one page is fine, but an average over pages must be taken of the log changes x.
+        import math
+        before = {T: (10, 1000, 8.0), **controls(6, 1000, 8.0)}
+        after = {T: (30, 400, 5.0), **controls(6, 1000, 8.0, scale=2.0)}
+        out = results.measure_growth(T, None, before, after, set())
+        want = math.log(401 / 1001) - math.log(2001 / 1001)
+        self.assertAlmostEqual(out["impr_log"], round(want, 4))
+        self.assertAlmostEqual(out["clicks_log"], round(math.log(31 / 11) - math.log(21 / 11), 4))
+        self.assertAlmostEqual(out["impr_lift"], round(math.expm1(want), 3))
+
     def test_linked_pages_are_never_controls(self):
         before = {T: (10, 1000, 8.0), "https://plants.test/other-linked/": (10, 1000, 8.0)}
         self.assertIsNone(results.measure_growth(T, None, before, before, {"https://plants.test/other-linked/"}))

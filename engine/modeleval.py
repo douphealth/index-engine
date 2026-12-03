@@ -5,7 +5,10 @@ Calibration (Brier score, 10-bin expected calibration error), a forecast split (
 cut date, test on the verdicts it gave after it), a calibrator fitted on the week of verdicts before the cut (temporal
 Platt) and a shadow test with a rule fixed in advance: a candidate replaces the live model only when, on the same
 later verdicts, its Brier score is at least MIN_GAIN lower with a 95% interval (bootstrap over site x verdict-day
-clusters) that excludes 0, its ECE is not higher, and its AUC (pooled and within-site) is no more than AUC_SLACK lower.
+clusters) that excludes 0, its ECE is not higher, and its AUC (pooled and within-site) is no more than AUC_SLACK lower,
+and it does so twice in a row, on separate stretches of verdicts each worth at least MIN_EFFECTIVE independent site-days
+(one pass of a candidate re-tested every day on overlapping weeks came by chance on 4.3% of days, in 33% of simulated
+30-day runs of an equal-skill candidate).
 MIN_GAIN = 0.001: on 3 Dec 2026 the out-of-fold Platt calibrator moved Brier by 0.0003 to 0.0007 at five cut dates with
 no visible change in the odds; the feature and calibration changes worth making moved it by 0.004 to 0.033.
 
@@ -22,7 +25,7 @@ from collections import defaultdict
 
 import numpy as np
 
-from . import model
+from . import config, model
 from .google import state_of
 from .util import days_since, parse_ts
 
@@ -151,26 +154,48 @@ def cluster_bootstrap(y, p_live, p_cand, clusters, B=2000, seed=7):
     pick = rng.integers(0, len(keys), size=(B, len(keys)))
     means = sums[pick].sum(1) / ns[pick].sum(1)
     lo, hi = np.percentile(means, [2.5, 97.5])
-    return {"diff": float(d.mean()), "lo": float(lo), "hi": float(hi), "clusters": int(len(keys))}
+    return {"diff": float(d.mean()), "lo": float(lo), "hi": float(hi), "clusters": int(len(keys)),
+            "effective": _kish(ns)}
+
+
+def _kish(sizes):
+    sizes = np.asarray(sizes, float)
+    return float(sizes.sum() ** 2 / (sizes ** 2).sum()) if len(sizes) else 0.0
+
+
+def effective_clusters(clusters):
+    """Kish's effective number of clusters, (sum of sizes)^2 / sum of squared sizes: as many as there are when they are
+    equal, far fewer when a few hold most rows (one site with 70% of a week's verdicts: about 14 of 140 site-days)."""
+    return _kish(np.unique(np.asarray(clusters), return_counts=True)[1]) if len(clusters) else 0.0
 
 
 # ---------------------------------------------------------------- the promotion rule
 MIN_GAIN = 0.001                     # Brier gain below this is not worth a model change (see the module docstring)
 MIN_TEST_ROWS, MIN_TEST_CLASS, MIN_CLUSTERS = 1000, 50, 20
+# Site-days count as independent only as far as their sizes allow (Kish): one site with 70% of the verdicts makes 140
+# site-days of a week worth about 14. Below MIN_EFFECTIVE the interval is too optimistic and one site's luck decides.
+MIN_EFFECTIVE = 20
+ONE_SITE = "most of the later verdicts come from one site"      # model._eval_rows flags a waiting candidate by it
 
 
-def too_small(n, pos, clusters):
-    """Why a test of n later verdicts (pos indexed, in `clusters` site-days) cannot decide yet, or None."""
+def too_small(n, pos, clusters, effective=None, top=None):
+    """Why a test of n later verdicts (pos indexed, in `clusters` site-days worth `effective` independent ones; top:
+    (site, share) of the largest site) cannot decide yet, or None."""
     if n < MIN_TEST_ROWS or pos < MIN_TEST_CLASS or n - pos < MIN_TEST_CLASS or clusters < MIN_CLUSTERS:
         return (f"not enough later verdicts yet ({n}, {pos} indexed, {clusters} site-days; "
                 f"needs {MIN_TEST_ROWS}, {MIN_TEST_CLASS} of each, {MIN_CLUSTERS} site-days)")
+    if effective is not None and effective < MIN_EFFECTIVE:
+        head = (f"{ONE_SITE} ({top[0]}: {top[1]:.0%}), so one site's luck could decide the test" if top and top[1] > 0.5
+                else "the later verdicts come from too few days and sites to count as a fair test")
+        return (f"{head}; waiting for more days of verdicts ({effective:.1f} independent site-days so far, "
+                f"needs {MIN_EFFECTIVE})")
     return None
 
 
 def decide(live, cand, boot):
-    """The pre-registered promotion rule. boot: cluster_bootstrap() of Brier(candidate) - Brier(live) on the same
-    temporal test rows. Returns (promote, reason)."""
-    small = too_small(cand["n"], cand["indexed"], boot.get("clusters", MIN_CLUSTERS))
+    """The pre-registered rule for one test. boot: cluster_bootstrap() of Brier(candidate) - Brier(live) on the same
+    temporal test rows. Returns (passed, reason). daily() promotes only on a second pass on later, separate verdicts."""
+    small = too_small(cand["n"], cand["indexed"], boot.get("clusters", MIN_CLUSTERS), boot.get("effective"))
     if small:
         return False, small
     fails = []
@@ -195,9 +220,36 @@ def decide(live, cand, boot):
 # unknown ones were re-read on 3 Dec, so that split trained on "all indexed" and tested on "none indexed").
 # The forecast split instead fits on what was known at the cut (each page's last verdict before it) and tests on the
 # verdicts Google gave after it: pages first judged after the cut ("new") and pages not indexed at the cut that were
-# judged again ("transition"). Which pages get a later verdict depends only on what was known at the cut.
+# judged again ("transition"). Which pages get a later verdict depends on what was known at the cut, with one exception:
+# a page that starts getting Search impressions is never inspected again, so its positive transition had no verdict
+# (on 3 Dec 2026, 83 of the 224 pages not re-read after the 26 Nov cut had impressions, against 184 indexed transitions
+# that were read). Such a page counts as indexed on the day Google would have looked again (its last verdict + the
+# re-inspection interval for its state, config.REINSPECT_DAYS), when that day falls inside the window and inside the
+# 16 days the impressions were read over (the engine's latest Search read: perf.gsc_recent_impr, gsc_at).
 LABEL = {"indexed": 1.0, "crawled": 0.0, "discovered": 0.0, "unknown": 0.0}
 SPLIT_SHARE = 0.40                   # the cut leaves the newest 40% of first verdicts after it
+IMPR_SPAN = config.EVIDENCE_DAYS + 2    # Search impressions are read over the 14 days ending 2 days before the read
+
+
+def impressions(db):
+    """{url: when the engine last read Search impressions for it} for pages that had some in that read."""
+    try:
+        cur = db.execute("SELECT url, gsc_at FROM perf WHERE gsc_recent_impr > 0 AND gsc_at IS NOT NULL")
+    except Exception:                   # an older database without the table
+        return {}
+    return {r[0]: r[1] for r in cur}
+
+
+def _impr_look(h, read_at, cut, end):
+    """The day a page not indexed at its last verdict (all before the cut) would have been looked at again, when its
+    Search impressions (read at read_at) stood in for that look inside [cut, end), else None."""
+    t_v, state = h[-1]
+    due = parse_ts(t_v) + dt.timedelta(days=config.REINSPECT_DAYS.get(state, 10))
+    read = parse_ts(read_at)
+    if read is None or not (read - dt.timedelta(days=IMPR_SPAN) <= due <= read):
+        return None
+    at = _ts(due)
+    return at if at >= cut and (end is None or at < end) else None
 
 
 def history(db):
@@ -214,9 +266,12 @@ def cut_date(stamps, share=SPLIT_SHARE):
     return ts[min(len(ts) - 1, int(len(ts) * (1 - share)))][:10]
 
 
-def forecast_split(recs, hist, cut, end=None):
+def forecast_split(recs, hist, cut, end=None, impr=None):
     """train: [(rec, label, at)] each page's last verdict before the cut. test: [(rec, label, at, kind)] each page's last
-    verdict in [cut, end) for pages first judged in it (kind "new") or not indexed at the cut ("transition")."""
+    verdict in [cut, end) for pages first judged in it (kind "new") or not indexed at the cut ("transition"); impr
+    (impressions()): a page not indexed at the cut with no verdict since and Search impressions is a "transition"
+    labelled indexed on the day Google would have looked again (_impr_look), when that day is in [cut, end)."""
+    cut, end = _ts(cut), (None if end is None else _ts(end))
     train, test = [], []
     for r in recs:
         h = hist.get(r["url"])
@@ -228,6 +283,9 @@ def forecast_split(recs, hist, cut, end=None):
             train.append((r, LABEL[before[-1][1]], before[-1][0]))
         if after and (not before or before[-1][1] != "indexed"):
             test.append((r, LABEL[after[-1][1]], after[-1][0], "transition" if before else "new"))
+        elif (impr and before and before[-1][1] != "indexed" and r["url"] in impr and h[-1] == before[-1]
+              and (at := _impr_look(before, impr[r["url"]], cut, end))):
+            test.append((r, 1.0, at, "transition"))
     return train, test
 
 
@@ -248,8 +306,13 @@ def _link_pairs(db):
     return [(src, dst.rstrip("/")) for src, dst in cur]
 
 
-def inl_indexed_as_of(db, idx, pairs=None):
-    """model._link_counts' third count, with the source pages' labels as of the cut (`idx`) instead of today's."""
+def inl_indexed_as_of(db, idx, pairs=None, sources=None):
+    """model._link_counts' third count, with the source pages' labels as of the cut (`idx`) instead of today's.
+    `sources` ({dst without trailing slash: set of source pages}, from model.frame(link_sources=...)) or `pairs` (from
+    _link_pairs) saves reading the links table again; the result is the same."""
+    if sources is not None:
+        idx = idx if isinstance(idx, (set, frozenset)) else set(idx)
+        return {k: n for k, s in sources.items() if (n := len(s & idx))}
     counts = defaultdict(set)
     for src, dst in (pairs if pairs is not None else _link_pairs(db)):
         if src in idx:
@@ -392,21 +455,22 @@ def first_judging_day(registered_at):
 
 class _Data:
     """What daily() and temporal_platt() compute once per call: splits, link counts as of each cut, raw scores."""
-    def __init__(self, db, lab, hist):
-        self.db, self.lab, self.hist = db, lab, hist
+    def __init__(self, db, lab, hist, link_sources=None):
+        self.db, self.lab, self.hist, self.sources = db, lab, hist, link_sources
+        self.impr = impressions(db)
         self._pairs, self._inl, self._split, self._raw, self._cal = None, {}, {}, {}, {}
 
     def inl(self, cut):
         if cut not in self._inl:
-            if self._pairs is None:
+            if self._pairs is None and self.sources is None:
                 self._pairs = _link_pairs(self.db)
-            self._inl[cut] = inl_indexed_as_of(self.db, indexed_as_of(self.hist, cut), self._pairs)
+            self._inl[cut] = inl_indexed_as_of(self.db, indexed_as_of(self.hist, cut), self._pairs, self.sources)
         return self._inl[cut]
 
     def split(self, cut, end=None):
         key = (cut, end)
         if key not in self._split:
-            self._split[key] = forecast_split(self.lab, self.hist, cut, end)
+            self._split[key] = forecast_split(self.lab, self.hist, cut, end, self.impr)
         return self._split[key]
 
     def raw(self, spec, cut, end=None):
@@ -476,22 +540,57 @@ def _row(stamp, spec, role, cut, n_train, test, m=None, boot=None, decision=None
             decision, reason, json.dumps(cal) if cal else None)
 
 
+PASSES = ("confirming", "passed_needs_owner")                 # a candidate's test that passed decide()
+DECIDED = PASSES + ("rejected", "promoted")                    # a test that closed its stretch of verdicts
+
+
+def last_decided(db, spec, since=None):
+    """(evaluated_at, decision) of the spec's latest decided test under its current registration and against the model
+    that is live now (evaluated after `since`, when it went live), or None."""
+    q = (f"SELECT evaluated_at, decision FROM model_eval WHERE spec=? AND role='candidate' AND registered_at IS ? "
+         f"AND decision IN ({','.join('?' * len(DECIDED))})")
+    args = [spec.name, spec.registered_at, *DECIDED]
+    if since:
+        q, args = q + " AND evaluated_at > ?", args + [_ts(since)]
+    row = db.execute(q + " ORDER BY evaluated_at DESC LIMIT 1", args).fetchone()
+    return (row[0], row[1]) if row else None
+
+
+def judge(ok, why, passed_before, calibrated, cut, end):
+    """(decision, reason) of a test that was big enough. A candidate replaces the live model only when it passes twice
+    in a row, on separate stretches of verdicts: one pass of several candidates re-tested every day happens by chance
+    far more often than the rule's nominal 2.5%."""
+    if not ok:
+        return "rejected", why
+    if not passed_before:
+        return "confirming", (f"passed on the verdicts from {cut[:10]} to {end[:10]}: {why}. It must pass again on the "
+                              "verdicts after these before it can replace the live model")
+    if calibrated and not model.AUTO_PROMOTE_CALIBRATED:
+        return "passed_needs_owner", (f"passed twice, the second time on the verdicts from {cut[:10]}: {why}. Calibrated "
+                                      "odds mean something new, so it waits for the owner's approval")
+    return "passed", f"passed twice, the second time on the verdicts from {cut[:10]}: {why}"
+
+
 def evaluated_today(db, now):
     day = now.astimezone(dt.timezone.utc).date()
     return db.execute("SELECT 1 FROM model_eval WHERE evaluated_at >= ? AND evaluated_at < ? LIMIT 1",
                       (day.isoformat(), (day + dt.timedelta(days=1)).isoformat())).fetchone() is not None
 
 
-def daily(db, lab, live_name, specs, now=None, B=2000):
+def daily(db, lab, live_name, specs, now=None, B=2000, since=None, link_sources=None):
     """The daily shadow test. None when model_eval already has a row for today (UTC). Otherwise:
       * the live model's forecast of the verdicts Google gave since midnight UTC WINDOW_DAYS ago, against a constant
         at the training base rate (one 'baseline' row per cut);
-      * every other registered spec (base-v1 too when it is not live, so a demotion is possible), judged only on
-        verdicts from the day after its registration: cut = max(today - 7d, that day). The same rows score the live
-        model and the candidate; a calibrated spec uses the calibrator fitted on [cut - 7d, cut). decide() rules.
-        A calibrated spec that passes is 'passed_needs_owner' while model.AUTO_PROMOTE_CALIBRATED is False; of several
-        that may be promoted, the lowest Brier wins;
+      * every other registered spec (base-v1 too when it is not live, so a demotion is possible), judged in separate
+        stretches of verdicts: a stretch starts at the latest of the day after its registration, `since` (when the
+        live model went live) and the end of its last decided test (last_decided), and grows day by day until it is
+        big enough (too_small: rows, both classes, site-days and their effective number). Then decide() rules once
+        and the stretch closes: 'rejected', 'confirming' on a first pass, and only on a second pass in a row
+        'passed_needs_owner' for a calibrated spec while model.AUTO_PROMOTE_CALIBRATED is False, else 'promoted' (of
+        several, the lowest Brier). The same rows score the live model and the candidate; a calibrated spec uses the
+        calibrator fitted on [cut - 7d, cut);
       * the live calibrator fitted on the last 7 days (for the spec that is live after this test), if it has one.
+    `link_sources`: the link sources model.frame read (model.score passes them), so the links table is read once.
     Writes the model_eval rows, deletes rows older than KEEP_DAYS and returns {evaluated_at, live, candidates, promote,
     promote_reason, calibrator}."""
     now = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
@@ -500,7 +599,7 @@ def daily(db, lab, live_name, specs, now=None, B=2000):
     stamp = end = _ts(now)                         # verdicts up to now: the same rows on every machine
     reg = {name: Spec.of(name, d) for name, d in specs.items()}
     live = reg[live_name]
-    data = _Data(db, lab, history(db))
+    data = _Data(db, lab, history(db), link_sources)
     week_ago = (now.date() - dt.timedelta(days=WINDOW_DAYS)).isoformat()
     rows, baselines = [], {}
 
@@ -516,7 +615,8 @@ def daily(db, lab, live_name, specs, now=None, B=2000):
                 out = {"brier": _r(brier(y, const)), "ece": _r(ece(y, const)[0]), "rate": _r(rate)}
                 rows.append(_row(stamp, "baseline" if cut == week_ago else f"baseline@{cut}", "baseline", cut, len(train),
                                  test, out, decision="baseline",
-                                 reason=f"a constant {rate:.4f} (the share indexed before the cut)"))
+                                 reason=f"one constant {rate:.4f} for every page of every site (the share of all "
+                                        "training pages indexed before the cut)"))
             baselines[cut] = out
         return baselines[cut]
 
@@ -538,16 +638,28 @@ def daily(db, lab, live_name, specs, now=None, B=2000):
     for name, spec in reg.items():
         if name == live_name:
             continue
-        cut = max(week_ago, first_judging_day(spec.registered_at) or week_ago)
+        prior = last_decided(db, spec, since)
+        starts = [x for x in (first_judging_day(spec.registered_at), _ts(since) if since else None, prior and prior[0]) if x]
+        cut = max(starts) if starts else week_ago
+        passed_before = bool(prior and prior[1] in PASSES)
         train, test = data.split(cut, end)
         y = np.array([r[1] for r in test])
         sites = np.array([r[0]["site"] for r in test])
         cl = np.array([f"{r[0]['site']}|{r[2][:10]}" for r in test])
         c = {"name": name, "registered_at": spec.registered_at, "cut": cut, "n": len(test), "indexed": int(y.sum()),
-             "clusters": int(len(set(cl.tolist()))), "brier": None, "ece": None, "auc": None, "auc_within_site": None,
-             "transition_auc": None, "diff": None, "lo": None, "hi": None, "calibrator": None, "n_train": len(train)}
-        small = too_small(c["n"], c["indexed"], c["clusters"]) if train else "no verdicts before the cut to learn from"
+             "clusters": int(len(set(cl.tolist()))), "effective": round(effective_clusters(cl), 1), "brier": None,
+             "ece": None, "auc": None, "auc_within_site": None, "transition_auc": None, "diff": None, "lo": None, "hi": None,
+             "calibrator": None, "n_train": len(train)}
+        top = None
+        if len(test):
+            u, k = np.unique(sites, return_counts=True)
+            top = (str(u[k.argmax()]), float(k.max() / k.sum()))
+        small = (too_small(c["n"], c["indexed"], c["clusters"], c["effective"], top) if train
+                 else "no verdicts before the cut to learn from")
         if small:
+            if passed_before:
+                small = (f"passed on the verdicts up to {prior[0][:10]}; waiting for enough later verdicts to check it "
+                         f"again: {small}")
             c.update(decision="waiting", reason=small)
             cands.append(c)
             continue
@@ -564,13 +676,8 @@ def daily(db, lab, live_name, specs, now=None, B=2000):
         c.update({k: m_cand[k] for k in ("brier", "ece", "auc", "auc_within_site", "transition_auc")},
                  diff=_r(boot["diff"], 5), lo=_r(boot["lo"], 5), hi=_r(boot["hi"], 5), calibrator=cal,
                  live_brier=m_live["brier"], boot=boot)
-        if not ok:
-            c.update(decision="rejected", reason=why)
-        elif spec.calib and not model.AUTO_PROMOTE_CALIBRATED:
-            c.update(decision="passed_needs_owner",
-                     reason=f"passed: {why}. Calibrated odds mean something new, so it waits for the owner's approval")
-        else:
-            c.update(decision="passed", reason=why)
+        decision, reason = judge(ok, why, passed_before, spec.calib, cut, end)
+        c.update(decision=decision, reason=reason)
         baseline(cut)
         cands.append(c)
     passing = sorted((c for c in cands if c["decision"] == "passed"), key=lambda c: (c["brier"], c["name"]))
@@ -609,7 +716,8 @@ def daily(db, lab, live_name, specs, now=None, B=2000):
 
 # ---------------------------------------------------------------- the study (diagnostic)
 def study(db, B=2000, out=print, cut=None):
-    recs = model.frame(db)
+    src = {}
+    recs = model.frame(db, link_sources=src)
     lab_all = [r for r in recs if r["bucket"] in model.POS | model.NEG]
     y_all = np.array([1.0 if r["bucket"] in model.POS else 0.0 for r in lab_all])
     sites_all = np.array([r["site"] for r in lab_all])
@@ -631,9 +739,9 @@ def study(db, B=2000, out=print, cut=None):
     # 2. the forecast split
     hist = history(db)
     cut = cut or cut_date([hist[r["url"]][0][0] for r in lab_all if hist.get(r["url"])])
-    train, test = forecast_split(lab_all, hist, cut)
-    pairs = _link_pairs(db)
-    inl = inl_indexed_as_of(db, indexed_as_of(hist, cut), pairs)
+    impr = impressions(db)
+    train, test = forecast_split(lab_all, hist, cut, impr=impr)
+    inl = inl_indexed_as_of(db, indexed_as_of(hist, cut), sources=src)
     yte = np.array([row[1] for row in test])
     ste = np.array([row[0]["site"] for row in test])
     res["split"] = {"cut": cut, "train": len(train), "train_indexed": int(sum(y for _, y, _ in train)),
@@ -667,8 +775,8 @@ def study(db, B=2000, out=print, cut=None):
 
     # 4. interactions chosen before looking at the test: forward selection on an inner forecast split ending at the cut
     inner_cut = (parse_ts(cut) - dt.timedelta(days=7)).date().isoformat()
-    itrain, itest = forecast_split(lab_all, hist, inner_cut, end=cut)
-    inl_in = inl_indexed_as_of(db, indexed_as_of(hist, inner_cut), pairs)
+    itrain, itest = forecast_split(lab_all, hist, inner_cut, end=cut, impr=impr)
+    inl_in = inl_indexed_as_of(db, indexed_as_of(hist, inner_cut), sources=src)
 
     def inner(inter):
         p, y_, _ = evaluate(Spec("x", inter), itrain, itest, inl_in)

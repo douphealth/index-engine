@@ -228,12 +228,15 @@ class SpecTests(unittest.TestCase):
         self.assertEqual(m0['names'], model.NAMES)
 
     def test_forecast_quality_words(self):
+        # ST4: the check compares with ONE flat rate for every page of every site, never each site's own average
         self.assertEqual(model.forecast_quality(None), 'not checked yet')
-        self.assertEqual(model.forecast_quality(0.05), 'better than the site average')
-        self.assertEqual(model.forecast_quality(0.02), 'about the site average')
-        self.assertEqual(model.forecast_quality(0.001), 'about the site average')
-        self.assertEqual(model.forecast_quality(0.0), 'no better than the site average')
-        self.assertEqual(model.forecast_quality(-0.032), 'no better than the site average')
+        self.assertEqual(model.forecast_quality(0.05), 'better than a flat guess')
+        self.assertEqual(model.forecast_quality(0.02), 'about the same as a flat guess')
+        self.assertEqual(model.forecast_quality(0.001), 'about the same as a flat guess')
+        self.assertEqual(model.forecast_quality(0.0), 'no better than a flat guess')
+        self.assertEqual(model.forecast_quality(-0.032), 'no better than a flat guess')
+        for skill in (None, 0.05, 0.01, -0.2):
+            self.assertNotIn('site', model.forecast_quality(skill))
 
 
 class ScoreTests(unittest.TestCase):
@@ -272,6 +275,9 @@ class ScoreTests(unittest.TestCase):
     def test_a_passing_calibrated_spec_is_not_promoted_without_the_owner(self):
         db = portfolio_db()
         specs = {'base-v1': model.SPECS['base-v1'], 'calib-v1': model.SPECS['calib-v1']}
+        first = (NOW - dt.timedelta(days=6)).isoformat()                 # its first pass, on the verdicts before
+        db.execute("INSERT INTO model_eval(evaluated_at, spec, role, registered_at, decision) VALUES(?,?,?,?,?)",
+                   (first, 'calib-v1', 'candidate', model.SPECS['calib-v1']['registered_at'], 'confirming'))
         with patch.object(model, 'SPECS', specs), patch.object(model, 'AUTO_PROMOTE_CALIBRATED', False), \
                 patch.object(modeleval, 'too_small', return_value=None), \
                 patch.object(modeleval, 'decide', return_value=(True, 'fine')), \
@@ -281,8 +287,27 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual([(c['name'], c['decision']) for c in meta['shadow']], [('calib-v1', 'passed_needs_owner')])
         self.assertNotIn('spec', store.get_meta(db, model.LIVE_META))
         self.assertIsNotNone(meta['forecast'], 'the live forecast row is read back')
-        self.assertIn(meta['forecast_quality'], ('better than the site average', 'about the site average',
-                                                 'no better than the site average'))
+        self.assertIn(meta['forecast_quality'], ('better than a flat guess', 'about the same as a flat guess',
+                                                 'no better than a flat guess'))
+
+    def test_the_shadow_test_reads_no_links_of_its_own(self):
+        # PF5: score() reads the links table for the model (frame) and hands what it read to the shadow test
+        reads, odds = [], []
+        for real in (True, False):
+            db = portfolio_db()
+            seen = []
+            db.set_trace_callback(lambda s, seen=seen: seen.append(s) if 'FROM links' in s else None)
+            stub = patch.object(modeleval, 'daily', wraps=modeleval.daily) if real else                 patch.object(modeleval, 'daily', return_value=None)
+            with stub as daily:
+                model.score(db, now=NOW)
+            db.set_trace_callback(None)
+            self.assertEqual(daily.call_count, 1)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM model_eval WHERE role='live'").fetchone()[0], int(real),
+                             'the real shadow test scored the live model')
+            reads.append(len(seen))
+            odds.append(odds_of(db))
+        self.assertEqual(reads[0], reads[1], 'the shadow test reads the links table no more than score() without it')
+        self.assertEqual(odds[0], odds[1])
 
     def test_a_failing_shadow_test_does_not_stop_the_odds(self):
         db = portfolio_db()
@@ -348,6 +373,25 @@ class ScoreTests(unittest.TestCase):
         for u, g in gains['add_links'].items():
             self.assertAlmostEqual(gains_half['add_links'][u], g, places=6, msg='links.propose applies the multiplier itself')
 
+    def test_the_shadow_test_knows_when_the_live_model_went_live(self):
+        db = portfolio_db()
+        store.set_meta(db, model.LIVE_META, spec='agepost-v1', since='2026-11-20T10:00:00+00:00', why='test')
+        with patch.object(modeleval, 'daily', return_value=None) as daily:
+            model.score(db, now=NOW)
+        self.assertEqual(daily.call_args.kwargs.get('since'), '2026-11-20T10:00:00+00:00')
+        self.assertEqual(daily.call_args.args[2], 'agepost-v1')
+
+    def test_a_candidate_waiting_on_one_site_is_flagged(self):
+        db = portfolio_db()
+        why = modeleval.too_small(5000, 800, 140, 14.2, ('tenderatlas.shop', 0.7))
+        db.execute("INSERT INTO model_eval(evaluated_at, spec, role, registered_at, decision, reason, n_test) "
+                   "VALUES('2026-12-02T10:00:00+00:00', 'agepost-v1', 'candidate', '2026-12-03', 'waiting', ?, 5000)", (why,))
+        db.execute("INSERT INTO model_eval(evaluated_at, spec, role, registered_at, decision, reason, n_test) "
+                   "VALUES('2026-12-02T10:00:00+00:00', 'calib-v1', 'candidate', '2026-12-03', 'waiting', "
+                   "'not enough later verdicts yet (10, ...)', 10)")
+        meta, *_ = self.score(db)
+        self.assertEqual({c['name']: c['one_site'] for c in meta['shadow']}, {'agepost-v1': True, 'calib-v1': False})
+
     def test_meta_reads_the_latest_evaluation_back(self):
         db = portfolio_db()
         rows = [('2026-12-02T10:00:00+00:00', 'base-v1', 'live', None, '2026-11-25', 4000, 1200, 100, 40, 0.15, 0.1, 0.6, 0.55, 0.7,
@@ -361,7 +405,7 @@ class ScoreTests(unittest.TestCase):
         f = meta['forecast']
         self.assertEqual((f['n'], f['cut'], f['base_rate_brier']), (1200, '2026-11-25', 0.145))
         self.assertAlmostEqual(f['skill'], round(1 - 0.15 / 0.145, 4))
-        self.assertEqual(meta['forecast_quality'], 'no better than the site average')
+        self.assertEqual(meta['forecast_quality'], 'no better than a flat guess')
         self.assertEqual(meta['shadow'][0]['name'], 'agepost-v1')
         self.assertEqual(meta['shadow'][0]['decision'], 'waiting')
 

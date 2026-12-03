@@ -22,7 +22,10 @@ Outcomes (measure()), per lead row (the first change to a page; later changes of
     impressions, clicks and position against untouched pages of the same site (results.measure_growth), over equal
     28-day windows. No 7-day traffic metric: the median page has about 5 impressions in 28 days.
 These are comparisons with similar untouched pages, not randomized experiments. summary() gives each effect with a 90%
-bootstrap interval; results.calibration() lets only an interval that excludes 'no effect' change the ranking.
+bootstrap interval; results.calibration() moves the ranking only by the end of the interval nearest its neutral point,
+results.NEUTRAL_LIFT (+5 points or +5%, not 0): an interval containing 0 but lying below +5 lowers it. A Google
+traffic effect is the typical page's change: the mean of the pages' log changes (and its interval) turned back into a
+percentage. The mean of the percentages themselves would read about +55% on pages nothing happened to.
 Read-only towards Google, Bing and the sites.
 """
 import bisect
@@ -56,6 +59,10 @@ MAX_AGE = 400                   # Search Analytics keeps about 16 months
 NOT_INDEXED = ("crawled", "discovered", "unknown")
 INDEX_KINDS = ("link", "cleanup", "request")
 TRAFFIC = {"google_impr": "impr_lift", "google_clicks": "clicks_lift", "google_pos": "pos_change"}
+# Ratio metrics are averaged as log changes (the outcome cell's log key; older cells only have the lift), and published
+# as the typical page's change, expm1 of the mean log and of its interval's ends.
+LOG_KEYS = {"google_impr": "impr_log", "google_clicks": "clicks_log"}
+MIN_LIFT = -0.9995              # an older cell's lift (3 decimals) of -1.0 is read as a log change of about -7.6
 BOOT = 2000
 MIN_CI = 5                      # lead rows before an interval is given
 ROWS = 100                      # latest lead rows in the published summary (the contract allows 300)
@@ -417,7 +424,7 @@ def _traffic_cell(data, gclient, prop, row, t, h, cache):
         return {"skip": "too few comparable pages"}
     swing = [abs(results._log_change(before[u][1], after.get(u, (0, 0, None))[1])) for u in g["controls"]]
     return {"impr_lift": g["impr_lift"], "clicks_lift": g["clicks_lift"], "pos_change": g["pos_change"],
-            "before_impr": bi, "after_impr": g["after"]["impr"], "n_c": len(g["controls"]),
+            "impr_log": g["impr_log"], "clicks_log": g["clicks_log"], "before_impr": bi, "after_impr": g["after"]["impr"], "n_c": len(g["controls"]),
             "site_swing": bool(swing and statistics.median(swing) > math.log(2))}
 
 
@@ -504,6 +511,16 @@ def _r(v, k=4):
     return None if v is None else round(float(v), k)
 
 
+def _traffic_value(cell, name, key):
+    """One row's value of a Google traffic metric: the log change for impressions and clicks (from the lift for a cell
+    measured before the log was stored), the position change as it is."""
+    if name not in LOG_KEYS:
+        return cell.get(key)
+    if cell.get(LOG_KEYS[name]) is not None:
+        return cell[LOG_KEYS[name]]
+    return math.log1p(max(cell[key], MIN_LIFT)) if cell.get(key) is not None else None
+
+
 def summary(db, B=BOOT, now=None):
     """Section 3l ledger: {kinds: {kind: {'7'|'28'|'56': {metric: {n, treated, control, effect, median, ci, sites,
     reconstructed}}}}, counts {kind: {rows, leads, live, undone, withdrawn, actors}}, next_due {kind: {H: {metric: when
@@ -533,9 +550,9 @@ def summary(db, B=BOOT, now=None):
                     vals[(r["kind"], h, m)].append((cell["y"] - cell["c"], cell["y"], cell["c"], r["site"], rec, False))
                 elif m == "google":
                     for name, key in TRAFFIC.items():
-                        if cell.get(key) is not None:
-                            vals[(r["kind"], h, name)].append((cell[key], None, None, r["site"], rec,
-                                                               bool(cell.get("site_swing"))))
+                        v = _traffic_value(cell, name, key)
+                        if v is not None:
+                            vals[(r["kind"], h, name)].append((v, None, None, r["site"], rec, bool(cell.get("site_swing"))))
         t = parse_ts(r["executed_at"])
         if r["status"] == "live" and t:
             base.setdefault("google", {}).setdefault("state", None)
@@ -555,9 +572,11 @@ def summary(db, B=BOOT, now=None):
         eff = [x[0] for x in xs]
         tr = [x[1] for x in xs if x[1] is not None]
         co = [x[2] for x in xs if x[2] is not None]
+        ci = boot_ci(eff, f"{kind}|{h}|{m}", B)
+        back = math.expm1 if m in LOG_KEYS else float        # log changes back to the typical page's change
         cell = {"n": len(xs), "treated": _r(statistics.fmean(tr)) if tr else None,
-                "control": _r(statistics.fmean(co)) if co else None, "effect": _r(statistics.fmean(eff)),
-                "median": _r(statistics.median(eff)), "ci": boot_ci(eff, f"{kind}|{h}|{m}", B),
+                "control": _r(statistics.fmean(co)) if co else None, "effect": _r(back(statistics.fmean(eff))),
+                "median": _r(back(statistics.median(eff))), "ci": [_r(back(v)) for v in ci] if ci else None,
                 "sites": len({x[3] for x in xs}), "reconstructed": sum(1 for x in xs if x[4])}
         if m in TRAFFIC:
             cell["site_swing"] = sum(1 for x in xs if x[5])

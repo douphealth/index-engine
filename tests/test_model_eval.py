@@ -75,11 +75,38 @@ class RuleTests(unittest.TestCase):
             (self.cand(n=900), good, "not enough"),
             (self.cand(indexed=40), good, "not enough"),
             (self.cand(), dict(good, clusters=10), "not enough"),
+            (self.cand(), dict(good, effective=12.5), "independent site-days so far"),
         ]
         for cand, boot, text in cases:
             ok, why = me.decide(self.live, cand, boot)
             self.assertFalse(ok, cand)
             self.assertIn(text, why)
+
+
+class ConcentrationTests(unittest.TestCase):
+    """ST2: site-days count as independent only as far as their sizes allow."""
+
+    def test_effective_clusters_follow_the_sizes(self):
+        self.assertAlmostEqual(me.effective_clusters(np.repeat(np.arange(20), 50)), 20.0)
+        # one site with 70% of a week's verdicts, 19 others sharing 30%: 140 site-days worth about 14
+        week = np.concatenate([np.repeat([f"big|{d}" for d in range(7)], 100)] +
+                              [np.repeat([f"s{k}|{d}" for d in range(7)], 2) for k in range(19)])
+        self.assertEqual(len(set(week.tolist())), 140)
+        self.assertLess(me.effective_clusters(week), 15)
+        b = me.cluster_bootstrap(np.zeros(len(week)), np.full(len(week), 0.2), np.full(len(week), 0.1), week, B=50)
+        self.assertEqual(b["clusters"], 140)
+        self.assertAlmostEqual(b["effective"], me.effective_clusters(week))
+
+    def test_a_site_concentrated_test_waits_with_a_plain_reason(self):
+        live = {"n": 5000, "indexed": 800, "brier": 0.14, "ece": 0.10, "auc": 0.60, "auc_within_site": 0.55}
+        cand = dict(live, brier=0.13, ece=0.05)
+        ok, why = me.decide(live, cand, {"diff": -0.01, "lo": -0.02, "hi": -0.002, "clusters": 140, "effective": 14.2})
+        self.assertFalse(ok)
+        self.assertIn("waiting for more days of verdicts (14.2 independent site-days so far, needs 20)", why)
+        why = me.too_small(5000, 800, 140, 14.2, ("tenderatlas.shop", 0.7))
+        self.assertTrue(why.startswith(me.ONE_SITE + " (tenderatlas.shop: 70%)"), why)
+        self.assertNotIn(me.ONE_SITE, me.too_small(5000, 800, 30, 18.0, ("a.test", 0.26)), "26% is not 'most'")
+        self.assertIsNone(me.too_small(5000, 800, 140, 20.0, ("tenderatlas.shop", 0.7)))
 
 
 class SplitTests(unittest.TestCase):
@@ -95,6 +122,37 @@ class SplitTests(unittest.TestCase):
         self.assertEqual({r["url"]: y for r, y, _ in train}, {"a": 0.0, "b": 1.0, "c": 0.0})
         self.assertEqual({r["url"]: (y, kind) for r, y, _, kind in test},
                          {"a": (1.0, "transition"), "c": (0.0, "transition"), "d": (1.0, "new")})
+
+    def test_search_impressions_stand_in_for_the_look_google_skipped(self):
+        # ST3: the engine never inspects a page with Search impressions again, so a page not indexed at the cut that
+        # got impressions has no later verdict: it counts as indexed on the day Google would have looked again.
+        recs = [rec(u, "s") for u in "fghijk"]
+        hist = {"f": [("2026-11-05T10:00:00+00:00", "discovered")],        # due 12 Nov (7 days): inside the window
+                "g": [("2026-11-01T10:00:00+00:00", "discovered")],        # due 8 Nov: before the cut, not a transition
+                "h": [("2026-11-05T10:00:00+00:00", "crawled")],           # due 19 Nov, but impressions read on 7 Dec
+                "i": [("2026-11-05T10:00:00+00:00", "discovered"), ("2026-11-13T10:00:00+00:00", "crawled")],
+                "j": [("2026-11-05T10:00:00+00:00", "discovered")],        # no impressions: nothing to go on
+                "k": [("2026-11-05T10:00:00+00:00", "indexed")]}           # indexed at the cut: never a test row
+        impr = {"f": "2026-11-20T08:00:00+00:00", "g": "2026-11-20T08:00:00+00:00", "h": "2026-12-07T08:00:00+00:00",
+                "i": "2026-11-20T08:00:00+00:00", "k": "2026-11-20T08:00:00+00:00"}
+        train, test = me.forecast_split(recs, hist, "2026-11-10", impr=impr)
+        self.assertEqual({r["url"]: (y, at, kind) for r, y, at, kind in test},
+                         {"f": (1.0, "2026-11-12T10:00:00+00:00", "transition"),
+                          "i": (0.0, "2026-11-13T10:00:00+00:00", "transition")})     # a later verdict decides
+        self.assertEqual(me.forecast_split(recs, hist, "2026-11-10", end="2026-11-12", impr=impr)[1], [],
+                         "a look due at the window's end is outside it")
+        self.assertEqual(len(train), 6)
+        self.assertEqual(me.forecast_split(recs, hist, "2026-11-10")[1], [t for t in test if t[0]["url"] == "i"])
+
+    def test_impressions_come_from_the_latest_search_read(self):
+        db = sqlite3.connect(":memory:")
+        db.row_factory = sqlite3.Row
+        db.executescript(store.SCHEMA)
+        db.executemany("INSERT INTO perf(url, site, gsc_recent_impr, gsc_at) VALUES(?,?,?,?)",
+                       [("a", "s", 3, "2026-11-20T08:00:00+00:00"), ("b", "s", 0, "2026-11-20T08:00:00+00:00"),
+                        ("c", "s", 5, None)])
+        self.assertEqual(me.impressions(db), {"a": "2026-11-20T08:00:00+00:00"})
+        self.assertEqual(me.impressions(sqlite3.connect(":memory:")), {}, "an older database without the table")
 
     def test_links_count_only_sources_indexed_before_the_cut(self):
         hist = {"x": [("2026-11-01", "indexed")], "y": [("2026-11-01", "unknown"), ("2026-11-20", "indexed")]}
@@ -150,6 +208,58 @@ def at(day, hour=12):
     return dt.datetime(2026, 11, day, hour, tzinfo=dt.timezone.utc)
 
 
+def migrate(db):
+    for sql in store.MIGRATIONS:
+        try:
+            db.execute(sql)
+        except sqlite3.OperationalError:
+            pass
+    return db
+
+
+def add_links(db, n=6000, step=3):
+    """Links between the pages of portfolio(), from pages that serve their own content (and one that redirects)."""
+    migrate(db)
+    srcs = [f"https://s{i % 4}.test/p{i}/" for i in range(0, n, step)]
+    db.executemany("INSERT INTO audits(url, status, hops) VALUES(?, 200, 0)", [(s,) for s in srcs[1:]])
+    db.execute("INSERT INTO audits(url, status, hops) VALUES(?, 301, 1)", (srcs[0],))
+    db.executemany("INSERT OR IGNORE INTO links(src, dst, in_content) VALUES(?,?,1)",
+                   [(s, f"https://s{j % 4}.test/p{j}" + ("/" if j % 2 else ""))
+                    for k, s in enumerate(srcs) for j in ((k * 7 + 1) % n, (k * 13 + 2) % n)])
+
+
+def trace_links(db):
+    seen = []
+    db.set_trace_callback(lambda s: seen.append(s) if "FROM links" in s else None)
+    return seen
+
+
+class LinkSourceTests(unittest.TestCase):
+    """PF5: the shadow test counts the links from pages indexed at a cut out of what model.frame already read."""
+    def test_frame_passes_on_the_link_sources_it_read_and_the_counts_are_the_same(self):
+        db = sqlite3.connect(":memory:")
+        db.row_factory = sqlite3.Row
+        db.executescript(store.SCHEMA)
+        migrate(db)
+        db.executemany("INSERT INTO audits(url, status, hops) VALUES(?,?,?)",
+                       [("https://a.test/x/", 200, 0), ("https://a.test/y/", 200, 0), ("https://a.test/old/", 301, 1)])
+        db.executemany("INSERT INTO links(src, dst, in_content) VALUES(?,?,?)",
+                       [("https://a.test/x/", "https://a.test/p/", 1), ("https://a.test/y/", "https://a.test/p", 0),
+                        ("https://a.test/old/", "https://a.test/p/", 1), ("https://a.test/x/", "https://a.test/q/", 0),
+                        ("https://a.test/z/", "https://a.test/q/", 1)])          # z was never fetched: not counted
+        src = {}
+        model.frame(db, link_sources=src)
+        self.assertEqual(src, {"https://a.test/p": {"https://a.test/x/", "https://a.test/y/"},
+                               "https://a.test/q": {"https://a.test/x/"}})
+        for idx in (set(), {"https://a.test/x/"}, {"https://a.test/y/", "https://a.test/old/", "https://a.test/z/"},
+                    {"https://a.test/x/", "https://a.test/y/"}):
+            self.assertEqual(me.inl_indexed_as_of(db, idx, sources=src), me.inl_indexed_as_of(db, idx))
+        seen = trace_links(db)
+        self.assertEqual(me.inl_indexed_as_of(db, {"https://a.test/x/"}, sources=src),
+                         {"https://a.test/p": 1, "https://a.test/q": 1})
+        self.assertEqual(seen, [], "no second read of the links table")
+
+
 class TemporalPlattTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -176,23 +286,30 @@ class DailyTests(unittest.TestCase):
     def rows(self, db):
         return db.execute("SELECT COUNT(*) FROM model_eval").fetchone()[0]
 
-    def test_promotes_the_better_candidate_once_enough_later_verdicts_exist(self):
-        db, lab = portfolio()
+    def test_promotes_the_better_candidate_only_on_a_second_pass_on_later_verdicts(self):
+        db, lab = portfolio(n=9000)
         early = me.daily(db, lab, "base-v1", SPECS, now=at(16), B=500)
         cand = {c["name"]: c for c in early["candidates"]}
         self.assertEqual(cand["agepost-v1"]["decision"], "waiting")
         self.assertIn("not enough later verdicts yet", cand["agepost-v1"]["reason"])
         self.assertEqual(cand["agepost-v1"]["cut"], "2026-11-15")          # the day after its registration
         self.assertIsNone(early["promote"])
+        first = me.daily(db, lab, "base-v1", SPECS, now=at(22), B=500)
+        cand = {c["name"]: c for c in first["candidates"]}
+        self.assertEqual(cand["agepost-v1"]["decision"], "confirming", cand["agepost-v1"]["reason"])
+        self.assertEqual(cand["agepost-v1"]["cut"], "2026-11-15")          # the stretch grew from the 15th
+        self.assertIn("must pass again", cand["agepost-v1"]["reason"])
+        self.assertIsNone(first["promote"], "one pass never promotes")
         ev = me.daily(db, lab, "base-v1", SPECS, now=at(29), B=500)
         cand = {c["name"]: c for c in ev["candidates"]}
         self.assertEqual(ev["promote"], "agepost-v1", cand["agepost-v1"]["reason"])
         self.assertEqual(cand["agepost-v1"]["decision"], "promoted")
         self.assertLess(cand["agepost-v1"]["hi"], 0)
-        self.assertEqual(cand["agepost-v1"]["cut"], "2026-11-22")          # a week back: registered long before
+        self.assertEqual(cand["agepost-v1"]["cut"], first["evaluated_at"])  # only verdicts after the first pass
         got = {r["spec"]: r for r in db.execute("SELECT * FROM model_eval WHERE evaluated_at=?", (ev["evaluated_at"],))}
         self.assertEqual({k: got[k]["role"] for k in got},
-                         {"base-v1": "live", "agepost-v1": "candidate", "agepost-calib-v1": "candidate", "baseline": "baseline"})
+                         {"base-v1": "live", "agepost-v1": "candidate", "agepost-calib-v1": "candidate", "baseline": "baseline",
+                          f"baseline@{first['evaluated_at']}": "baseline"})
         self.assertEqual(got["agepost-v1"]["decision"], "promoted")
         self.assertIsNotNone(ev["live"]["skill"])
         self.assertIsNone(ev["calibrator"], "the promoted spec has no calibrator")
@@ -200,13 +317,16 @@ class DailyTests(unittest.TestCase):
     def test_a_calibrated_spec_that_passes_waits_for_the_owner(self):
         db, lab = portfolio()
         with patch.object(me, "decide", return_value=(True, "fine")), patch.object(model, "AUTO_PROMOTE_CALIBRATED", False):
+            first = me.daily(db, lab, "base-v1", SPECS, now=at(22), B=200)
             ev = me.daily(db, lab, "base-v1", SPECS, now=at(29), B=200)
+        self.assertEqual({c["decision"] for c in first["candidates"]}, {"confirming"})
         cand = {c["name"]: c for c in ev["candidates"]}
         self.assertEqual(cand["agepost-calib-v1"]["decision"], "passed_needs_owner")
         self.assertIsNotNone(cand["agepost-calib-v1"]["calibrator"])
         self.assertEqual(ev["promote"], "agepost-v1")
         db, lab = portfolio()
         with patch.object(me, "decide", return_value=(True, "fine")), patch.object(model, "AUTO_PROMOTE_CALIBRATED", True):
+            me.daily(db, lab, "base-v1", SPECS, now=at(22), B=200)
             ev = me.daily(db, lab, "base-v1", SPECS, now=at(29), B=200)
         cand = {c["name"]: c for c in ev["candidates"]}
         best = min(("agepost-v1", "agepost-calib-v1"), key=lambda k: cand[k]["brier"])
@@ -214,6 +334,52 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(sorted(c["decision"] for c in cand.values()), ["promoted", "rejected"])
         if best == "agepost-calib-v1":
             self.assertIsNotNone(ev["calibrator"], "the live calibrator is fitted for the spec that is live now")
+
+    def test_given_the_link_sources_of_frame_daily_reads_no_links_and_gives_the_same_result(self):
+        got = []
+        for share in (False, True):
+            db, lab = portfolio()
+            add_links(db)
+            src = {}
+            if share:
+                model.frame(db, link_sources=src)
+            seen = trace_links(db)
+            ev = me.daily(db, lab, "base-v1", SPECS, now=at(22), B=200, **({"link_sources": src} if share else {}))
+            db.set_trace_callback(None)
+            got.append((ev, [tuple(r) for r in db.execute("SELECT * FROM model_eval ORDER BY spec")], len(seen)))
+        self.assertEqual(got[1][:2], got[0][:2], "exactly the same test and rows")
+        self.assertEqual((got[0][2], got[1][2]), (1, 0))
+
+    def test_a_failed_check_starts_the_count_again_and_each_check_uses_new_verdicts(self):
+        db, lab = portfolio()
+        specs = {k: SPECS[k] for k in ("base-v1", "agepost-v1")}
+        got = []
+        with patch.object(me, "too_small", return_value=None),                 patch.object(me, "decide", side_effect=[(True, "a"), (False, "b"), (True, "c"), (True, "d")]):
+            for d in (18, 20, 22, 24):
+                ev = me.daily(db, lab, "base-v1", specs, now=at(d), B=100)
+                got.append((ev["candidates"][0]["decision"], ev["candidates"][0]["cut"], ev["evaluated_at"], ev["promote"]))
+        self.assertEqual([g[0] for g in got], ["confirming", "rejected", "confirming", "promoted"])
+        self.assertEqual(got[0][1], "2026-11-15")
+        for prev, cur in zip(got, got[1:]):
+            self.assertEqual(cur[1], prev[2], "each check starts where the last one ended")
+        self.assertEqual([g[3] for g in got], [None, None, None, "agepost-v1"])
+
+    def test_a_pass_against_an_earlier_live_model_does_not_count(self):
+        db, lab = portfolio()
+        specs = {k: SPECS[k] for k in ("base-v1", "agepost-v1")}
+        db.execute("INSERT INTO model_eval(evaluated_at, spec, role, registered_at, decision) VALUES(?,?,?,?,?)",
+                   (at(20).isoformat(), "agepost-v1", "candidate", "2026-11-14", "confirming"))
+        since = at(21).isoformat()
+        with patch.object(me, "too_small", return_value=None), patch.object(me, "decide", return_value=(True, "fine")):
+            ev = me.daily(db, lab, "base-v1", specs, now=at(24), B=100, since=since)
+        c = ev["candidates"][0]
+        self.assertEqual((c["decision"], c["cut"]), ("confirming", since))
+        self.assertIsNone(ev["promote"])
+        db.execute("UPDATE model_eval SET registered_at='2026-11-01' WHERE evaluated_at=?", (at(20).isoformat(),))
+        db.execute("DELETE FROM model_eval WHERE evaluated_at=?", (ev["evaluated_at"],))
+        with patch.object(me, "too_small", return_value=None), patch.object(me, "decide", return_value=(True, "fine")):
+            ev = me.daily(db, lab, "base-v1", specs, now=at(24), B=100)
+        self.assertEqual(ev["candidates"][0]["decision"], "confirming", "a pass under an older registration does not count")
 
     def test_verdicts_before_registration_never_judge_a_candidate(self):
         db, lab = portfolio()
@@ -224,6 +390,19 @@ class DailyTests(unittest.TestCase):
         self.assertEqual((cand["agepost-v1"]["cut"], cand["agepost-v1"]["n"]), ("2026-11-25", later))
         week = db.execute("SELECT COUNT(*) FROM gsc_history WHERE inspected_at >= '2026-11-22'").fetchone()[0]
         self.assertEqual(ev["live"]["n"], week)
+
+    def test_the_daily_check_counts_pages_google_stopped_looking_at_for_their_impressions(self):
+        db, lab = portfolio()
+        base = me.daily(db, lab, "base-v1", SPECS, now=at(29), B=100)["live"]
+        db, lab = portfolio()
+        quiet = [r["url"] for r in db.execute(
+            "SELECT url FROM gsc_history WHERE coverage LIKE 'Crawled%' AND inspected_at >= '2026-11-08' "
+            "AND inspected_at < '2026-11-15' ORDER BY url LIMIT 5")]                  # due again 22-29 Nov
+        db.executemany("INSERT INTO perf(url, site, gsc_recent_impr, gsc_at) VALUES(?, 's', 4, ?)",
+                       [(u, at(28).isoformat()) for u in quiet])
+        live = me.daily(db, lab, "base-v1", SPECS, now=at(29), B=100)["live"]
+        self.assertEqual(len(quiet), 5)
+        self.assertEqual((live["n"], live["indexed"]), (base["n"] + 5, base["indexed"] + 5))
 
     def test_runs_once_per_utc_day(self):
         db, lab = portfolio()
@@ -239,7 +418,7 @@ class DailyTests(unittest.TestCase):
         real = me.fit_and_score
 
         def spy(spec, train, test, inl=None):
-            if test and min(r[2] for r in test) >= "2026-11-22":               # scored on the cut 22 Nov, not a calibrator window
+            if test and min(r[2] for r in test)[:10] == "2026-11-15":         # the candidates' stretch from 15 Nov
                 seen.append((spec.inter, tuple(r[0]["url"] for r in test)))
             return real(spec, train, test, inl)
         with patch.object(me, "fit_and_score", side_effect=spy):

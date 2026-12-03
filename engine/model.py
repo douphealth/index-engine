@@ -89,8 +89,10 @@ def _site_rates(sites, counts, own_labels=None):
     return rates
 
 
-def _link_counts(db):
-    """{dst_without_slash: [all, body, from_indexed]} from pages that actually serve their own content."""
+def _link_counts(db, sources=None):
+    """{dst_without_slash: [all, body, from_indexed]} from pages that actually serve their own content. `sources`, a
+    dict, receives {dst_without_slash: set of those source pages}, so the shadow test (modeleval.daily) can count the
+    sources indexed at a cut without reading the links table again."""
     counts = defaultdict(lambda: [set(), set(), set()])
     q = """SELECT l.src, l.dst, l.in_content, ts.bucket AS sb FROM links l
            JOIN audits a ON a.url=l.src AND a.status=200 AND a.hops=0 LEFT JOIN triage ts ON ts.url=l.src"""
@@ -102,18 +104,21 @@ def _link_counts(db):
             c[1].add(r["src"])
         if r["sb"] == "INDEXED":
             c[2].add(r["src"])
+    if sources is not None:
+        sources.update((k, a) for k, (a, _, _) in counts.items())
     return {k: [len(a), len(b), len(c)] for k, (a, b, c) in counts.items()}
 
 
-def frame(db):
-    """One record per scored URL: raw inputs plus the feature vector."""
+def frame(db, link_sources=None):
+    """One record per scored URL: raw inputs plus the feature vector. `link_sources`, a dict, receives the link sources
+    read for the counts (see _link_counts)."""
     rows = db.execute("""
         SELECT t.url, t.site, t.bucket, t.flags, t.value, a.words, a.title, u.in_sitemap, u.kind, u.published, u.first_seen,
                u.lastmod, COALESCE(p.bing_impr,0) AS bing_impr, COALESCE(p.bing_clicks,0) AS bing_clicks,
                g.last_crawl
         FROM triage t JOIN urls u ON u.url=t.url LEFT JOIN audits a ON a.url=t.url LEFT JOIN perf p ON p.url=t.url
         LEFT JOIN gsc g ON g.url=t.url""").fetchall()
-    links = _link_counts(db)
+    links = _link_counts(db, link_sources)
     labelled = [r for r in rows if r["bucket"] in POS | NEG]
     known = _site_counts([r["site"] for r in labelled], [int(r["bucket"] in POS) for r in labelled])
     out = []
@@ -394,20 +399,25 @@ CAL_MAX_DAYS = 3                    # an older calibrator says too little about 
 STANDARD_WHY = "The model the engine has always used; no other model has forecast Google's later verdicts better yet."
 
 
+FLAT = "a flat guess"                # the forecast check's baseline: ONE rate for every page of every site
+
+
 def forecast_quality(skill):
-    """Plain words for the live model's forecast skill against the site average (1 - Brier / base-rate Brier)."""
+    """Plain words for the live model's forecast skill (1 - Brier / baseline Brier). The baseline is one flat guess for
+    every page of every site, the share of all training pages indexed before the cut (modeleval.daily's 'baseline'
+    row), not each site's own share: the words must not say 'site average'."""
     if skill is None:
         return "not checked yet"
     if skill > 0.02:
-        return "better than the site average"
+        return f"better than {FLAT}"
     if skill <= 0:
-        return "no better than the site average"
-    return "about the site average"
+        return f"no better than {FLAT}"
+    return f"about the same as {FLAT}"
 
 
 def _eval_rows(db, live_name):
     """(forecast, shadow) for meta from the stored daily evaluations, so both stay visible on days without one."""
-    from .modeleval import _r
+    from .modeleval import ONE_SITE, _r
     try:
         row = db.execute("SELECT * FROM model_eval WHERE role='live' AND spec=? AND brier IS NOT NULL "
                          "ORDER BY evaluated_at DESC LIMIT 1", (live_name,)).fetchone()
@@ -428,26 +438,30 @@ def _eval_rows(db, live_name):
     shadow = [{"name": c["spec"], "registered_at": c["registered_at"], "cut": c["cut"], "decision": c["decision"],
                "reason": c["reason"], "brier": c["brier"], "ece": c["ece"], "auc": c["auc"], "auc_within_site": c["auc_within"],
                "diff": c["diff"], "lo": c["diff_lo"], "hi": c["diff_hi"], "n": c["n_test"], "indexed": c["test_indexed"],
-               "clusters": c["clusters"], "evaluated_at": c["evaluated_at"]} for c in cands]
+               "clusters": c["clusters"], "evaluated_at": c["evaluated_at"],
+               "one_site": c["decision"] == "waiting" and ONE_SITE in (c["reason"] or "")} for c in cands]
     return forecast, shadow
 
 
-def _live_model(db, recs, now):
+def _live_model(db, recs, now, link_sources=None):
     """The live spec after today's shadow test (modeleval.daily, at most once per UTC day) and its calibrator.
-    Returns (spec name, __model_live__ data, calibrator or None)."""
+    `link_sources`: what frame() read from the links table. Returns (spec name, __model_live__ data, calibrator or
+    None)."""
     from . import modeleval, store
     live = store.get_meta(db, LIVE_META)
     name = live.get("spec") if live.get("spec") in SPECS else DEFAULT_SPEC
     ev = None
     try:
-        ev = modeleval.daily(db, [r for r in recs if r["bucket"] in POS | NEG], name, SPECS, now)
+        ev = modeleval.daily(db, [r for r in recs if r["bucket"] in POS | NEG], name, SPECS, now,
+                             since=live.get("since") if live.get("spec") == name else None, link_sources=link_sources)
     except Exception as e:              # the odds never depend on the shadow test working
         log(f"[model] shadow test failed: {type(e).__name__}: {str(e)[:200]}")
     if ev and ev.get("promote"):
         new = ev["promote"]
         c = next((x for x in ev.get("candidates") or () if x.get("name") == new), {})
-        why = (f"It forecast Google's verdicts on {c.get('n')} pages judged from {c.get('cut')} on better than the model it "
-               "replaces, by the rule fixed in advance." if c else "It passed the rule fixed in advance.")
+        why = (f"It forecast Google's later verdicts better than the model it replaces twice in a row, on separate "
+               f"stretches of days (the second time on {c.get('n')} pages judged from {str(c.get('cut'))[:10]} on), by the "
+               "rule fixed in advance." if c else "It passed the rule fixed in advance twice in a row.")
         live = store.set_meta(db, LIVE_META, spec=new, since=ev["evaluated_at"], why=why, detail=ev["promote_reason"],
                               previous=name, calibrator=None, calibrated_on=None, calibrator_spec=None)
         log(f"[model] {new} replaces {name}: {ev['promote_reason']}")
@@ -480,8 +494,10 @@ def score(db, request_rate=0.1, max_actions=80, per_site=12, skip_urls=(), no_re
     skip_urls, no_request_sites = set(skip_urls), set(no_request_sites)
     link_scale = float((calibration or {}).get("index", 1.0) or 1.0)
     applied, search, found = _applied_targets(db), _last_search(db), _anchor_found(db)
-    recs = frame(db)
-    live_name, live, cal = _live_model(db, recs, now)
+    sources = {}
+    recs = frame(db, link_sources=sources)
+    live_name, live, cal = _live_model(db, recs, now, sources)
+    del sources                                      # the link sets were only for the shadow test
     inter = spec_of(live_name)["inter"]
     m, meta = train(recs, live_name)
     usable = m is not None and meta.get("quality") in ("good", "fair")

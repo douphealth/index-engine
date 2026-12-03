@@ -36,18 +36,23 @@
   const modelName = (name) => MODEL[name] || "a newer model";
 
   /* ------------------------------------------------------------------ Plan: the model check */
+  // The check's baseline is ONE flat guess for every page of every site (the share of all pages indexed before then),
+  // not each site's own share (engine/modeleval.py daily, 'baseline' row).
+  const FLAT = "a flat guess for every page (the share of all pages indexed before then)";
   function forecastLine(f) {
     if (!f || !num(f.skill) || !num(f.n)) return "Not checked against later verdicts yet.";
     const head = `Checked against ${fmt(f.n)} pages Google judged after ${day(f.cut) || "the last check"}: `;
     const x = Math.round(f.skill * 100);
-    if (f.skill <= 0) return `${head}no better than the site average (${x < 0 ? `${-x}% worse than` : "the same as"} each site's average).`;
-    return `${head}${x}% better than each site's average.`;
+    if (f.skill <= 0) return `${head}no better than ${FLAT}${x < 0 ? `, ${-x}% worse` : ""}.`;
+    return `${head}${x}% better than ${FLAT}.`;
   }
 
   function candidateLine(c) {
     const name = modelName(c.name);
     switch (c.decision) {
-      case "waiting": return `${name}: waiting (${fmt(c.n || 0)} later verdicts so far).`;
+      case "waiting": return `${name}: waiting (${fmt(c.n || 0)} later verdicts so far` +
+        `${c.one_site ? ", most of them from one site, so it waits for more days of verdicts" : ""}).`;
+      case "confirming": return `${name}: passed a first check; it must pass again on later verdicts before it may replace the live model.`;
       case "rejected": return `${name}: rejected, it did not forecast Google's later verdicts better than the live model.`;
       case "passed_needs_owner": return `${name}: passed, waiting for your approval of the new odds meaning.`;
       case "promoted": return `${name}: promoted on ${day(c.evaluated_at) || "the last check"}.`;
@@ -60,13 +65,13 @@
     const r4 = (x) => (num(x) ? x.toFixed(4) : "–");
     const r3 = (x) => (num(x) ? x.toFixed(3) : "–");
     if (f) rows.push(`Live model on ${fmt(f.n)} later verdicts (${fmt(f.indexed)} indexed) from ${f.cut || "–"}: Brier ${r4(f.brier)} ` +
-      `against ${r4(f.base_rate_brier)} for each site's average, ECE ${r4(f.ece)}, AUC ${r3(f.auc)}, within-site AUC ${r3(f.auc_within_site)}.`);
+      `against ${r4(f.base_rate_brier)} for one flat rate for all sites, ECE ${r4(f.ece)}, AUC ${r3(f.auc)}, within-site AUC ${r3(f.auc_within_site)}.`);
     if (m.oof) rows.push(`Random 5-fold check on all verdicts: Brier ${r4(m.oof.brier)}, ECE ${r4(m.oof.ece)}.`);
     const live = m.live || {};
     if (live.calibrated && live.calibrator) rows.push(`Calibrator a=${r3(live.calibrator.a)}, b=${r3(live.calibrator.b)} ` +
       `on ${fmt(live.calibrator.n)} verdicts from ${live.calibrator.from || "–"} to ${live.calibrator.to || "–"}.`);
     for (const c of m.shadow || []) {
-      rows.push(`${c.name || "–"} (from ${c.cut || "–"}): ${num(c.brier) ? `Brier ${r4(c.brier)}, difference ${num(c.diff) ? c.diff.toFixed(4) : "–"}` +
+      rows.push(`${c.name || "–"} (from ${day(c.cut) || "–"}): ${num(c.brier) ? `Brier ${r4(c.brier)}, difference ${num(c.diff) ? c.diff.toFixed(4) : "–"}` +
         ` (${num(c.lo) ? c.lo.toFixed(4) : "–"} to ${num(c.hi) ? c.hi.toFixed(4) : "–"}), ECE ${r4(c.ece)}, AUC ${r3(c.auc)}. ` : ""}${c.reason || ""}`);
     }
     if (!rows.length) return null;
@@ -118,7 +123,7 @@
     const what = { google_impr: "Google impressions", google_clicks: "Google clicks", google_pos: "average position" }[metric];
     if (!what) return null;
     if (metric === "google_pos") return null;               // position moves are shown in the older Results cards
-    return `${kind === "request" ? "requested → " : ""}${what}: ${num(c.effect) ? rel(c.effect) : "–"} beyond similar pages` +
+    return `${kind === "request" ? "requested → " : ""}${what}: ${num(c.effect) ? rel(c.effect) : "–"} for the typical page, beyond similar pages` +
       `${range(c.ci, rel)} (${n} pages)${c.site_swing ? `; ${fmt(c.site_swing)} during a site-wide swing` : ""}`;
   }
 
@@ -151,13 +156,23 @@
       const x = (exp || {})[k];
       if (!x || !x.compliance) continue;
       const ct = x.compliance.treat, ch = x.compliance.hold;
-      const got = num(ct) ? `${pct(ct)} of the offered pages got the change${num(ch) ? ` (held back: ${pct(ch)})` : ""}` : "no offered page measured yet";
+      // The effect divides by the share among the MEASURED pages (compliance_measured); when it differs from the share
+      // of every enrolled page, both are said.
+      const m = x.compliance_measured || {}, mt = m.treat, mh = m.hold;
+      const differs = num(mt) && (Math.round(mt * 100) !== Math.round((num(ct) ? ct : -1) * 100) ||
+        Math.round((num(mh) ? mh : 0) * 100) !== Math.round((num(ch) ? ch : 0) * 100));
+      const got = (num(ct) ? `${pct(ct)} of the offered pages got the change${num(ch) ? ` (held back: ${pct(ch)})` : ""}` : "no offered page measured yet") +
+        (differs ? `; of the pages measured so far, ${pct(mt)}${num(mh) ? ` (held back: ${pct(mh)})` : ""}` : "");
       // Compliance is known before any outcome: a gap under the minimum is said at once, not only once measured.
       const minComp = num(((exp || {})._meta || {}).min_compliance) ? exp._meta.min_compliance : 0.2;
-      const low = num(ct) && ct - (num(ch) ? ch : 0) < minComp;
+      const gt = num(mt) ? mt : ct, gh = num(mt) ? mh : ch;
+      const low = num(gt) && gt - (num(gh) ? gh : 0) < minComp;
+      const LOW = "too few offered pages got the change", NONE = "not measured yet";
       let tail;
-      if (num(x.cace)) tail = `effect on the pages that got it: ${pts(x.cace)}${range(x.cace_ci, pts)}.`;
-      else if (x.cace_reason === "too few offered pages got the change" || low) tail = `too few offered pages got the change (${num(ct) ? pct(ct) : "–"}), so it cannot say what the change does yet.`;
+      if (num(x.cace)) tail = `effect on the pages that got it: ${pts(x.cace)}${range(x.cace_ci, pts)}` +
+        `${x.cace_reason ? `; not used yet: ${x.cace_reason}` : ""}.`;
+      else if (x.cace_reason === LOW || low) tail = `too few offered pages got the change (${num(gt) ? pct(gt) : "–"}), so it cannot say what the change does yet.`;
+      else if (x.cace_reason && x.cace_reason !== NONE) tail = `${x.cace_reason}.`;
       else tail = `not measured yet${x.next ? `; first pages measurable from ${day(x.next)}` : ""}.`;
       out.push(`${NAME[k]}: ${got}; ${tail}`);
     }
