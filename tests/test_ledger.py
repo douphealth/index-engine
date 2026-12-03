@@ -42,8 +42,10 @@ class LedgerCase(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def link(self, op, url, when, status="applied", auto=None):
-        self.db.execute("INSERT INTO link_ops(id, site, source, target, anchor, status, applied_at, auto) "
-                        "VALUES(?,?,?,?,?,?,?,?)", (op, SITE, page(999), url, "a", status, when, auto))
+        self.db.execute("INSERT INTO link_ops(id, site, source, target, anchor, status, applied_at) "
+                        "VALUES(?,?,?,?,?,?,?)", (op, SITE, page(999), url, "a", status, when))
+        if auto is not None:
+            self.db.execute("INSERT INTO link_auto(id, auto) VALUES(?,?)", (op, auto))
 
     def cleanup(self, op, url, when, auto, status="applied"):
         self.db.execute("INSERT INTO cleanup_ops(id, site, url, status, applied_at, auto) VALUES(?,?,?,?,?,?)",
@@ -68,7 +70,7 @@ class SyncTests(LedgerCase):
         self.assertEqual(len(rows), 3)
         self.assertEqual({r["lead_id"] for r in rows}, {"link:a", "link:c"})
         self.assertEqual(rows[1]["lead_id"], "link:a")              # the second link to p1 is folded into the first
-        self.assertEqual({r["actor"] for r in rows}, {"unknown"})   # links applied before link_ops.auto existed
+        self.assertEqual({r["actor"] for r in rows}, {"unknown"})   # links applied before link_auto existed
 
     def test_a_link_after_the_lead_window_starts_a_new_lead(self):
         self.link("a", page(1), at(70))

@@ -971,9 +971,10 @@ def _apply_one(db, lk, wpc, auto=False):
         else:
             msg = "applied in WordPress; the page has not picked it up yet (page cache). Re-checked every tick"
         db.execute("INSERT OR REPLACE INTO link_ops(id, site, source, target, anchor, post_id, post_type, status, "
-                   "applied_at, backup, result, auto) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                   "applied_at, backup, result) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                    (lk["id"], lk["site"], lk["source"], lk["target"], raw[s:e], loc[0], loc[1], "applied", now_iso(),
-                    str(bk), msg, int(bool(auto))))
+                    str(bk), msg))
+        db.execute("INSERT OR REPLACE INTO link_auto(id, auto) VALUES(?,?)", (lk["id"], int(bool(auto))))
         return True, msg
     except Exception as e:
         return False, f"{type(e).__name__}: {str(e)[:160]}"

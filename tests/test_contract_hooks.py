@@ -15,6 +15,7 @@ from engine import bing, brain, config, links, publish, recovery, store, util
 NEW_TABLES = {
     "aeo_pages": ["url", "version", "digest", "extracted_at", "changed_at", "data", "terms"],
     "llms_txt": ["site", "fetched_at", "status", "kind", "sha", "text"],
+    "link_auto": ["id", "auto"],
     "revenue": ["import_id", "source", "kind", "site", "url", "day_start", "day_end", "amount", "orders", "currency"],
     "revenue_imports": ["id", "origin", "name", "source", "rows", "rejected", "sites", "day_start", "day_end", "status",
                         "error", "replaced", "imported_at"],
@@ -32,7 +33,10 @@ NEW_INDEXES = {"triage_site": ("triage", ["site"]), "snapshots_site": ("snapshot
                "ledger_kind": ("action_ledger", ["kind", "executed_at"]), "ledger_url": ("action_ledger", ["url"]),
                "ledger_due": ("action_ledger", ["next_due"])}
 NEW_COLUMNS = {"triage": ["cls", "cause", "confidence", "cause_action", "evidence", "fresh"],
-               "ai_access": ["known_state"], "page_trend": ["b_90"], "link_ops": ["auto"]}
+               "ai_access": ["known_state"], "page_trend": ["b_90"]}
+# The columns engines before v3 insert into link_ops positionally (links.py:890 on main 0619624): never more.
+LINK_OPS_V2 = ["id", "site", "source", "target", "anchor", "post_id", "post_type", "status", "applied_at", "backup",
+               "result"]
 
 
 def columns(db, table):
@@ -86,6 +90,18 @@ class SchemaContract(unittest.TestCase):
         self.assertEqual((ledger["status"][3], ledger["status"][4]), (1, "'live'"))
         self.assertEqual(ledger["outcomes"][4], "'{}'")
 
+    def test_a_rolled_back_engine_can_still_record_its_links(self):
+        """Engines before v3 save the post, then INSERT OR REPLACE INTO link_ops VALUES(11 values). If the PC rolls back
+        after v3 migrated its database, that insert must still work, or links reach WordPress with no record, no daily
+        cap and no Undo. So v3 adds no column to link_ops."""
+        db = store.connect(self.path)
+        self.addCleanup(db.close)
+        self.assertEqual(columns(db, "link_ops"), LINK_OPS_V2)
+        db.execute("INSERT OR REPLACE INTO link_ops VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   ("x", "a.example", "https://a.example/s/", "https://a.example/t/", "words", 1, "post", "applied",
+                    "2026-12-03T10:00:00+00:00", "{}", "applied; visible to visitors"))
+        self.assertEqual(db.execute("SELECT status FROM link_ops WHERE id='x'").fetchone()[0], "applied")
+
     def test_a_second_connect_changes_nothing(self):
         db = store.connect(self.path)
         before = schema_dump(db)
@@ -119,7 +135,7 @@ class SchemaContract(unittest.TestCase):
                          [tuple(r) for r in triage])
         self.assertEqual(db.execute("SELECT COUNT(*) FROM triage WHERE cls IS NOT NULL OR evidence IS NOT NULL")
                          .fetchone()[0], 0)
-        self.assertEqual(db.execute("SELECT COUNT(*) FROM link_ops WHERE auto IS NOT NULL").fetchone()[0], 0)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM link_auto").fetchone()[0], 0)
         for name in NEW_INDEXES:
             self.assertIsNotNone(db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (name,)).fetchone(), name)
 
@@ -168,7 +184,8 @@ class LinkOpsAuto(unittest.TestCase):
         reports = []
         links.apply(self.db, [lk], {}, {"a.example": self.wp}, lambda *a: reports.append(a))
         self.assertEqual(reports[0][1], "applied", reports)
-        return self.db.execute("SELECT status, auto, result FROM link_ops WHERE id=?", (lk["id"],)).fetchone()
+        return self.db.execute("SELECT l.status, a.auto, l.result FROM link_ops l LEFT JOIN link_auto a ON a.id = l.id "
+                               "WHERE l.id=?", (lk["id"],)).fetchone()
 
     def test_a_proposed_link_the_autopilot_applies_is_auto(self):
         row = self.applied("proposed")

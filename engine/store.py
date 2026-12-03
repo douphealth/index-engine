@@ -67,6 +67,10 @@ CREATE INDEX IF NOT EXISTS link_corpus_site ON link_corpus(site);
 -- Internal links the engine inserted (for verification, impact tracking and undo).
 CREATE TABLE IF NOT EXISTS link_ops(id TEXT PRIMARY KEY, site TEXT, source TEXT, target TEXT, anchor TEXT, post_id INT,
   post_type TEXT, status TEXT, applied_at TEXT, backup TEXT, result TEXT);
+-- 1 when the autopilot applied the link without an owner click, 0 when the owner approved it (links._apply_one).
+-- Kept out of link_ops on purpose: engines before v3 insert into link_ops with 11 positional values after the post
+-- is saved, so a twelfth column would make a rolled-back engine edit WordPress without recording the link.
+CREATE TABLE IF NOT EXISTS link_auto(id TEXT PRIMARY KEY, auto INT NOT NULL);
 CREATE INDEX IF NOT EXISTS link_ops_target_status_at ON link_ops(target, status, applied_at);
 
 -- Search traffic per day and engine (Bing: GetRankAndTrafficStats; Google: Search Analytics by date). Re-pulled
@@ -207,8 +211,6 @@ MIGRATIONS = [
     "ALTER TABLE triage ADD COLUMN fresh TEXT",
     # Bing clicks over the 90 days ending at the series end (bing.store_page_trend).
     "ALTER TABLE page_trend ADD COLUMN b_90 INT",
-    # 1 when the autopilot applied the link without an owner click, 0 when the owner approved it (links._apply_one).
-    "ALTER TABLE link_ops ADD COLUMN auto INT",
 ]
 
 

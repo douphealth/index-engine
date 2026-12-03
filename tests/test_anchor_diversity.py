@@ -64,8 +64,8 @@ class ProposeTest(unittest.TestCase):
 
     def applied(self, n, anchor=QUERY):
         for i in range(n):
-            self.db.execute("INSERT INTO link_ops(id, site, source, target, anchor, status, applied_at, auto) "
-                            "VALUES(?,?,?,?,?,'applied','2026-11-20T00:00:00+00:00',1)",
+            self.db.execute("INSERT INTO link_ops(id, site, source, target, anchor, status, applied_at) "
+                            "VALUES(?,?,?,?,?,'applied','2026-11-20T00:00:00+00:00')",
                             (f"old{i}{anchor[:4]}", SITE, f"https://plants.test/old-{i}/", TARGET, anchor))
 
     def propose(self):
@@ -153,8 +153,9 @@ class ApplyTest(unittest.TestCase):
 
     def fake_apply(self, db, lk, wpc, auto=False):
         self.applied.append(lk["id"])
-        db.execute("INSERT INTO link_ops(id, site, source, target, anchor, status, applied_at, auto) VALUES(?,?,?,?,?,?,?,?)",
-                   (lk["id"], lk["site"], lk["source"], lk["target"], lk["anchor"], "applied", "2026-12-03T00:00:00+00:00", int(auto)))
+        db.execute("INSERT INTO link_ops(id, site, source, target, anchor, status, applied_at) VALUES(?,?,?,?,?,?,?)",
+                   (lk["id"], lk["site"], lk["source"], lk["target"], lk["anchor"], "applied", "2026-12-03T00:00:00+00:00"))
+        db.execute("INSERT INTO link_auto(id, auto) VALUES(?,?)", (lk["id"], int(auto)))
         return True, "ok"
 
     def old(self, n, site="plantastichaven.com", anchor="How Often to Water Philodendron", target=None):

@@ -105,9 +105,10 @@ def _all(db, sql, *args):
 def _ops(db):
     """Every change in the op tables and every request mark, as dicts {id, kind, ref, site, url, t, actor, backup, undone}."""
     out = []
-    auto = "auto" if "auto" in _cols(db, "link_ops") else "NULL AS auto"
-    for r in _all(db, f"SELECT id, site, target, applied_at, status, backup, {auto} FROM link_ops "
-                      "WHERE applied_at IS NOT NULL AND status IN ('applied', 'undone')"):
+    # Who applied a link lives in link_auto (store.py: kept out of link_ops for engines before v3).
+    auto = "(SELECT a.auto FROM link_auto a WHERE a.id = l.id)" if _cols(db, "link_auto") else "NULL"
+    for r in _all(db, f"SELECT l.id, l.site, l.target, l.applied_at, l.status, l.backup, {auto} AS auto FROM link_ops l "
+                      "WHERE l.applied_at IS NOT NULL AND l.status IN ('applied', 'undone')"):
         out.append({"kind": "link", "ref": r["id"], "site": r["site"], "url": r["target"], "at": r["applied_at"],
                     "actor": ACTOR.get(r["auto"], "unknown"), "backup": r["backup"], "undone": r["status"] == "undone"})
     auto = "auto" if "auto" in _cols(db, "cleanup_ops") else "NULL AS auto"
