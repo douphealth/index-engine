@@ -2418,7 +2418,15 @@ function visLine(e, name) {
 }
 function pruneCsv(site, rows) {
   const cols = ["decision", "url", "title", "why", "target", "bucket", "flags", "google_clicks_90d", "google_impr_90d", "bing_clicks", "bing_impr", "words", "age_days", "inbound_links"];
-  const esc = (v) => { const t = v === null || v === undefined ? "" : String(v); return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
+  // The Pages CSV's cell rule (IndexWorkspace.csv): crawled text that starts like a formula (=, +, -, @, or a tab or CR
+  // first) gets a leading ' so a spreadsheet shows it as text; quotes, commas and line breaks (CR too) are quoted. Numbers
+  // stay numbers.
+  const esc = (v) => {
+    if (typeof v === "number") return Number.isFinite(v) ? String(v) : "";
+    let t = v === null || v === undefined ? "" : String(v);
+    if (/^\s*[=+@-]/.test(t) || /^[\t\r\n]/.test(t)) t = `'${t}`;
+    return /[",\r\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
+  };
   const text = [cols.join(","), ...rows.map((r) => cols.map((c) => esc(r[c])).join(","))].join("\n");
   saveFile(`prune-plan-${site}.csv`, ["﻿" + text], "text/csv;charset=utf-8");
 }
