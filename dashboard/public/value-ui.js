@@ -47,13 +47,20 @@
     const parts = Object.entries((V && V.coverage) || {}).filter(([, d]) => num(d) !== null && d < days(V));
     return parts.length ? `revenue files: ${parts.map(([s, d]) => `${s} ${d} of ${days(V)} days`).join(", ")}` : "";
   };
-  // The cents show below 10 (for a range, when its top is below 10, so both ends read alike).
-  function money(v, cur, top) {
-    const n = num(v), ref = num(top) === null ? n : num(top);
+  // A known amount never reads as 0: the cents show below 10 and for any amount under 0.50, and an amount under one
+  // cent (a value per click) gets the digits it needs. The ends of a range share one format (pass the other end).
+  function digits(...vals) {
+    const ns = vals.map(num).filter((n) => n !== null).map(Math.abs);
+    const top = Math.max(0, ...ns), least = Math.min(Infinity, ...ns.filter((n) => n > 0));
+    const d = least < 0.005 ? Math.min(6, Math.ceil(-Math.log10(least)) + 1) : top < 10 || least < 0.5 ? 2 : 0;
+    return [Math.min(d, 2), d];
+  }
+  function money(v, cur, other) {
+    const n = num(v);
     if (n === null || typeof cur !== "string" || !/^[A-Z]{3}$/.test(cur)) return null;
     try {
-      const d = Math.abs(ref) < 10 ? 2 : 0;
-      return new Intl.NumberFormat(undefined, { style: "currency", currency: cur, minimumFractionDigits: d, maximumFractionDigits: d }).format(n);
+      const [min, max] = digits(n, other);
+      return new Intl.NumberFormat(undefined, { style: "currency", currency: cur, minimumFractionDigits: min, maximumFractionDigits: max }).format(n);
     } catch { return null; }
   }
   const sourceChips = (value) => {
@@ -80,7 +87,7 @@
       h("span", { class: "muted tiny", text: `  about +${clicks(x.gain)}` }));
     let worth = null;
     if (x.money !== null && x.money !== undefined) {
-      const lo = money(x.money_lo, x.currency, x.money_hi), hi = money(x.money_hi, x.currency), mid = money(x.money, x.currency);
+      const lo = money(x.money_lo, x.currency, x.money_hi), hi = money(x.money_hi, x.currency, x.money_lo), mid = money(x.money, x.currency);
       if (mid) {
         worth = h("div", { class: "small" }, h("b", { text: lo && hi ? `${lo}–${hi} / 4 wks` : `${mid} / 4 wks` }),
           h("span", { class: "muted tiny", text: `  about ${mid}` }),
@@ -172,7 +179,7 @@
     const { h } = ctx;
     let text;
     if (V.state === "ok" && money(V.per_click, V.currency)) {
-      const lo = money(V.lo, V.currency, V.hi), hi = money(V.hi, V.currency);
+      const lo = money(V.lo, V.currency, V.hi), hi = money(V.hi, V.currency, V.lo);
       text = `Revenue: about ${money(V.per_click, V.currency)} per search click` + (lo && hi ? ` (90% range ${lo} to ${hi})` : "") +
         `, from ${(V.sources || []).some((s) => s && s.source === "ga4") ? "Google Analytics" : "your revenue files"} ` +
         (covered(V) ? `over the days the data covers (${covered(V)}).` : `over ${days(V)} days.`);

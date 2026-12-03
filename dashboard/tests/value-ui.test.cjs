@@ -165,6 +165,24 @@ test("revenue from files that cover part of the 90 days never reads as 90 days o
   assert.match(text(growth(P, { revenue: revenue({ sites: { "example.com": whole } }) })), /€150 from search in 90 days/);
 });
 
+test("a known small amount never reads as zero", () => {
+  const P = load();
+  const value = { basis: "site_avg", per_click: 0.004, lo: 0.002, hi: 0.009, currency: "EUR", sources: [{ source: "import", import_id: 1 }] };
+  const usd = [item({ id: "s1", value, money: 0.45, money_lo: 0.1, money_hi: 0.45, currency: "EUR", list: "money" }),
+    item({ id: "s2", value, money: 4.1, money_lo: 0.3, money_hi: 12.4, currency: "EUR", list: "money", rank: 2 }),
+    item({ id: "s3", value, money: 0.004, money_lo: 0.001, money_hi: 0.008, currency: "EUR", list: "money", rank: 3 })];
+  const t = text(growth(P, { ranked: { money: { EUR: usd }, clicks: [], no_estimate: 0, listed: { clicks: 0, money: { EUR: 3 } }, method: METHOD } }));
+  assert.match(t, /€0\.10–€0\.45 \/ 4 wks/);
+  assert.match(t, /about €0\.45/);
+  assert.match(t, /€0\.30–€12\.40 \/ 4 wks/, "a range whose top is 10 or more keeps the cents of a bottom below 1");
+  assert.match(t, /€0\.001–€0\.008 \/ 4 wks/);
+  assert.match(t, /about €0\.004/);
+  assert.doesNotMatch(t, /€0(?![.\d])/, "no known amount shows as €0");
+  const line = text(P.render("site", { site: "example.com", s: {}, summary: { revenue: { sites: { "example.com": {
+    state: "ok", currency: "EUR", per_click: 0.004, lo: 0.0021, hi: 0.0093, window: { days: 90 }, sources: [{ source: "import", import_id: 1 }] } } } }, h }));
+  assert.match(line, /about €0\.004 per search click \(90% range €0\.0021 to €0\.0093\)/);
+});
+
 test("an item with money but a missing currency is never shown as money", () => {
   const P = load();
   const odd = item({ id: "x1", money: 10, money_lo: 5, money_hi: 15, value: { basis: "page", sources: [] } });
