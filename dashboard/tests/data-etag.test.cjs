@@ -83,6 +83,24 @@ test("keyFor maps paths to KV keys", async () => {
   assert.equal(keyFor(["site", "example.com"], "prune"), "site:example.com:prune");
   assert.equal(keyFor(["site", "example.com"], "rows"), null);
   assert.equal(keyFor(["site", "example.com"]), "site:example.com");
+  assert.equal(keyFor(["site", "a.com"], "diagnosis"), "site:a.com:diagnosis");
+  assert.equal(keyFor(["site", "a.com"], "aeo"), "site:a.com:aeo");
+  assert.equal(keyFor(["site", "a.com"], "aeo2"), null);
+});
+
+test("the diagnosis and aeo parts are served with an ETag and revalidate to an empty 304", async () => {
+  const meta = { updated_at: "2026-12-03T08:00:00.000Z", gzip: true };
+  const e = env({ "site:a.com:aeo": { body: "gz-aeo", metadata: meta }, "site:a.com:diagnosis": { body: "gz-diag", metadata: meta } });
+  for (const part of ["aeo", "diagnosis"]) {
+    const res = await get(e, ["site", "a.com"], {}, `?part=${part}`);
+    assert.equal(res.status, 200, part);
+    assert.equal(res.headers.get("Content-Encoding"), "gzip");
+    const etag = res.headers.get("ETag");
+    assert.equal(etag, '"20261203080000000g"');
+    const again = await get(e, ["site", "a.com"], { "If-None-Match": etag }, `?part=${part}`);
+    assert.equal(again.status, 304, part);
+    assert.equal(await again.text(), "");
+  }
 });
 
 test("one part of a site's table is served from its own key; an unknown part is 404", async () => {
@@ -107,7 +125,7 @@ test("the engine may upload run logs (kept 14 days) and site parts; other keys a
   assert.equal((await put("log")).status, 200);
   assert.equal(e.DATA.entries.log.options.expirationTtl, undefined, "the daily log does not expire");
   for (const key of ["site:example.com", "site:example.com:prune", "site:example.com:opportunities", "site:example.com:crawl",
-    "site:example.com:revival", "summary", "health"]) assert.equal((await put(key)).status, 200, key);
+    "site:example.com:revival", "site:example.com:diagnosis", "site:example.com:aeo", "summary", "health"]) assert.equal((await put(key)).status, 200, key);
   for (const key of ["log:evil", "log:", "log:12345678901", "site:example.com:rows", "site:Bad Site", "secrets", "site:example.com:prune:x"])
     assert.equal((await put(key)).status, 400, key);
 });

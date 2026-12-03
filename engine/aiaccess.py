@@ -39,6 +39,10 @@ BROWSER = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, 
 PAUSE_S = 0.3
 BLOCKED = {"blocked_robots", "blocked_edge"}
 POSITIVE = {"allowed", "robots_only"}
+STATE_WORDS = {"allowed": "answered a probe", "robots_only": "allowed by robots.txt",
+               "blocked_robots": "blocked by robots.txt", "blocked_edge": "refused at the edge",
+               "unknown": "could not be checked"}
+PROBED = {name for name, _role, ua in BOTS if ua}   # bots this module sends a live request as
 
 
 def _get(session, url, ua):
@@ -76,13 +80,15 @@ def _robots(session, base):
     if r.status_code in (404, 410):
         txt = ""                              # explicit missing file, not a transient failure
     elif r.status_code == 200:
-        txt = r.text
-        if txt.lstrip("\ufeff \r\n\t").startswith("<") or "text/html" in r.headers.get("Content-Type", "").lower():
+        # Decode the bytes here: a BOM without a charset header would otherwise read as Latin-1 and hide the rules.
+        # Judge the body, not the Content-Type: valid rules served as text/html still count, an HTML page does not.
+        txt = (r.content or b"").decode("utf-8-sig", "replace")
+        if txt.lstrip().startswith("<"):
             return None                       # HTML shell/challenge in place of robots.txt
     else:
         return None
     rp = robotparser.RobotFileParser()
-    rp.parse(txt.lstrip("\ufeff").splitlines())
+    rp.parse(txt.splitlines())
     return rp
 
 
@@ -114,13 +120,16 @@ def run(db, sites, session=None):
         rows, baseline_ok = got
         if not baseline_ok:
             log(f"[ai-access] {site}: home page did not answer normally; live crawler probes inconclusive")
-        prev = {r["bot"]: r["state"] for r in db.execute("SELECT bot, state FROM ai_access WHERE site=?", (site,))}
+        # Compare with the last conclusive state: a day of "unknown" must not re-raise a known block or hide a recovery.
+        prev = {r["bot"]: r["known_state"] or (r["state"] if r["state"] != "unknown" else None)
+                for r in db.execute("SELECT bot, state, known_state FROM ai_access WHERE site=?", (site,))}
         now = now_iso()
         newly_blocked, unblocked, training = [], [], []
         for r in rows:
-            db.execute("INSERT OR REPLACE INTO ai_access(site, bot, role, robots_ok, http, state, checked_at) VALUES(?,?,?,?,?,?,?)",
-                       (site, r["bot"], r["role"], r["robots_ok"], r["http"], r["state"], now))
             before, after = prev.get(r["bot"]), r["state"]
+            db.execute("INSERT OR REPLACE INTO ai_access(site, bot, role, robots_ok, http, state, checked_at, known_state) "
+                       "VALUES(?,?,?,?,?,?,?,?)", (site, r["bot"], r["role"], r["robots_ok"], r["http"], after, now,
+                                                 before if after == "unknown" else after))
             if before is None or before == after or after == "unknown":
                 continue
             if r["role"] == "training":
@@ -144,7 +153,7 @@ def run(db, sites, session=None):
         if training:
             alerts.add(db, site, None, "ai_training_access", "info",
                        "Training-crawler access evidence changed: "
-                       + ", ".join(f"{r['bot']} now {r['state']}" for r in training) + ".")
+                       + ", ".join(f"{r['bot']} now {STATE_WORDS.get(r['state'], r['state'])}" for r in training) + ".")
         blocked = [r["bot"] for r in rows if r["role"] == "search" and r["state"] in BLOCKED]
         unknown = [r["bot"] for r in rows if r["role"] == "search" and r["state"] == "unknown"]
         robots_only = [r["bot"] for r in rows if r["role"] == "search" and r["state"] == "robots_only"]
@@ -167,10 +176,12 @@ def summary(db, site):
     if not rows:
         return None
     bots = [dict(r) for r in rows]
-    # Old versions also reported failed and missing probes as allowed. Be conservative until refreshed.
+    # Old versions also reported failed and missing probes as allowed. Be conservative until refreshed: a bot that is
+    # never probed and that robots.txt allows reads as robots-only; any other "allowed" without a 200 reads as unknown.
     for bot in bots:
         if bot["state"] == "allowed" and bot["http"] != 200:
-            bot["state"] = "unknown"
+            robots_only = bot["http"] is None and bot["bot"] not in PROBED and bot["robots_ok"] == 1
+            bot["state"] = "robots_only" if robots_only else "unknown"
     return {"checked_at": max(r["checked_at"] for r in bots),
             "search_blocked": [r["bot"] for r in bots if r["role"] == "search" and r["state"] in BLOCKED],
             "search_unknown": [r["bot"] for r in bots if r["role"] == "search" and r["state"] == "unknown"],

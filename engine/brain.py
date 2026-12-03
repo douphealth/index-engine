@@ -55,6 +55,7 @@ def link_sources(actions, results, k=3):
 
 
 def analyze(db, sites):
+    extra = {}                                     # intel keys the v3 hooks add (ranked, revenue)
     results = triage.run(db, sites, with_manual=False)
     for site, res in results.items():
         res["recovery"] = recovery.analyze(db, site, res)
@@ -65,13 +66,17 @@ def analyze(db, sites):
                 res["buckets"][url] = (bucket, list(flags) + ["TEMPLATE_ARTIFACT"])
                 db.execute("UPDATE triage SET flags = CASE WHEN flags = '' THEN 'TEMPLATE_ARTIFACT' ELSE flags || ',TEMPLATE_ARTIFACT' END "
                            "WHERE url=?", (url,))
+    # hook:diagnose
     pruned, demoted = prune_targets(db, results), demoted_sites(results)
+    # hook:learning
     meta, actions, gains, potential = model.score(db, request_rate=impact.request_rate(db), skip_urls=pruned,
                                                   no_request_sites=demoted)
     prior = opportunities.portfolio_curves(db)
     for site, res in results.items():
         res["opportunities"] = opportunities.analyze(db, site, res["buckets"], prior=prior)
+        # hook:keywords
         res["ai_access"] = aiaccess.summary(db, site)
+        # hook:aeo
         res["link_gaps"] = linkgaps.analyze(db, site, res["buckets"])
         res["traffic"] = traffic.site_traffic(db, site)
         res["health"] = traffic.bing_health(db, site)
@@ -79,6 +84,7 @@ def analyze(db, sites):
         res["revival"] = revival.analyze(db, site, res["traffic"])
         res["revival"]["headline"] = revival.headline(site, res["traffic"], res["revival"], res["health"])
     link_sources(actions, results)
+    # hook:value
     # Google has demoted these sites as a whole: a manual request cannot help there, and the dashboard hides them.
     for site, items in triage.manual_portfolio(db, results, gains["request"], skip=demoted, skip_urls=pruned).items():
         results[site]["manual"] = items
@@ -92,5 +98,7 @@ def analyze(db, sites):
         alerts.resolve_cleared(db)
     except Exception as e:                         # never at the cost of the analysis
         log(f"[alerts] could not check which alerts cleared: {str(e)[:160]}")
+    # What the analysis producers want the owner to decide (results[site]['decisions']); publish validates them.
+    decisions = [d for r in results.values() for d in r.get("decisions") or []]
     return results, {"results": learned, "model": meta, "actions": actions, "potential": potential, "link_gain": gains["add_links"],
-                     "impact": imp}
+                     "impact": imp, "decisions": decisions, **extra}

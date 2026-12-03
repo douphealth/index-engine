@@ -3,14 +3,16 @@
 
 push() uploads every site table on its own (one failure never stops the others), then the summary, then the logs, and
 returns (run_summary, failed_keys). Besides each full site table it uploads the parts single pages need
-(site:<s>:prune, :opportunities, :crawl, :revival). An unchanged table or part is not sent again (dashboard.put), and
-summary.sites[].table_at says which version of the table the dashboard holds.
+(site:<s>:prune, :opportunities, :crawl, :revival, and :diagnosis and :aeo when the site has them). An unchanged table or
+part is not sent again (dashboard.put), and summary.sites[].table_at says which version of the table the dashboard holds.
+Keys of a site table that start with '_' travel only in a part, never in the full table.
 """
+import json
 import re
 import sqlite3
 from collections import Counter
 
-from . import config, crawl, doctor, linkgaps, opportunities, recovery, report, sitemaps, store
+from . import actioncards, config, crawl, doctor, linkgaps, opportunities, recovery, report, sitemaps, store
 from .triage import BLOCKERS
 from .util import log
 
@@ -19,10 +21,23 @@ COLS = ["url", "bucket", "flags", "reason", "action", "value", "google", "bing",
         "odds", "why", "trust", "checked_at", "http_status", "canonical_state", "canonical", "robots_google", "noindex",
         "inspected_at", "google_verdict", "google_coverage", "google_error", "google_canonical", "last_crawl",
         "gsc_clicks", "gsc_impr", "gsc_at", "bing_clicks", "bing_impr", "bing_at", "linked_at", "gsc_link",
-        "googlebot_last", "googlebot_7d", "googlebot_30d", "bingbot_last"]
+        "googlebot_last", "googlebot_7d", "googlebot_30d", "bingbot_last",
+        "cls", "cause", "confidence", "cause_action"]          # v3: the page's diagnosis (engine/diagnose.py)
 CRAWL_COLS = {"googlebot_last": "g_last", "googlebot_7d": "g_7d", "googlebot_30d": "g_30d", "bingbot_last": "b_last"}
 KNOWN = ("INDEXED", "CRAWLED_NOT_INDEXED", "DISCOVERED_NOT_INDEXED", "UNKNOWN_TO_GOOGLE", "GOOGLE_STALE", "GOOGLE_PICKED_OTHER")
-PARTS = ("prune", "opportunities", "crawl", "revival")
+BASE_PARTS = ("prune", "opportunities", "crawl", "revival")
+PARTS = BASE_PARTS + ("diagnosis", "aeo")      # the last two only when the site has them
+CAUSES_TOP = 12             # summary.sites[].diagnosis_mix.causes: the most common causes
+GA4_FIX = {"api_disabled": "Enable the Google Analytics Data API in the Google Cloud project of the engine service account",
+           "no_access": "Give the engine service account Viewer access to this GA4 property",
+           "ambiguous": "More than one GA4 property streams this site: name the one to use in "
+                        "Index-Engine-Revenue/ga4_properties.json",
+           "no_property": "No GA4 property visible to the engine streams this site"}
+GA4_DETAIL = {"api_disabled": "The engine cannot read Google Analytics: its Data API is switched off",
+              "no_access": "The engine cannot read this site's Google Analytics property",
+              "ambiguous": "More than one Google Analytics property collects this site's visits",
+              "no_property": "The engine sees no Google Analytics property for this site",
+              "error": "Google Analytics could not be read"}
 CRAWL_PART_COLS = ["url", "title", "bucket", "value", "googlebot_last", "googlebot_30d"]     # what the Crawlers page reads
 FULL_TRIGGERS = ("schedule", "dashboard", "manual")     # runs that crawl and measure everything ('publish' only re-uploads)
 BREAK_AFTER = 3             # uploads failing in a row: the dashboard is down, so the other site tables wait for next time
@@ -76,6 +91,12 @@ def setup_gaps(site, meta):
         rows.append(_access_gap("gsc_access", meta, "google", "Search Console", doctor.FIX["site_google"]))
     if not meta.get("bing_site"):
         rows.append(_access_gap("bing_access", meta, "bing", "Bing Webmaster Tools", doctor.FIX["site_bing"]))
+    ga4 = meta.get("ga4")
+    if isinstance(ga4, dict) and ga4.get("state") != "ok":
+        state, why = str(ga4.get("state") or "error"), str(ga4.get("why") or "").strip()
+        fix = GA4_FIX.get(state) or "GA4 could not be read: " + (why or "no reason was given")
+        rows.append(gap("ga4", "missing" if state == "no_property" else "failed", GA4_DETAIL.get(state, GA4_DETAIL["error"]),
+                        fix))
     return rows
 
 
@@ -107,6 +128,7 @@ def build(db, results, generated_at, submitted=None, disabled=(), intel=None):
     intel = intel or {}
     sites, tables, requests_ = [], {}, []
     glinks = report.result_links(db)
+    seen_at = {}                # url -> evidence_at, from the rows each site table already reads
     order = {s: i for i, s in enumerate(config.SITES)}
     for site in sorted(results, key=lambda s: order.get(s, len(order))):
         res = results[site]
@@ -125,10 +147,14 @@ def build(db, results, generated_at, submitted=None, disabled=(), intel=None):
                                     CASE WHEN p.bing_at IS NOT NULL THEN p.bing_clicks END AS bing_clicks,
                                     CASE WHEN p.bing_at IS NOT NULL THEN p.bing_impr END AS bing_impr, p.bing_at,
                                     (SELECT MAX(l.applied_at) FROM link_ops l
-                                     WHERE l.target=t.url AND l.status='applied') AS linked_at, g.result_link AS gsc_link
+                                     WHERE l.target=t.url AND l.status='applied') AS linked_at, g.result_link AS gsc_link,
+                                    t.cls, t.cause, t.confidence, t.cause_action
                              FROM triage t JOIN urls u ON u.url=t.url LEFT JOIN audits a ON a.url=t.url
                              LEFT JOIN gsc g ON g.url=t.url LEFT JOIN perf p ON p.url=t.url
                              WHERE t.site=? ORDER BY t.value DESC""", (site,)).fetchall()
+        fetched_by = crawl.pages(db, site)
+        crawl_sum = crawl.site_summary(db, site, known=fetched_by)
+        mix, evidence = diagnosis(db, site)
         sites.append({
             "site": site, "urls": snap["total"], "counts": dict(res["counts"]), "conflicts": snap.get("conflicts", 0),
             "excluded": snap.get("excluded", 0), "bing_earners": snap["bing_earners"], "indexnow": meta.get("indexnow"),
@@ -147,7 +173,7 @@ def build(db, results, generated_at, submitted=None, disabled=(), intel=None):
             "recovery": recovery.site_summary(res.get("recovery")),
             "link_gaps": linkgaps.site_summary(res.get("link_gaps")),
             "ai_access": res.get("ai_access"),
-            "crawl": {k: v for k, v in (crawl.site_summary(db, site) or {}).items() if k != "series"} or None,
+            "crawl": {k: v for k, v in (crawl_sum or {}).items() if k != "series"} or None,
             "flags": dict(Counter(f for r in rows if r["bucket"] not in BLOCKERS and "IGNORED" not in (r["flags"] or "")
                                   for f in (r["flags"] or "").split(",") if f)),
             "potential": (intel.get("potential") or {}).get(site, {}),
@@ -156,12 +182,14 @@ def build(db, results, generated_at, submitted=None, disabled=(), intel=None):
             "bing_sitemaps": [{k: sm.get(k) for k in ("path", "lastCrawled", "status", "urls")} for sm in meta.get("bing_sitemaps") or []],
             "feed": {k: (meta.get("feed") or {}).get(k) for k in ("url", "ok", "items", "hubs", "why")} if meta.get("feed") else None,
             "lastmod_trusted": sitemaps.lastmod_trusted(meta) if meta.get("lastmod_health") else None,
+            "diagnosis_mix": mix,
+            "aeo": (res.get("aeo") or {}).get("summary"),
+            "freshness": actioncards.site_freshness(db, site),
         })
-        fetched_by = crawl.pages(db, site)
         cell = lambda r, c: ((fetched_by.get(r["url"]) or {}).get(CRAWL_COLS[c]) if c in CRAWL_COLS else r[c])  # noqa: E731
         tables[site] = {"site": site, "generated_at": generated_at, "schema_version": 2, "cols": COLS,
                         "rows": [[v if (v := cell(r, c)) is not None else "" for c in COLS] for r in rows],
-                        "crawl": crawl.site_summary(db, site),
+                        "crawl": crawl_sum,
                         "plan": res["plan"][:200],
                         "traffic_series": (res.get("traffic") or {}).get("series") or [],
                         "revival": res.get("revival"),
@@ -169,11 +197,17 @@ def build(db, results, generated_at, submitted=None, disabled=(), intel=None):
                         "link_gaps": res.get("link_gaps"),
                         "prune": ((res.get("recovery") or {}).get("plan") or [])[:1500],
                         "dups": [{"url": u, "similar_to": o, "estimated_overlap": j} for u, (o, j) in list(res["dups"].items())[:300]]}
+        if res.get("aeo"):
+            tables[site]["aeo"] = res["aeo"]
+        if evidence:
+            tables[site]["_diagnosis"] = evidence             # uploaded only as the site:<s>:diagnosis part
         titles = {r["url"]: r["title"] for r in rows}
         odds = {r["url"]: r["odds"] for r in rows}
+        seen_at.update((r["url"], actioncards.evidence_at(r)) for r in rows)
         for m in res["manual"]:
             requests_.append({"site": site, "url": m["url"], "bucket": m["bucket"], "value": m["value"], "odds": odds.get(m["url"]),
-                              "title": titles.get(m["url"]) or "", "link": report.inspect_link(meta.get("gsc_property"), m["url"], glinks.get(m["url"]))})
+                              "title": titles.get(m["url"]) or "", "link": report.inspect_link(meta.get("gsc_property"), m["url"], glinks.get(m["url"])),
+                              "evidence_at": seen_at.get(m["url"]) or actioncards.evidence_at({})})
 
     imp = intel.get("impact") or {}
     series = {}
@@ -189,8 +223,47 @@ def build(db, results, generated_at, submitted=None, disabled=(), intel=None):
                "full_run_at": full_at, "full_run_trigger": full_trigger,
                "model": intel.get("model"), "impact": imp, "results": intel.get("results"),
                "experiment": intel.get("experiment"), "crawl_after": intel.get("crawl_after"),
-               "actions": [dict(a, gsc_link=glinks.get(a.get("url"))) for a in intel.get("actions") or []]}
+               "actions": [dict(a, gsc_link=glinks.get(a.get("url")),
+                                evidence_at=seen_at.get(a.get("url")) or actioncards.evidence_at({}))
+                           for a in intel.get("actions") or []],
+               # v3 (shared contracts 3g-3j): validated decisions, the engine's changes and what followed, the ranked
+               # opportunities and the owner's revenue data. Every key may be missing in an older payload.
+               "decisions_schema": actioncards.DECISIONS_SCHEMA,
+               "decisions": actioncards.clean(intel.get("decisions"), config.SITES, disabled),
+               "verification": actioncards.verification(db),
+               "ranked": intel.get("ranked"),
+               "revenue": actioncards.clean_revenue(intel.get("revenue"))}
     return summary, tables, run_totals(sites, submitted, imp)
+
+
+def diagnosis(db, site):
+    """(diagnosis_mix, evidence) for one site from triage's v3 columns. diagnosis_mix is {classes, causes (the
+    CAUSES_TOP most common), low_confidence} or None before diagnose has run; evidence is {url: {e: [[src, at, dir,
+    fact], ...], f: {source: age in days}}} for the pages not confirmed indexed, with each 'at' as stored."""
+    classes, causes, low, evidence = Counter(), Counter(), 0, {}
+    for r in db.execute("SELECT url, cls, cause, confidence, evidence, fresh FROM triage WHERE site=? AND cls IS NOT NULL",
+                        (site,)):
+        classes[r["cls"]] += 1
+        if r["cause"]:
+            causes[r["cause"]] += 1
+        if r["cls"] == "indexed_ok":
+            continue
+        low += r["confidence"] == "low"
+        evidence[r["url"]] = {"e": [[e.get("src"), e.get("at"), e.get("dir"), e.get("fact")]
+                                    for e in _json(r["evidence"], []) if isinstance(e, dict)],
+                              "f": _json(r["fresh"], {})}
+    if not classes:
+        return None, {}
+    top = sorted(causes.items(), key=lambda kv: (-kv[1], kv[0]))[:CAUSES_TOP]
+    return {"classes": dict(sorted(classes.items())), "causes": dict(top), "low_confidence": low}, evidence
+
+
+def _json(text, default):
+    try:
+        value = json.loads(text) if text else default
+    except (TypeError, ValueError):
+        return default
+    return value if isinstance(value, type(default)) else default
 
 
 def run_totals(sites, submitted, imp):
@@ -230,13 +303,23 @@ def parts(table):
     reads it the same way as the full table."""
     head = {"site": table["site"], "generated_at": table["generated_at"], "schema_version": table["schema_version"]}
     idx = [table["cols"].index(c) for c in CRAWL_PART_COLS]
-    return {
+    out = {
         "prune": dict(head, part="prune", prune=table["prune"]),
         "opportunities": dict(head, part="opportunities", opportunities=table["opportunities"]),
         "crawl": dict(head, part="crawl", crawl=table["crawl"], cols=CRAWL_PART_COLS,
                       rows=[[r[i] for i in idx] for r in table["rows"]]),
         "revival": dict(head, part="revival", revival=table["revival"], traffic_series=table["traffic_series"]),
     }
+    if table.get("_diagnosis"):
+        out["diagnosis"] = dict(head, part="diagnosis", rows=table["_diagnosis"])
+    if table.get("aeo"):
+        out["aeo"] = dict(head, part="aeo", aeo=table["aeo"])
+    return out
+
+
+def full_table(table):
+    """The site table as uploaded under site:<s>: without the keys that only travel as parts ('_' first)."""
+    return {k: v for k, v in table.items() if not k.startswith("_")}
 
 
 def _rejected(e):
@@ -254,6 +337,7 @@ class Upload:
 
     def __init__(self, dash):
         self.dash, self.failed, self.in_a_row, self.parts_ok = dash, [], 0, True
+        self.refused = set()        # newer parts this dashboard does not accept yet (it still takes the others)
 
     def put(self, key, body, always=False, optional=False, send=None):
         """(sent, answer). optional: a key an older dashboard may not accept; its refusal is not a failure.
@@ -277,15 +361,20 @@ class Upload:
     def site(self, key, table):
         """Upload a site table, then its parts; returns the generated_at of the table the dashboard now holds.
         When the table itself failed its parts are not sent either, so the site stays at one consistent version."""
-        sent, answer = self.put(key, table)
+        sent, answer = self.put(key, full_table(table))
         if not sent:
             stored_at = getattr(self.dash, "stored_at", None)
             at = stored_at(key) if callable(stored_at) else None
             return at if isinstance(at, str) else None
         stored = answer.get("generated_at") if isinstance(answer, dict) and answer.get("skipped") else None
         for name, body in parts(table).items() if self.parts_ok else ():
+            if name in self.refused:
+                continue
             _, answer = self.put(f"{key}:{name}", body, optional=True)
-            if answer == "rejected":
+            if answer == "rejected" and name not in BASE_PARTS:
+                self.refused.add(name)
+                log(f"[dashboard] the dashboard does not accept the {name} part yet; the other parts were uploaded")
+            elif answer == "rejected":
                 self.parts_ok = False
                 log("[dashboard] the dashboard does not accept site parts yet; the full site tables were uploaded")
                 break

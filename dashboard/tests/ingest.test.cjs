@@ -80,3 +80,9 @@ test("cleanups: an approved row survives a re-upload that no longer lists it", a
     assert.deepEqual(ids(db, "cleanup_proposals"), [A]);
   } finally { db.sql.close(); }
 });
+
+test("site parts: the engine may upload the diagnosis and aeo parts; any other part name is refused", async () => {
+  const { validKey } = await import("../functions/api/engine/ingest/[key].js");
+  for (const key of ["site:a.com:diagnosis", "site:a.com:aeo", "site:a.com:prune", "site:a.com"]) assert.equal(validKey(key), true, key);
+  for (const key of ["site:a.com:aeo2", "site:a.com:other", "site:a.com:diagnosis:x", "site:a.com:_diagnosis"]) assert.equal(validKey(key), false, key);
+});

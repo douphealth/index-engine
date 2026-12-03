@@ -1117,13 +1117,16 @@ def pipeline(db, args, sites):
             google.pull_performance(db, gclient, props)
             queries.pull_google(db, gclient, props)                # every (query, page) pair: one call per property
             measured.measure(db, gclient, props)                   # did the links the engine applied work? (read-only)
+            # hook:ledger-measure
         if bsites:
             bing.pull_performance(db, bclient, bsites)
             bing.pull_inbound_links(db, bclient, bsites)           # weekly: pages other sites link to (prune plan safety)
             queries.pull_bing(db, bclient, bsites, max_total=QUERY_DAILY_MAX)   # more pages are read on idle ticks
         if not args.no_creds:
             aiaccess.run(db, sites)                                # can search and AI crawlers read each site?
+            # hook:llms
             crawl.pull(db, sites)                                  # which pages Googlebot/Bingbot fetched (Cloudflare analytics)
+            # hook:revenue
     if props and args.inspect_max != 0:
         with stage("Google inspection"):
             google.inspect_due(db, gclient, props, max_per_site=args.inspect_max, include_taxonomy=args.include_taxonomy)
@@ -1163,7 +1166,8 @@ def pipeline(db, args, sites):
         intel["crawl_after"] = crawl.after_changes(db)
     m = intel["model"]
     log(f"[model] trained on {m.get('n')} Google verdicts ({m.get('indexed')} indexed), held-out AUC {m.get('auc')}, "
-        f"quality {m.get('quality')}; {len(intel['actions'])} best next actions")
+        f"quality {m.get('quality')}, forecast {m.get('forecast_quality') or 'not checked yet'}, "
+        f"live spec {(m.get('live') or {}).get('name') or 'base-v1'}; {len(intel['actions'])} best next actions")
     proposals = None
     wp_sites = wp.wp_sites(sites)
     if not args.no_links and not args.no_creds:

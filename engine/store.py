@@ -129,6 +129,30 @@ CREATE TABLE IF NOT EXISTS ai_access(site TEXT, bot TEXT, role TEXT, robots_ok I
 -- url is the post, or '*<site>' for a result that depends on all of a site's posts. Safe to delete: it only costs time.
 CREATE TABLE IF NOT EXISTS content_memo(url TEXT, kind TEXT, site TEXT, digest TEXT, data BLOB, PRIMARY KEY(url, kind));
 CREATE INDEX IF NOT EXISTS content_memo_site ON content_memo(site, kind);
+
+-- v3: per-site reads of triage and snapshots, and the per-URL inspection history in order, without a full scan or sort.
+CREATE INDEX IF NOT EXISTS triage_site ON triage(site);
+CREATE INDEX IF NOT EXISTS snapshots_site ON snapshots(site, run_at);
+CREATE INDEX IF NOT EXISTS gsc_history_url ON gsc_history(url, inspected_at);
+
+-- v3: answer-engine readiness per page (engine/aeo.py) and each site's llms.txt as last fetched.
+CREATE TABLE IF NOT EXISTS aeo_pages(url TEXT PRIMARY KEY, version TEXT, digest TEXT, extracted_at TEXT, changed_at TEXT, data BLOB, terms BLOB);
+CREATE TABLE IF NOT EXISTS llms_txt(site TEXT PRIMARY KEY, fetched_at TEXT, status INT, kind TEXT, sha TEXT, text TEXT);
+
+-- v3: the owner's own revenue figures (imported files) and GA4 landing-page data; never estimated.
+CREATE TABLE IF NOT EXISTS revenue(import_id TEXT NOT NULL, source TEXT NOT NULL, kind TEXT NOT NULL, site TEXT NOT NULL, url TEXT, day_start TEXT NOT NULL, day_end TEXT NOT NULL, amount REAL NOT NULL, orders INT, currency TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS revenue_site ON revenue(site, source, day_start);
+CREATE TABLE IF NOT EXISTS revenue_imports(id TEXT PRIMARY KEY, origin TEXT, name TEXT, source TEXT, rows INT, rejected INT, sites TEXT, day_start TEXT, day_end TEXT, status TEXT, error TEXT, replaced INT, imported_at TEXT);
+CREATE TABLE IF NOT EXISTS ga4_pages(site TEXT NOT NULL, url TEXT NOT NULL, channel TEXT NOT NULL, start TEXT, end TEXT, sessions INT, key_events REAL, transactions INT, purchase_revenue REAL, total_revenue REAL, fetched_at TEXT, PRIMARY KEY(site, url, channel));
+
+-- v3: daily out-of-time evaluation of the live indexation model and its candidates.
+CREATE TABLE IF NOT EXISTS model_eval(evaluated_at TEXT NOT NULL, spec TEXT NOT NULL, role TEXT NOT NULL, registered_at TEXT, cut TEXT, n_train INT, n_test INT, test_indexed INT, clusters INT, brier REAL, ece REAL, auc REAL, auc_within REAL, transition_auc REAL, diff REAL, diff_lo REAL, diff_hi REAL, decision TEXT, reason TEXT, calib TEXT, PRIMARY KEY(evaluated_at, spec));
+
+-- v3: one row per change the engine or the owner made, with its baseline and measured outcomes.
+CREATE TABLE IF NOT EXISTS action_ledger(id TEXT PRIMARY KEY, kind TEXT NOT NULL, site TEXT NOT NULL, url TEXT NOT NULL, op_ref TEXT, executed_at TEXT NOT NULL, actor TEXT, backup TEXT, status TEXT NOT NULL DEFAULT 'live', undone_at TEXT, lead_id TEXT, arm TEXT, baseline TEXT, baseline_src TEXT, outcomes TEXT DEFAULT '{}', next_due TEXT, measured_at TEXT);
+CREATE INDEX IF NOT EXISTS ledger_kind ON action_ledger(kind, executed_at);
+CREATE INDEX IF NOT EXISTS ledger_url ON action_ledger(url);
+CREATE INDEX IF NOT EXISTS ledger_due ON action_ledger(next_due);
 """
 
 # Columns added after the first release; ALTER fails harmlessly when the column exists.
@@ -171,6 +195,20 @@ MIGRATIONS = [
     # 1 when the run did the whole job on every enabled site (indexengine.full_scope), 0 for a scoped or fresh one; NULL
     # on rows from before 1 Dec 2026. Only a full run closes a dead daily run's alert (alerts.later_full_run_ok).
     "ALTER TABLE local_runs ADD COLUMN full INT",
+    # The last conclusive crawler-access state: a day of "unknown" neither re-raises a known block nor hides a recovery.
+    "ALTER TABLE ai_access ADD COLUMN known_state TEXT",
+    # v3 diagnosis per page (engine/diagnose.py is the only writer): class, cause, confidence, the one action, the
+    # evidence list (JSON) and the age in days of each source (JSON).
+    "ALTER TABLE triage ADD COLUMN cls TEXT",
+    "ALTER TABLE triage ADD COLUMN cause TEXT",
+    "ALTER TABLE triage ADD COLUMN confidence TEXT",
+    "ALTER TABLE triage ADD COLUMN cause_action TEXT",
+    "ALTER TABLE triage ADD COLUMN evidence TEXT",
+    "ALTER TABLE triage ADD COLUMN fresh TEXT",
+    # Bing clicks over the 90 days ending at the series end (bing.store_page_trend).
+    "ALTER TABLE page_trend ADD COLUMN b_90 INT",
+    # 1 when the autopilot applied the link without an owner click, 0 when the owner approved it (links._apply_one).
+    "ALTER TABLE link_ops ADD COLUMN auto INT",
 ]
 
 

@@ -1,6 +1,6 @@
 // Crawl results the engine uploaded to KV: /api/data/summary, /api/data/site/<site>, /api/data/log (the last daily
 // run's log), /api/data/log/<run id> (that run's own log), /api/data/health (204 until the first connection check),
-// and one part of a site's table: /api/data/site/<site>?part=prune|opportunities|crawl|revival.
+// and one part of a site's table: /api/data/site/<site>?part=prune|opportunities|crawl|revival|diagnosis|aeo.
 // Values uploaded gzipped are passed through as-is with Content-Encoding: gzip (the browser decompresses).
 //
 // Each value carries an ETag made from the time the engine uploaded it. The browser keeps its copy (private: never a
@@ -8,7 +8,7 @@
 // and the page is drawn from the copy it already has, instead of downloading a site's whole URL table again.
 import { etagMatches, handle, json, SITE_RE } from "../../../lib/http.js";
 
-const PARTS = new Set(["prune", "opportunities", "crawl", "revival"]);
+const PARTS = new Set(["prune", "opportunities", "crawl", "revival", "diagnosis", "aeo"]);
 
 // The KV key for a path (["site", "example.com"]) and an optional part; null for anything else. part applies to
 // site tables only.
