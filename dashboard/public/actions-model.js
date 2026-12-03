@@ -173,10 +173,14 @@
   }
   function moneyText(m) {
     if (!m) return "Revenue unknown";
+    const both = isNum(m.low) && isNum(m.high);
+    // Cents below 10 (for a range, when its top is below 10, so both ends read alike), as value-ui.js money() shows
+    // them: a known 0.30 is never "€0".
+    const d = Math.abs(Number(both ? m.high : m.value)) < 10 ? 2 : 0;
     let f;
-    try { f = new Intl.NumberFormat("en-US", { style: "currency", currency: m.currency, maximumFractionDigits: 0 }); }
-    catch { f = { format: (x) => `${m.currency} ${fmt(Math.round(x))}` }; }
-    const range = isNum(m.low) && isNum(m.high) ? `${f.format(m.low)}-${f.format(m.high)}` : f.format(m.value);
+    try { f = new Intl.NumberFormat("en-US", { style: "currency", currency: m.currency, minimumFractionDigits: d, maximumFractionDigits: d }); }
+    catch { f = { format: (x) => `${m.currency} ${d ? Number(x).toFixed(d) : fmt(Math.round(x))}` }; }
+    const range = both ? `${f.format(m.low)}-${f.format(m.high)}` : f.format(m.value);
     return `About ${range} / 4 wks · ${m.basis}`;
   }
 

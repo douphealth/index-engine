@@ -442,6 +442,17 @@ test("D5: a currency shows only on an item that carries money", () => {
   assert.match(G.priorities(summary, state, NOW30).find((p) => p.key === opp.key).why, /clicks\) \(about EUR 8-21\)\.$/);
 });
 
+test("GR7: a small known amount shows its cents, never 'about EUR 0-0'", () => {
+  const { summary, state } = nov30();
+  withOpps(summary);
+  const opp = G.priorities(summary, state, NOW30).find((p) => p.kind === "opportunities");
+  const top = summary.sites.find((s) => s.site === opp.site).opportunities.top.find((x) => x.kind !== "split");
+  const why = (money) => { Object.assign(top, { currency: "EUR", ...money }); return G.priorities(summary, state, NOW30).find((p) => p.key === opp.key).why; };
+  assert.match(why({ money: 0.3, money_lo: 0.1, money_hi: 0.45 }), /\(about EUR 0\.10-0\.45\)\.$/);
+  assert.match(why({ money: 4.5, money_lo: null, money_hi: null }), /\(about EUR 4\.50\)\.$/);
+  assert.match(why({ money: 9, money_lo: 3.2, money_hi: 14.6 }), /\(about EUR 3-15\)\.$/, "from a top of 10 up, whole amounts as before");
+});
+
 test("D5: effort_min is read when the engine sends it; with the same minutes the order is unchanged", () => {
   const { summary, state } = nov30();
   withOpps(summary);

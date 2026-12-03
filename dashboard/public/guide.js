@@ -76,7 +76,9 @@
     if (!x || x.money === null || x.money === undefined || !Number.isFinite(Number(x.money)) || !/^[A-Z]{3}$/.test(x.currency || "")) return "";
     const lo = Number.isFinite(Number(x.money_lo)) && x.money_lo !== null ? Number(x.money_lo) : Number(x.money);
     const hi = Number.isFinite(Number(x.money_hi)) && x.money_hi !== null ? Number(x.money_hi) : Number(x.money);
-    return lo === hi ? ` (about ${x.currency} ${fmtN(lo)})` : ` (about ${x.currency} ${fmtN(lo)}-${fmtN(hi)})`;
+    // Cents below 10 (judged on the top of the range, so both ends read alike), as value-ui.js shows money.
+    const m = Math.abs(hi) < 10 ? (n) => Number(n).toFixed(2) : fmtN;
+    return lo === hi ? ` (about ${x.currency} ${m(lo)})` : ` (about ${x.currency} ${m(lo)}-${m(hi)})`;
   };
   const fmt = (n) => Number(n || 0).toLocaleString("en-US");
   const fmtN = (n) => fmt(Math.round(n));

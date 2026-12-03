@@ -110,6 +110,16 @@ test("money: 'Revenue unknown' without the owner's revenue; shown only from a ra
   assert.equal(m.byKey.get("opps:signalroom.store").money, null);
 });
 
+test("GR7: moneyText shows the cents below 10, so a known small amount never reads as 0", () => {
+  const m = (value, low, high, currency = "EUR") => M.moneyText({ value, low, high, currency, basis: "b" });
+  assert.equal(m(0.3, 0.1, 0.45), "About €0.10-€0.45 / 4 wks · b");
+  assert.equal(m(4.5, null, null, "USD"), "About $4.50 / 4 wks · b");
+  assert.equal(m(9.99, null, null), "About €9.99 / 4 wks · b");
+  assert.equal(m(12.4, null, null), "About €12 / 4 wks · b");
+  assert.equal(m(9, 3.2, 14.6), "About €3-€15 / 4 wks · b", "a range whose top is 10 or more: whole amounts at both ends");
+  assert.match(m(0.3, null, null, "ZZZ"), /^About ZZZ\s0\.30 \/ 4 wks · b$/, "a currency without a symbol keeps its cents too");
+});
+
 test("lifecycle and verification: a PASS before the change stays applied, after it is verified; undone is reverted", () => {
   const applied = "2026-11-20T10:00:00Z";
   const row = { status: "applied", applied_at: applied };
