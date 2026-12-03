@@ -203,12 +203,15 @@
   }
 
   /* ---------------------------------------------------------------- lifecycle and verification */
+  /** Google's state (engine/actioncards.py _GOOGLE) that a later inspection shows once the change did its job: a link or
+      a cleanup 'indexed'; a noindex prune 'noindex'; a redirect prune 'other', where Google's "Page with redirect" lands. */
+  const wantOf = (kind, row) => (kind !== "prune" ? "indexed" : (row || {}).action === "redirect" ? "other" : "noindex");
   /** proposed | approved | applied | verified | reverted | failed | dismissed, from a queue row and its verification
-      row. 'verified' needs a Google inspection after the change that found it indexed (a prune: noindex). */
+      row. 'verified' needs a Google inspection after the change that found the state wantOf names. */
   function lifecycle(kind, row, ver) {
     switch ((row || {}).status) {
       case "approved": case "undo": return "approved";
-      case "applied": return ver && ver.google === (kind === "prune" ? "noindex" : "indexed") && later(ver.inspected_at, row.applied_at || ver.applied_at)
+      case "applied": return ver && ver.google === wantOf(kind, row) && later(ver.inspected_at, row.applied_at || ver.applied_at)
         ? "verified" : "applied";
       case "undone": return "reverted";
       case "rejected": return "dismissed";
@@ -217,37 +220,46 @@
     }
   }
   const GOOGLE_LABEL = { indexed: "Indexed in a later inspection; causation unproven", not_indexed: "Not indexed in a later inspection",
-    noindex: "Out of Google in a later inspection; causation unproven", not_noindex: "Still in Google at a later inspection",
+    out: "Out of Google in a later inspection; causation unproven", still_indexed: "Still in Google at a later inspection",
     awaiting: "Awaiting a later Google inspection", overdue: `No Google inspection in the ${VERIFY_DAYS} days since` };
-  /** {live: true|false|null, google: indexed|not_indexed|noindex|not_noindex|awaiting|overdue|null, at, label}. A request
-      (or an IndexNow submission) is only ever 'submitted'. */
+  /** A prune that a later inspection finds neither indexed nor in the state it aims at (crawled, discovered, unknown, or
+      no state at all): out of the index or not known, but not yet shown as the noindex or redirect. Never "still in Google". */
+  const notShownLabel = (row, google) => `${google ? "Not indexed in a later inspection" : "Inspected again"}; Google has not shown the ${
+    (row || {}).action === "redirect" ? "redirect" : "noindex"} yet`;
+  /** {live: true|false|null, google: indexed|not_indexed (links, cleanups) | out|still_indexed|not_shown (prunes) |
+      awaiting|overdue|null, at, label}. A request (or an IndexNow submission) is only ever 'submitted'. */
   function verificationOf(kind, row, ver, now) {
     row = row || {};
     const applied = row.applied_at || (ver && ver.applied_at) || null;
     const live = !ver || ver.live === null || ver.live === undefined ? null : ver.live === 1 || ver.live === true;
-    const want = kind === "prune" ? "noindex" : "indexed";
+    const want = wantOf(kind, row);
     let google = null, at = null;
-    if (ver && later(ver.inspected_at, applied)) { google = ver.google === want ? want : `not_${want}`; at = ver.inspected_at; }
-    else if (Number.isFinite(toMs(applied))) google = (now - toMs(applied)) / DAY < VERIFY_DAYS ? "awaiting" : "overdue";
+    if (ver && later(ver.inspected_at, applied)) {
+      at = ver.inspected_at;
+      if (kind !== "prune") google = ver.google === want ? want : `not_${want}`;
+      else google = ver.google === want ? "out" : ver.google === "indexed" ? "still_indexed" : "not_shown";
+    } else if (Number.isFinite(toMs(applied))) google = (now - toMs(applied)) / DAY < VERIFY_DAYS ? "awaiting" : "overdue";
     const parts = [];
     if (kind === "request") parts.push("Submitted");
     else if (live === true) parts.push(kind === "prune" ? "Rule served on the live page" : "Live on the page");
     else if (live === false) parts.push(kind === "prune" ? "Rule not seen on the live page" : "Not seen on the live page");
-    if (google) parts.push(GOOGLE_LABEL[google]);
+    if (google) parts.push(google === "not_shown" ? notShownLabel(row, ver.google) : GOOGLE_LABEL[google]);
     return { live, google, at, label: parts.join(" · ") || "Not checked yet" };
   }
   /** One line for a group of changes: "12 of 14 live · 3 indexed in a later inspection (causation unproven) · 9 awaiting". */
   function groupVerification(kind, rows, vers, now) {
     const v = rows.map((r, i) => verificationOf(kind, r, vers[i], now));
     const n = v.length, c = (f) => v.filter(f).length;
-    const want = kind === "prune" ? "noindex" : "indexed";
+    const prune = kind === "prune";
     const parts = [];
     if (kind === "request") parts.push(`${plural(n, "page")} submitted`);
-    else if (v.some((x) => x.live !== null)) parts.push(`${fmt(c((x) => x.live === true))} of ${fmt(n)} ${kind === "prune" ? "served on the live page" : "live"}`);
-    const ok = c((x) => x.google === want);
-    if (ok) parts.push(`${fmt(ok)} ${kind === "prune" ? "out of Google" : "indexed"} in a later inspection (causation unproven)`);
-    const not = c((x) => x.google === `not_${want}`);
-    if (not) parts.push(`${fmt(not)} ${kind === "prune" ? "still in Google" : "not indexed"} at a later inspection`);
+    else if (v.some((x) => x.live !== null)) parts.push(`${fmt(c((x) => x.live === true))} of ${fmt(n)} ${prune ? "served on the live page" : "live"}`);
+    const ok = c((x) => x.google === (prune ? "out" : "indexed"));
+    if (ok) parts.push(`${fmt(ok)} ${prune ? "out of Google" : "indexed"} in a later inspection (causation unproven)`);
+    const not = c((x) => x.google === (prune ? "still_indexed" : "not_indexed"));
+    if (not) parts.push(`${fmt(not)} ${prune ? "still in Google" : "not indexed"} at a later inspection`);
+    const pending = prune ? c((x) => x.google === "not_shown") : 0;
+    if (pending) parts.push(`${fmt(pending)} where Google has not shown the rule yet`);
     if (c((x) => x.google === "awaiting")) parts.push(`${fmt(c((x) => x.google === "awaiting"))} awaiting a later Google inspection`);
     if (c((x) => x.google === "overdue")) parts.push(`${fmt(c((x) => x.google === "overdue"))} with no inspection in ${VERIFY_DAYS} days`);
     const ats = v.map((x) => x.at).filter(Boolean).sort();

@@ -129,6 +129,45 @@ test("lifecycle and verification: a PASS before the change stays applied, after 
   assert.doesNotMatch(req.label, /indexed/i, "'submitted' is never shown as indexed");
 });
 
+test("GR6: a prune reads 'Still in Google' only when Google still indexes it; a redirect prune is verified by its redirect", () => {
+  const applied = "2026-11-20T10:00:00Z", later_ = "2026-11-25T10:00:00Z";
+  const noindex = { status: "applied", applied_at: applied, action: "noindex" }, redirect = { status: "applied", applied_at: applied, action: "redirect" };
+  const ver = (google) => ({ live: 1, google, inspected_at: later_ });
+  const label = (row, google) => M.verificationOf("prune", row, ver(google), NOW30).label;
+  // The states engine/actioncards.py gives: indexed, noindex, unknown, discovered, crawled, other (redirect, 404, ...), or none.
+  for (const g of ["crawled", "discovered", "unknown", "other", null]) {
+    assert.doesNotMatch(label(noindex, g), /Still in Google/, `noindex prune, ${g}`);
+    assert.match(label(noindex, g), /Google has not shown the noindex yet$/, `noindex prune, ${g}`);
+    assert.equal(M.lifecycle("prune", noindex, ver(g)), "applied", `noindex prune, ${g}: not verified`);
+  }
+  assert.match(label(noindex, "crawled"), /^Rule served on the live page · Not indexed in a later inspection; /);
+  assert.match(label(noindex, null), / · Inspected again; /, "no state is not called 'not indexed'");
+  assert.match(label(noindex, "indexed"), /Still in Google at a later inspection$/);
+  assert.match(label(noindex, "noindex"), /Out of Google in a later inspection; causation unproven$/);
+  assert.equal(M.lifecycle("prune", noindex, ver("noindex")), "verified");
+  // A redirect prune: Google files "Page with redirect" under 'other'; that verifies it, and a noindex state does not.
+  assert.equal(M.lifecycle("prune", redirect, ver("other")), "verified");
+  assert.match(label(redirect, "other"), /Out of Google in a later inspection; causation unproven$/);
+  for (const g of ["crawled", "discovered", "unknown", "noindex"]) {
+    assert.match(label(redirect, g), /Google has not shown the redirect yet$/, `redirect prune, ${g}`);
+    assert.equal(M.lifecycle("prune", redirect, ver(g)), "applied");
+  }
+  assert.match(label(redirect, "indexed"), /Still in Google at a later inspection$/);
+  // A group: one line per outcome, 'still in Google' only for the indexed one.
+  const rows = [noindex, noindex, noindex, redirect], vers = [ver("noindex"), ver("indexed"), ver("crawled"), ver("discovered")];
+  assert.equal(M.groupVerification("prune", rows, vers, NOW30).label,
+    "4 of 4 served on the live page · 1 out of Google in a later inspection (causation unproven) · 1 still in Google at a later inspection · " +
+    "2 where Google has not shown the rule yet");
+  // Links and cleanups keep their labels.
+  assert.match(M.verificationOf("link", { status: "applied", applied_at: applied }, ver("crawled"), NOW30).label, /Not indexed in a later inspection$/);
+  // In the queue: a redirect prune inspected as 'other' after it was applied is under Verified.
+  const { summary, state } = world();
+  state.prunes = [{ id: "r1", site: "frenchyfab.com", status: "applied", action: "redirect", target: "https://frenchyfab.com/b/", url: "https://frenchyfab.com/r1/",
+    applied_at: applied, updated_at: applied }];
+  summary.verification = { at: iso(NOW30 - H), cols: VER_COLS, rows: [["prune", "r1", "frenchyfab.com", "https://frenchyfab.com/r1/", applied, "applied", 1, later_, "other"]] };
+  assert.equal(M.build(summary, state, NOW30).byKey.get("prune:frenchyfab.com:verified").segment, "verified");
+});
+
 test("verification rows group applied, verified and requested work by site, with honest labels", () => {
   const { summary, state } = world();
   state.links.push({ id: "f3", site: "frenchyfab.com", status: "applied", applied_at: "2026-11-20T10:00:00Z", target: "https://frenchyfab.com/v/" });
