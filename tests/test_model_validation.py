@@ -272,6 +272,9 @@ class ScoreTests(unittest.TestCase):
     def test_a_passing_calibrated_spec_is_not_promoted_without_the_owner(self):
         db = portfolio_db()
         specs = {'base-v1': model.SPECS['base-v1'], 'calib-v1': model.SPECS['calib-v1']}
+        first = (NOW - dt.timedelta(days=6)).isoformat()                 # its first pass, on the verdicts before
+        db.execute("INSERT INTO model_eval(evaluated_at, spec, role, registered_at, decision) VALUES(?,?,?,?,?)",
+                   (first, 'calib-v1', 'candidate', model.SPECS['calib-v1']['registered_at'], 'confirming'))
         with patch.object(model, 'SPECS', specs), patch.object(model, 'AUTO_PROMOTE_CALIBRATED', False), \
                 patch.object(modeleval, 'too_small', return_value=None), \
                 patch.object(modeleval, 'decide', return_value=(True, 'fine')), \
@@ -347,6 +350,25 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(set(gains_half['add_links']), set(gains['add_links']))
         for u, g in gains['add_links'].items():
             self.assertAlmostEqual(gains_half['add_links'][u], g, places=6, msg='links.propose applies the multiplier itself')
+
+    def test_the_shadow_test_knows_when_the_live_model_went_live(self):
+        db = portfolio_db()
+        store.set_meta(db, model.LIVE_META, spec='agepost-v1', since='2026-11-20T10:00:00+00:00', why='test')
+        with patch.object(modeleval, 'daily', return_value=None) as daily:
+            model.score(db, now=NOW)
+        self.assertEqual(daily.call_args.kwargs.get('since'), '2026-11-20T10:00:00+00:00')
+        self.assertEqual(daily.call_args.args[2], 'agepost-v1')
+
+    def test_a_candidate_waiting_on_one_site_is_flagged(self):
+        db = portfolio_db()
+        why = modeleval.too_small(5000, 800, 140, 14.2, ('tenderatlas.shop', 0.7))
+        db.execute("INSERT INTO model_eval(evaluated_at, spec, role, registered_at, decision, reason, n_test) "
+                   "VALUES('2026-12-02T10:00:00+00:00', 'agepost-v1', 'candidate', '2026-12-03', 'waiting', ?, 5000)", (why,))
+        db.execute("INSERT INTO model_eval(evaluated_at, spec, role, registered_at, decision, reason, n_test) "
+                   "VALUES('2026-12-02T10:00:00+00:00', 'calib-v1', 'candidate', '2026-12-03', 'waiting', "
+                   "'not enough later verdicts yet (10, ...)', 10)")
+        meta, *_ = self.score(db)
+        self.assertEqual({c['name']: c['one_site'] for c in meta['shadow']}, {'agepost-v1': True, 'calib-v1': False})
 
     def test_meta_reads_the_latest_evaluation_back(self):
         db = portfolio_db()

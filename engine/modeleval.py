@@ -5,7 +5,10 @@ Calibration (Brier score, 10-bin expected calibration error), a forecast split (
 cut date, test on the verdicts it gave after it), a calibrator fitted on the week of verdicts before the cut (temporal
 Platt) and a shadow test with a rule fixed in advance: a candidate replaces the live model only when, on the same
 later verdicts, its Brier score is at least MIN_GAIN lower with a 95% interval (bootstrap over site x verdict-day
-clusters) that excludes 0, its ECE is not higher, and its AUC (pooled and within-site) is no more than AUC_SLACK lower.
+clusters) that excludes 0, its ECE is not higher, and its AUC (pooled and within-site) is no more than AUC_SLACK lower,
+and it does so twice in a row, on separate stretches of verdicts each worth at least MIN_EFFECTIVE independent site-days
+(one pass of a candidate re-tested every day on overlapping weeks came by chance on 4.3% of days, in 33% of simulated
+30-day runs of an equal-skill candidate).
 MIN_GAIN = 0.001: on 3 Dec 2026 the out-of-fold Platt calibrator moved Brier by 0.0003 to 0.0007 at five cut dates with
 no visible change in the odds; the feature and calibration changes worth making moved it by 0.004 to 0.033.
 
@@ -151,26 +154,48 @@ def cluster_bootstrap(y, p_live, p_cand, clusters, B=2000, seed=7):
     pick = rng.integers(0, len(keys), size=(B, len(keys)))
     means = sums[pick].sum(1) / ns[pick].sum(1)
     lo, hi = np.percentile(means, [2.5, 97.5])
-    return {"diff": float(d.mean()), "lo": float(lo), "hi": float(hi), "clusters": int(len(keys))}
+    return {"diff": float(d.mean()), "lo": float(lo), "hi": float(hi), "clusters": int(len(keys)),
+            "effective": _kish(ns)}
+
+
+def _kish(sizes):
+    sizes = np.asarray(sizes, float)
+    return float(sizes.sum() ** 2 / (sizes ** 2).sum()) if len(sizes) else 0.0
+
+
+def effective_clusters(clusters):
+    """Kish's effective number of clusters, (sum of sizes)^2 / sum of squared sizes: as many as there are when they are
+    equal, far fewer when a few hold most rows (one site with 70% of a week's verdicts: about 14 of 140 site-days)."""
+    return _kish(np.unique(np.asarray(clusters), return_counts=True)[1]) if len(clusters) else 0.0
 
 
 # ---------------------------------------------------------------- the promotion rule
 MIN_GAIN = 0.001                     # Brier gain below this is not worth a model change (see the module docstring)
 MIN_TEST_ROWS, MIN_TEST_CLASS, MIN_CLUSTERS = 1000, 50, 20
+# Site-days count as independent only as far as their sizes allow (Kish): one site with 70% of the verdicts makes 140
+# site-days of a week worth about 14. Below MIN_EFFECTIVE the interval is too optimistic and one site's luck decides.
+MIN_EFFECTIVE = 20
+ONE_SITE = "most of the later verdicts come from one site"      # model._eval_rows flags a waiting candidate by it
 
 
-def too_small(n, pos, clusters):
-    """Why a test of n later verdicts (pos indexed, in `clusters` site-days) cannot decide yet, or None."""
+def too_small(n, pos, clusters, effective=None, top=None):
+    """Why a test of n later verdicts (pos indexed, in `clusters` site-days worth `effective` independent ones; top:
+    (site, share) of the largest site) cannot decide yet, or None."""
     if n < MIN_TEST_ROWS or pos < MIN_TEST_CLASS or n - pos < MIN_TEST_CLASS or clusters < MIN_CLUSTERS:
         return (f"not enough later verdicts yet ({n}, {pos} indexed, {clusters} site-days; "
                 f"needs {MIN_TEST_ROWS}, {MIN_TEST_CLASS} of each, {MIN_CLUSTERS} site-days)")
+    if effective is not None and effective < MIN_EFFECTIVE:
+        head = (f"{ONE_SITE} ({top[0]}: {top[1]:.0%}), so one site's luck could decide the test" if top and top[1] > 0.5
+                else "the later verdicts come from too few days and sites to count as a fair test")
+        return (f"{head}; waiting for more days of verdicts ({effective:.1f} independent site-days so far, "
+                f"needs {MIN_EFFECTIVE})")
     return None
 
 
 def decide(live, cand, boot):
-    """The pre-registered promotion rule. boot: cluster_bootstrap() of Brier(candidate) - Brier(live) on the same
-    temporal test rows. Returns (promote, reason)."""
-    small = too_small(cand["n"], cand["indexed"], boot.get("clusters", MIN_CLUSTERS))
+    """The pre-registered rule for one test. boot: cluster_bootstrap() of Brier(candidate) - Brier(live) on the same
+    temporal test rows. Returns (passed, reason). daily() promotes only on a second pass on later, separate verdicts."""
+    small = too_small(cand["n"], cand["indexed"], boot.get("clusters", MIN_CLUSTERS), boot.get("effective"))
     if small:
         return False, small
     fails = []
@@ -476,21 +501,55 @@ def _row(stamp, spec, role, cut, n_train, test, m=None, boot=None, decision=None
             decision, reason, json.dumps(cal) if cal else None)
 
 
+PASSES = ("confirming", "passed_needs_owner")                 # a candidate's test that passed decide()
+DECIDED = PASSES + ("rejected", "promoted")                    # a test that closed its stretch of verdicts
+
+
+def last_decided(db, spec, since=None):
+    """(evaluated_at, decision) of the spec's latest decided test under its current registration and against the model
+    that is live now (evaluated after `since`, when it went live), or None."""
+    q = (f"SELECT evaluated_at, decision FROM model_eval WHERE spec=? AND role='candidate' AND registered_at IS ? "
+         f"AND decision IN ({','.join('?' * len(DECIDED))})")
+    args = [spec.name, spec.registered_at, *DECIDED]
+    if since:
+        q, args = q + " AND evaluated_at > ?", args + [_ts(since)]
+    row = db.execute(q + " ORDER BY evaluated_at DESC LIMIT 1", args).fetchone()
+    return (row[0], row[1]) if row else None
+
+
+def judge(ok, why, passed_before, calibrated, cut, end):
+    """(decision, reason) of a test that was big enough. A candidate replaces the live model only when it passes twice
+    in a row, on separate stretches of verdicts: one pass of several candidates re-tested every day happens by chance
+    far more often than the rule's nominal 2.5%."""
+    if not ok:
+        return "rejected", why
+    if not passed_before:
+        return "confirming", (f"passed on the verdicts from {cut[:10]} to {end[:10]}: {why}. It must pass again on the "
+                              "verdicts after these before it can replace the live model")
+    if calibrated and not model.AUTO_PROMOTE_CALIBRATED:
+        return "passed_needs_owner", (f"passed twice, the second time on the verdicts from {cut[:10]}: {why}. Calibrated "
+                                      "odds mean something new, so it waits for the owner's approval")
+    return "passed", f"passed twice, the second time on the verdicts from {cut[:10]}: {why}"
+
+
 def evaluated_today(db, now):
     day = now.astimezone(dt.timezone.utc).date()
     return db.execute("SELECT 1 FROM model_eval WHERE evaluated_at >= ? AND evaluated_at < ? LIMIT 1",
                       (day.isoformat(), (day + dt.timedelta(days=1)).isoformat())).fetchone() is not None
 
 
-def daily(db, lab, live_name, specs, now=None, B=2000):
+def daily(db, lab, live_name, specs, now=None, B=2000, since=None):
     """The daily shadow test. None when model_eval already has a row for today (UTC). Otherwise:
       * the live model's forecast of the verdicts Google gave since midnight UTC WINDOW_DAYS ago, against a constant
         at the training base rate (one 'baseline' row per cut);
-      * every other registered spec (base-v1 too when it is not live, so a demotion is possible), judged only on
-        verdicts from the day after its registration: cut = max(today - 7d, that day). The same rows score the live
-        model and the candidate; a calibrated spec uses the calibrator fitted on [cut - 7d, cut). decide() rules.
-        A calibrated spec that passes is 'passed_needs_owner' while model.AUTO_PROMOTE_CALIBRATED is False; of several
-        that may be promoted, the lowest Brier wins;
+      * every other registered spec (base-v1 too when it is not live, so a demotion is possible), judged in separate
+        stretches of verdicts: a stretch starts at the latest of the day after its registration, `since` (when the
+        live model went live) and the end of its last decided test (last_decided), and grows day by day until it is
+        big enough (too_small: rows, both classes, site-days and their effective number). Then decide() rules once
+        and the stretch closes: 'rejected', 'confirming' on a first pass, and only on a second pass in a row
+        'passed_needs_owner' for a calibrated spec while model.AUTO_PROMOTE_CALIBRATED is False, else 'promoted' (of
+        several, the lowest Brier). The same rows score the live model and the candidate; a calibrated spec uses the
+        calibrator fitted on [cut - 7d, cut);
       * the live calibrator fitted on the last 7 days (for the spec that is live after this test), if it has one.
     Writes the model_eval rows, deletes rows older than KEEP_DAYS and returns {evaluated_at, live, candidates, promote,
     promote_reason, calibrator}."""
@@ -538,16 +597,28 @@ def daily(db, lab, live_name, specs, now=None, B=2000):
     for name, spec in reg.items():
         if name == live_name:
             continue
-        cut = max(week_ago, first_judging_day(spec.registered_at) or week_ago)
+        prior = last_decided(db, spec, since)
+        starts = [x for x in (first_judging_day(spec.registered_at), _ts(since) if since else None, prior and prior[0]) if x]
+        cut = max(starts) if starts else week_ago
+        passed_before = bool(prior and prior[1] in PASSES)
         train, test = data.split(cut, end)
         y = np.array([r[1] for r in test])
         sites = np.array([r[0]["site"] for r in test])
         cl = np.array([f"{r[0]['site']}|{r[2][:10]}" for r in test])
         c = {"name": name, "registered_at": spec.registered_at, "cut": cut, "n": len(test), "indexed": int(y.sum()),
-             "clusters": int(len(set(cl.tolist()))), "brier": None, "ece": None, "auc": None, "auc_within_site": None,
-             "transition_auc": None, "diff": None, "lo": None, "hi": None, "calibrator": None, "n_train": len(train)}
-        small = too_small(c["n"], c["indexed"], c["clusters"]) if train else "no verdicts before the cut to learn from"
+             "clusters": int(len(set(cl.tolist()))), "effective": round(effective_clusters(cl), 1), "brier": None,
+             "ece": None, "auc": None, "auc_within_site": None, "transition_auc": None, "diff": None, "lo": None, "hi": None,
+             "calibrator": None, "n_train": len(train)}
+        top = None
+        if len(test):
+            u, k = np.unique(sites, return_counts=True)
+            top = (str(u[k.argmax()]), float(k.max() / k.sum()))
+        small = (too_small(c["n"], c["indexed"], c["clusters"], c["effective"], top) if train
+                 else "no verdicts before the cut to learn from")
         if small:
+            if passed_before:
+                small = (f"passed on the verdicts up to {prior[0][:10]}; waiting for enough later verdicts to check it "
+                         f"again: {small}")
             c.update(decision="waiting", reason=small)
             cands.append(c)
             continue
@@ -564,13 +635,8 @@ def daily(db, lab, live_name, specs, now=None, B=2000):
         c.update({k: m_cand[k] for k in ("brier", "ece", "auc", "auc_within_site", "transition_auc")},
                  diff=_r(boot["diff"], 5), lo=_r(boot["lo"], 5), hi=_r(boot["hi"], 5), calibrator=cal,
                  live_brier=m_live["brier"], boot=boot)
-        if not ok:
-            c.update(decision="rejected", reason=why)
-        elif spec.calib and not model.AUTO_PROMOTE_CALIBRATED:
-            c.update(decision="passed_needs_owner",
-                     reason=f"passed: {why}. Calibrated odds mean something new, so it waits for the owner's approval")
-        else:
-            c.update(decision="passed", reason=why)
+        decision, reason = judge(ok, why, passed_before, spec.calib, cut, end)
+        c.update(decision=decision, reason=reason)
         baseline(cut)
         cands.append(c)
     passing = sorted((c for c in cands if c["decision"] == "passed"), key=lambda c: (c["brier"], c["name"]))

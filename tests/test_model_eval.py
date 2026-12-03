@@ -75,11 +75,38 @@ class RuleTests(unittest.TestCase):
             (self.cand(n=900), good, "not enough"),
             (self.cand(indexed=40), good, "not enough"),
             (self.cand(), dict(good, clusters=10), "not enough"),
+            (self.cand(), dict(good, effective=12.5), "independent site-days so far"),
         ]
         for cand, boot, text in cases:
             ok, why = me.decide(self.live, cand, boot)
             self.assertFalse(ok, cand)
             self.assertIn(text, why)
+
+
+class ConcentrationTests(unittest.TestCase):
+    """ST2: site-days count as independent only as far as their sizes allow."""
+
+    def test_effective_clusters_follow_the_sizes(self):
+        self.assertAlmostEqual(me.effective_clusters(np.repeat(np.arange(20), 50)), 20.0)
+        # one site with 70% of a week's verdicts, 19 others sharing 30%: 140 site-days worth about 14
+        week = np.concatenate([np.repeat([f"big|{d}" for d in range(7)], 100)] +
+                              [np.repeat([f"s{k}|{d}" for d in range(7)], 2) for k in range(19)])
+        self.assertEqual(len(set(week.tolist())), 140)
+        self.assertLess(me.effective_clusters(week), 15)
+        b = me.cluster_bootstrap(np.zeros(len(week)), np.full(len(week), 0.2), np.full(len(week), 0.1), week, B=50)
+        self.assertEqual(b["clusters"], 140)
+        self.assertAlmostEqual(b["effective"], me.effective_clusters(week))
+
+    def test_a_site_concentrated_test_waits_with_a_plain_reason(self):
+        live = {"n": 5000, "indexed": 800, "brier": 0.14, "ece": 0.10, "auc": 0.60, "auc_within_site": 0.55}
+        cand = dict(live, brier=0.13, ece=0.05)
+        ok, why = me.decide(live, cand, {"diff": -0.01, "lo": -0.02, "hi": -0.002, "clusters": 140, "effective": 14.2})
+        self.assertFalse(ok)
+        self.assertIn("waiting for more days of verdicts (14.2 independent site-days so far, needs 20)", why)
+        why = me.too_small(5000, 800, 140, 14.2, ("tenderatlas.shop", 0.7))
+        self.assertTrue(why.startswith(me.ONE_SITE + " (tenderatlas.shop: 70%)"), why)
+        self.assertNotIn(me.ONE_SITE, me.too_small(5000, 800, 30, 18.0, ("a.test", 0.26)), "26% is not 'most'")
+        self.assertIsNone(me.too_small(5000, 800, 140, 20.0, ("tenderatlas.shop", 0.7)))
 
 
 class SplitTests(unittest.TestCase):
@@ -176,23 +203,30 @@ class DailyTests(unittest.TestCase):
     def rows(self, db):
         return db.execute("SELECT COUNT(*) FROM model_eval").fetchone()[0]
 
-    def test_promotes_the_better_candidate_once_enough_later_verdicts_exist(self):
-        db, lab = portfolio()
+    def test_promotes_the_better_candidate_only_on_a_second_pass_on_later_verdicts(self):
+        db, lab = portfolio(n=9000)
         early = me.daily(db, lab, "base-v1", SPECS, now=at(16), B=500)
         cand = {c["name"]: c for c in early["candidates"]}
         self.assertEqual(cand["agepost-v1"]["decision"], "waiting")
         self.assertIn("not enough later verdicts yet", cand["agepost-v1"]["reason"])
         self.assertEqual(cand["agepost-v1"]["cut"], "2026-11-15")          # the day after its registration
         self.assertIsNone(early["promote"])
+        first = me.daily(db, lab, "base-v1", SPECS, now=at(22), B=500)
+        cand = {c["name"]: c for c in first["candidates"]}
+        self.assertEqual(cand["agepost-v1"]["decision"], "confirming", cand["agepost-v1"]["reason"])
+        self.assertEqual(cand["agepost-v1"]["cut"], "2026-11-15")          # the stretch grew from the 15th
+        self.assertIn("must pass again", cand["agepost-v1"]["reason"])
+        self.assertIsNone(first["promote"], "one pass never promotes")
         ev = me.daily(db, lab, "base-v1", SPECS, now=at(29), B=500)
         cand = {c["name"]: c for c in ev["candidates"]}
         self.assertEqual(ev["promote"], "agepost-v1", cand["agepost-v1"]["reason"])
         self.assertEqual(cand["agepost-v1"]["decision"], "promoted")
         self.assertLess(cand["agepost-v1"]["hi"], 0)
-        self.assertEqual(cand["agepost-v1"]["cut"], "2026-11-22")          # a week back: registered long before
+        self.assertEqual(cand["agepost-v1"]["cut"], first["evaluated_at"])  # only verdicts after the first pass
         got = {r["spec"]: r for r in db.execute("SELECT * FROM model_eval WHERE evaluated_at=?", (ev["evaluated_at"],))}
         self.assertEqual({k: got[k]["role"] for k in got},
-                         {"base-v1": "live", "agepost-v1": "candidate", "agepost-calib-v1": "candidate", "baseline": "baseline"})
+                         {"base-v1": "live", "agepost-v1": "candidate", "agepost-calib-v1": "candidate", "baseline": "baseline",
+                          f"baseline@{first['evaluated_at']}": "baseline"})
         self.assertEqual(got["agepost-v1"]["decision"], "promoted")
         self.assertIsNotNone(ev["live"]["skill"])
         self.assertIsNone(ev["calibrator"], "the promoted spec has no calibrator")
@@ -200,13 +234,16 @@ class DailyTests(unittest.TestCase):
     def test_a_calibrated_spec_that_passes_waits_for_the_owner(self):
         db, lab = portfolio()
         with patch.object(me, "decide", return_value=(True, "fine")), patch.object(model, "AUTO_PROMOTE_CALIBRATED", False):
+            first = me.daily(db, lab, "base-v1", SPECS, now=at(22), B=200)
             ev = me.daily(db, lab, "base-v1", SPECS, now=at(29), B=200)
+        self.assertEqual({c["decision"] for c in first["candidates"]}, {"confirming"})
         cand = {c["name"]: c for c in ev["candidates"]}
         self.assertEqual(cand["agepost-calib-v1"]["decision"], "passed_needs_owner")
         self.assertIsNotNone(cand["agepost-calib-v1"]["calibrator"])
         self.assertEqual(ev["promote"], "agepost-v1")
         db, lab = portfolio()
         with patch.object(me, "decide", return_value=(True, "fine")), patch.object(model, "AUTO_PROMOTE_CALIBRATED", True):
+            me.daily(db, lab, "base-v1", SPECS, now=at(22), B=200)
             ev = me.daily(db, lab, "base-v1", SPECS, now=at(29), B=200)
         cand = {c["name"]: c for c in ev["candidates"]}
         best = min(("agepost-v1", "agepost-calib-v1"), key=lambda k: cand[k]["brier"])
@@ -214,6 +251,37 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(sorted(c["decision"] for c in cand.values()), ["promoted", "rejected"])
         if best == "agepost-calib-v1":
             self.assertIsNotNone(ev["calibrator"], "the live calibrator is fitted for the spec that is live now")
+
+    def test_a_failed_check_starts_the_count_again_and_each_check_uses_new_verdicts(self):
+        db, lab = portfolio()
+        specs = {k: SPECS[k] for k in ("base-v1", "agepost-v1")}
+        got = []
+        with patch.object(me, "too_small", return_value=None),                 patch.object(me, "decide", side_effect=[(True, "a"), (False, "b"), (True, "c"), (True, "d")]):
+            for d in (18, 20, 22, 24):
+                ev = me.daily(db, lab, "base-v1", specs, now=at(d), B=100)
+                got.append((ev["candidates"][0]["decision"], ev["candidates"][0]["cut"], ev["evaluated_at"], ev["promote"]))
+        self.assertEqual([g[0] for g in got], ["confirming", "rejected", "confirming", "promoted"])
+        self.assertEqual(got[0][1], "2026-11-15")
+        for prev, cur in zip(got, got[1:]):
+            self.assertEqual(cur[1], prev[2], "each check starts where the last one ended")
+        self.assertEqual([g[3] for g in got], [None, None, None, "agepost-v1"])
+
+    def test_a_pass_against_an_earlier_live_model_does_not_count(self):
+        db, lab = portfolio()
+        specs = {k: SPECS[k] for k in ("base-v1", "agepost-v1")}
+        db.execute("INSERT INTO model_eval(evaluated_at, spec, role, registered_at, decision) VALUES(?,?,?,?,?)",
+                   (at(20).isoformat(), "agepost-v1", "candidate", "2026-11-14", "confirming"))
+        since = at(21).isoformat()
+        with patch.object(me, "too_small", return_value=None), patch.object(me, "decide", return_value=(True, "fine")):
+            ev = me.daily(db, lab, "base-v1", specs, now=at(24), B=100, since=since)
+        c = ev["candidates"][0]
+        self.assertEqual((c["decision"], c["cut"]), ("confirming", since))
+        self.assertIsNone(ev["promote"])
+        db.execute("UPDATE model_eval SET registered_at='2026-11-01' WHERE evaluated_at=?", (at(20).isoformat(),))
+        db.execute("DELETE FROM model_eval WHERE evaluated_at=?", (ev["evaluated_at"],))
+        with patch.object(me, "too_small", return_value=None), patch.object(me, "decide", return_value=(True, "fine")):
+            ev = me.daily(db, lab, "base-v1", specs, now=at(24), B=100)
+        self.assertEqual(ev["candidates"][0]["decision"], "confirming", "a pass under an older registration does not count")
 
     def test_verdicts_before_registration_never_judge_a_candidate(self):
         db, lab = portfolio()
@@ -239,7 +307,7 @@ class DailyTests(unittest.TestCase):
         real = me.fit_and_score
 
         def spy(spec, train, test, inl=None):
-            if test and min(r[2] for r in test) >= "2026-11-22":               # scored on the cut 22 Nov, not a calibrator window
+            if test and min(r[2] for r in test)[:10] == "2026-11-15":         # the candidates' stretch from 15 Nov
                 seen.append((spec.inter, tuple(r[0]["url"] for r in test)))
             return real(spec, train, test, inl)
         with patch.object(me, "fit_and_score", side_effect=spy):

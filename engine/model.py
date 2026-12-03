@@ -407,7 +407,7 @@ def forecast_quality(skill):
 
 def _eval_rows(db, live_name):
     """(forecast, shadow) for meta from the stored daily evaluations, so both stay visible on days without one."""
-    from .modeleval import _r
+    from .modeleval import ONE_SITE, _r
     try:
         row = db.execute("SELECT * FROM model_eval WHERE role='live' AND spec=? AND brier IS NOT NULL "
                          "ORDER BY evaluated_at DESC LIMIT 1", (live_name,)).fetchone()
@@ -428,7 +428,8 @@ def _eval_rows(db, live_name):
     shadow = [{"name": c["spec"], "registered_at": c["registered_at"], "cut": c["cut"], "decision": c["decision"],
                "reason": c["reason"], "brier": c["brier"], "ece": c["ece"], "auc": c["auc"], "auc_within_site": c["auc_within"],
                "diff": c["diff"], "lo": c["diff_lo"], "hi": c["diff_hi"], "n": c["n_test"], "indexed": c["test_indexed"],
-               "clusters": c["clusters"], "evaluated_at": c["evaluated_at"]} for c in cands]
+               "clusters": c["clusters"], "evaluated_at": c["evaluated_at"],
+               "one_site": c["decision"] == "waiting" and ONE_SITE in (c["reason"] or "")} for c in cands]
     return forecast, shadow
 
 
@@ -440,14 +441,16 @@ def _live_model(db, recs, now):
     name = live.get("spec") if live.get("spec") in SPECS else DEFAULT_SPEC
     ev = None
     try:
-        ev = modeleval.daily(db, [r for r in recs if r["bucket"] in POS | NEG], name, SPECS, now)
+        ev = modeleval.daily(db, [r for r in recs if r["bucket"] in POS | NEG], name, SPECS, now,
+                             since=live.get("since") if live.get("spec") == name else None)
     except Exception as e:              # the odds never depend on the shadow test working
         log(f"[model] shadow test failed: {type(e).__name__}: {str(e)[:200]}")
     if ev and ev.get("promote"):
         new = ev["promote"]
         c = next((x for x in ev.get("candidates") or () if x.get("name") == new), {})
-        why = (f"It forecast Google's verdicts on {c.get('n')} pages judged from {c.get('cut')} on better than the model it "
-               "replaces, by the rule fixed in advance." if c else "It passed the rule fixed in advance.")
+        why = (f"It forecast Google's later verdicts better than the model it replaces twice in a row, on separate "
+               f"stretches of days (the second time on {c.get('n')} pages judged from {str(c.get('cut'))[:10]} on), by the "
+               "rule fixed in advance." if c else "It passed the rule fixed in advance twice in a row.")
         live = store.set_meta(db, LIVE_META, spec=new, since=ev["evaluated_at"], why=why, detail=ev["promote_reason"],
                               previous=name, calibrator=None, calibrated_on=None, calibrator_spec=None)
         log(f"[model] {new} replaces {name}: {ev['promote_reason']}")

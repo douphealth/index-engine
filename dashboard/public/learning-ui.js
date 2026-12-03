@@ -47,7 +47,9 @@
   function candidateLine(c) {
     const name = modelName(c.name);
     switch (c.decision) {
-      case "waiting": return `${name}: waiting (${fmt(c.n || 0)} later verdicts so far).`;
+      case "waiting": return `${name}: waiting (${fmt(c.n || 0)} later verdicts so far` +
+        `${c.one_site ? ", most of them from one site, so it waits for more days of verdicts" : ""}).`;
+      case "confirming": return `${name}: passed a first check; it must pass again on later verdicts before it may replace the live model.`;
       case "rejected": return `${name}: rejected, it did not forecast Google's later verdicts better than the live model.`;
       case "passed_needs_owner": return `${name}: passed, waiting for your approval of the new odds meaning.`;
       case "promoted": return `${name}: promoted on ${day(c.evaluated_at) || "the last check"}.`;
@@ -66,7 +68,7 @@
     if (live.calibrated && live.calibrator) rows.push(`Calibrator a=${r3(live.calibrator.a)}, b=${r3(live.calibrator.b)} ` +
       `on ${fmt(live.calibrator.n)} verdicts from ${live.calibrator.from || "–"} to ${live.calibrator.to || "–"}.`);
     for (const c of m.shadow || []) {
-      rows.push(`${c.name || "–"} (from ${c.cut || "–"}): ${num(c.brier) ? `Brier ${r4(c.brier)}, difference ${num(c.diff) ? c.diff.toFixed(4) : "–"}` +
+      rows.push(`${c.name || "–"} (from ${day(c.cut) || "–"}): ${num(c.brier) ? `Brier ${r4(c.brier)}, difference ${num(c.diff) ? c.diff.toFixed(4) : "–"}` +
         ` (${num(c.lo) ? c.lo.toFixed(4) : "–"} to ${num(c.hi) ? c.hi.toFixed(4) : "–"}), ECE ${r4(c.ece)}, AUC ${r3(c.auc)}. ` : ""}${c.reason || ""}`);
     }
     if (!rows.length) return null;

@@ -36,6 +36,8 @@ const MODEL = {
     { name: "agepost-v1", decision: "rejected", n: 2400, cut: "2026-12-04", brier: 0.15, diff: 0.002, lo: -0.001, hi: 0.004, ece: 0.1, auc: 0.6, reason: "Brier not lower by 0.001 beyond noise" },
     { name: "agepost-calib-v1", decision: "passed_needs_owner", n: 2400, cut: "2026-12-04", brier: 0.12, diff: -0.02, lo: -0.03, hi: -0.01, ece: 0.02, auc: 0.6, reason: "passed: ..." },
     { name: "calib-v2", decision: "promoted", n: 2400, cut: "2026-12-04", evaluated_at: "2027-01-09T16:00:00+00:00" },
+    { name: "agepost-v2", decision: "confirming", n: 2100, cut: "2026-12-04", brier: 0.13, diff: -0.004, lo: -0.007, hi: -0.001, ece: 0.05, auc: 0.6, reason: "passed on the verdicts from 2026-12-04 to 2026-12-15: ..." },
+    { name: "agepost-v3", decision: "waiting", n: 5134, cut: "2026-12-15T16:00:00+00:00", one_site: true, reason: "most of the later verdicts come from one site (tenderatlas.shop: 70%), ..." },
   ],
 };
 
@@ -74,6 +76,10 @@ test("the plan panel names the live model, why, the later-verdict check and ever
   assert.match(t, /Age by page type: rejected/);
   assert.match(t, /Age by page type, calibrated: passed, waiting for your approval of the new odds meaning/);
   assert.match(t, /promoted on 9 Jan 2027/);
+  assert.match(t, /a newer model: passed a first check; it must pass again on later verdicts before it may replace the live model\./);
+  assert.match(t, /a newer model: waiting \(5,134 later verdicts so far, most of them from one site, so it waits for more days of verdicts\)\./);
+  assert.match(t, /agepost-v3 \(from 15 Dec 2026\)/, "a stretch starting mid-day shows its day");
+  assert.match(t, /Standard, calibrated on the last 7 days of Google verdicts: waiting \(412 later verdicts so far\)\./, "no one-site words without the flag");
 });
 
 test("a skill at or below zero reads 'no better than the site average'; a positive one says how much better", () => {
