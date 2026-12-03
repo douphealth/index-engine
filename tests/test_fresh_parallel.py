@@ -14,6 +14,9 @@ from engine import config, fresh, store, util
 
 WM = "2026-11-01T00:00:00+00:00"
 NOW = "2026-12-03T10:00:00+00:00"
+# A real, recent sitemap-check time, taken once: both runs of a scenario must see the same stored value, and
+# the engine judges "not due yet" against the real clock (FRESH_SITEMAP_MINUTES).
+RECENT = util.now_iso()
 NS = "http://www.sitemaps.org/schemas/sitemap/0.9"
 
 
@@ -104,7 +107,9 @@ class FreshParallel(unittest.TestCase):
         t0 = time.perf_counter()
         got = self.changed(db, sites, web, 4)
         elapsed = time.perf_counter() - t0
-        self.assertLess(elapsed, 2.0, "one by one this takes 8 sites x 2 requests x 0.2 s = 3.2 s")
+        # One by one this takes 8 sites x 2 requests x 0.2 s = 3.2 s; four at a time about 0.8 s. The bound leaves room for
+        # a busy PC (the self-update runs this suite), and the peak counts below prove the overlap exactly.
+        self.assertLess(elapsed, 2.8, "one by one this takes 8 sites x 2 requests x 0.2 s = 3.2 s")
         self.assertEqual(len(web.calls), 16)
         self.assertLessEqual(web.peak, 4)
         self.assertGreaterEqual(web.peak, 2)
@@ -131,7 +136,7 @@ class FreshParallel(unittest.TestCase):
         waiting = [["https://down.test/w/", "page", WM, None]]
         for s in sm:
             store.set_meta(db, s, wp=False, base=f"https://{s}", sitemap_roots=[f"https://{s}/sitemap.xml"])
-        store.set_meta(db, "not-due.test", fresh_sitemap_at=util.now_iso(),
+        store.set_meta(db, "not-due.test", fresh_sitemap_at=RECENT,
                        fresh_sitemap_pending={"validators": None, "items": [["https://not-due.test/w/", "page", WM, None]]})
         store.set_meta(db, "down.test", fresh_sitemap_pending={"validators": None, "items": waiting})
         store.set_meta(db, "unchanged.test", fresh_failures=1, fresh_sitemap_sha1={})

@@ -180,7 +180,9 @@ class NearDuplicatesFastTests(unittest.TestCase):
         t0 = time.perf_counter()
         got = neardup.near_duplicates(pages)
         elapsed = time.perf_counter() - t0
-        self.assertLess(elapsed, 5.0)
+        # About 1.5 s on an idle PC. The bound leaves room for a busy one, because the engine's self-update runs this suite
+        # before it takes a new version.
+        self.assertLess(elapsed, 15.0)
         self.assertGreater(len(got), 4000)
 
 
