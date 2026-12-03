@@ -129,6 +129,26 @@ class ProposeTest(unittest.TestCase):
         self.assertFalse(links.worn(Counter(), Counter({k: 2, ("a", "b"): 3}), Counter(), k), "3 of 6 is not over half")
 
 
+WORDS = ["Shoes", "shoes", "SHOES", "berries", "Ies", "lies", "glass", "boxes", "watches", "dishes", "churches", "bus",
+         "this", "is", "s", "", "succulents", "2026s", "x", "Philodendrons", "mice", "news", "species", "analysis"]
+
+
+class CacheTest(unittest.TestCase):
+    """links.stem is kept for recently seen words, with a bound: a long-running engine does not grow with every new word,
+    and a cached answer is the function's own answer."""
+
+    def test_stem_is_cached_with_a_bound_and_answers_as_before(self):
+        info = links.stem.cache_info()
+        self.assertIsInstance(info.maxsize, int)
+        self.assertGreater(info.maxsize, 1000)
+        for w in WORDS * 2:
+            self.assertEqual(links.stem(w), links.stem.__wrapped__(w), w)
+        self.assertEqual([t for t, _, _ in links.tokens("Women&#8217;s Running Shoes")], ["women", "running", "shoe"])
+        for i in range(info.maxsize + 50):
+            links.stem(f"w{i}s")
+        self.assertLessEqual(links.stem.cache_info().currsize, info.maxsize)
+
+
 def link(status="proposed", n=1, site="plantastichaven.com", anchor="how often to water philodendron"):
     return {"id": f"{n:016x}", "site": site, "source": f"https://{site}/s{n}/", "target": f"https://{site}/t/",
             "anchor": anchor, "status": status}

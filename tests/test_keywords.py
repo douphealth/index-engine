@@ -1,9 +1,11 @@
 """Search topics (engine/keywords.py): a site's searches grouped across pages and engines, and the three kinds of advice
 only a topic shows: split_topic, fan_out and topic_gap. Nothing here changes a page."""
 import random
+import re
 import sqlite3
 import unittest
 import zlib
+from collections import Counter
 from unittest.mock import patch
 
 from engine import actioncards, keywords as kw, opportunities as op, store
@@ -50,6 +52,18 @@ class Words(unittest.TestCase):
         self.assertTrue(kw.covers(kw.words("evaporative cooling"), kw.name_words("The Best Evaporative Coolers")))
         self.assertFalse(kw.covers(kw.words("diy terrarium"), kw.name_words("Terrarium Building for Beginners")))
         self.assertFalse(kw.covers([], kw.name_words("anything")))
+
+    def test_plain_maps_whole_irregular_words_exactly_as_a_lookup_of_every_word(self):
+        def lookup(text):                     # the rule: every run of letters a-z looked up, irregular plurals mapped
+            return re.sub(r"[a-z]+", lambda m: kw.IRREGULAR.get(m.group(0), m.group(0)), (text or "").lower())
+        cases = [None, "", "Mice", "MICE-proof", "mice's", "micemice", "womenswear", "menu", "the men and women",
+                 "half-lives", "lives2", "2lives", "élives", "miceİ", "Geese, KNIVES & shelves", "calvesmen"]
+        cases += [w for k in kw.IRREGULAR for w in (k, k.upper(), f" {k}.", f"x{k}", f"{k}x", f"{k}{k}")]
+        rnd = random.Random(7)
+        pieces = list(kw.IRREGULAR) + ["a", "s", "x", "1", " ", "-", "'", "é", "İ", "Men", "&amp;"]
+        cases += ["".join(rnd.choice(pieces) for _ in range(rnd.randint(1, 8))) for _ in range(3000)]
+        for text in cases:
+            self.assertEqual(kw._plain(text), lookup(text), repr(text))
 
 
 CLIMB = [row("can mice climb walls", 60, 6.0, url=f"{U}/can-mice-climb-walls/"),
@@ -299,6 +313,26 @@ class InTheSiteAnalysis(unittest.TestCase):
         self.assertEqual(split["evidence"][0]["at"], "2026-11-30")
         self.assertTrue(gap["why"].endswith("Nothing is created automatically; a new page is your decision."))
         self.assertTrue(actioncards.clean(ds, ["gearuptofit.com"]) == [])
+
+    def test_each_text_and_heading_is_worked_out_once_per_analysis(self):
+        # A second topic led by the same article: its stored text and its headings are still read into words once.
+        for q, impr in (("rodent poop size", 20), ("rodent poop color", 15), ("rodent poop identification", 12)):
+            self.db.execute("INSERT INTO page_queries(src, url, site, query, clicks, impr, pos, win_end) "
+                            "VALUES ('google',?,?,?,0,?,7.0,'2026-11-30')", (A, SITE, q, impr))
+        with patch.object(kw, "fan_out", wraps=kw.fan_out) as fan, patch.object(kw, "name_words", wraps=kw.name_words) as nw:
+            res = op.analyze(self.db, SITE, self.buckets)
+        self.assertEqual(Counter(c.args[0]["lead"] for c in fan.call_args_list)[A], 2, "two topics led by the stored article")
+        self.assertIn("topic_gap", [x["kind"] for x in res["items"]], "the topic_gap search read the headings too")
+        texts = Counter(c.args[0] for c in nw.call_args_list)
+        self.assertIn("What they look like", texts)
+        self.assertEqual({t: n for t, n in texts.items() if n > 1}, {})
+
+    def test_page_names_are_worked_out_only_for_pages_a_topic_needs(self):
+        self.db.execute("DELETE FROM page_queries WHERE url=?", (f"{U}/terrarium-building/",))   # no topic_gap candidate
+        with patch.object(kw, "_page_name", wraps=kw._page_name) as pn:
+            res = op.analyze(self.db, SITE, self.buckets)
+        self.assertEqual(res["totals"]["topics"], 1)
+        self.assertEqual([c.args[0] for c in pn.call_args_list], [A], "only the page leading a topic")
 
     def test_a_failure_in_topics_never_costs_the_other_opportunities(self):
         with patch.object(kw, "analyze", side_effect=RuntimeError("boom")), patch.object(op, "log") as log:
