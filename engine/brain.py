@@ -84,7 +84,15 @@ def analyze(db, sites):
         res["revival"] = revival.analyze(db, site, res["traffic"])
         res["revival"]["headline"] = revival.headline(site, res["traffic"], res["revival"], res["health"])
     link_sources(actions, results)
-    # hook:value
+    try:                                           # v3: clicks with intervals; money only where revenue is known
+        from . import value
+        vals = value.site_values(db, list(results))
+        for _s, _r in results.items():
+            value.annotate(db, _s, _r.get("opportunities"), vals.get(_s), _r["buckets"])
+        extra["ranked"] = value.rank(results, actions, vals, skip_urls=pruned)
+        extra["revenue"] = value.revenue_summary(db, vals)
+    except Exception as e:
+        log(f"[value] the ranked work could not be built: {str(e)[:160]}")
     # Google has demoted these sites as a whole: a manual request cannot help there, and the dashboard hides them.
     for site, items in triage.manual_portfolio(db, results, gains["request"], skip=demoted, skip_urls=pruned).items():
         results[site]["manual"] = items
