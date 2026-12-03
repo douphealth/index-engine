@@ -217,7 +217,7 @@ def crawl_cover(db, site, rows, fetched=None, span=None):
             "error_kind": kinds.most_common(1)[0][0] if kinds else None}
 
 
-def site_context(db, site, res, now=None):
+def site_context(db, site, res, now=None, span=None):
     """Everything decide() needs about the site, read once: Google's indexed rate and site-wide judgment, the onboarding
     day, the newest sitemap read, verified Googlebot per URL and the telemetry span, a passing outage, the inspection
     history, recent blocks, per-URL extras and each quality flag's lift."""
@@ -228,8 +228,8 @@ def site_context(db, site, res, now=None):
     rate = counts.get("INDEXED", 0) / known if known >= 20 else None
     reads = [sm.get("lastDownloaded") for sm in meta.get("gsc_sitemaps") or [] if sm.get("lastDownloaded")]
     vis = (((res.get("recovery") or {}).get("visibility") or {}).get("google") or {}).get("state")
-    span = crawl.telemetry_span(db, site)
-    fetched = crawl.pages(db, site) if span[1] else {}
+    span = span or crawl.telemetry_span(db, site)
+    fetched = crawl.pages(db, site, last=span[0]) if span[1] else {}
     onboarded = db.execute("SELECT MIN(first_seen) FROM urls WHERE site=?", (site,)).fetchone()[0]
     # How common each quality flag is among the site's indexed vs not-indexed pages: a flag Google indexes just as often
     # explains nothing.
@@ -549,11 +549,14 @@ class Tally(Counter):
 
 def run(db, results, now=None):
     """Diagnose every URL of every site in triage.run's results and write triage's six diagnosis columns (one
-    executemany per site). Reads the local database only. Returns {site: Tally}."""
+    executemany per site). Reads the local database only. Returns {site: Tally}; leaves each site's crawl.pages() read
+    in results[site]["crawl_pages"] for publish.build."""
     now = now or dt.datetime.now(dt.timezone.utc)
     tallies = {}
+    spans = crawl.telemetry_spans(db)
     for site, res in results.items():
-        ctx = site_context(db, site, res, now)
+        ctx = site_context(db, site, res, now, span=spans.get(site, (None, 0)))
+        res["crawl_pages"] = ctx["crawl"]               # publish.build's per-URL crawl cells: crawl.pull writes before analysis
         actions = res.get("actions")
         if actions is None:                             # results from an older triage.run
             actions = {u: a for u, a in db.execute("SELECT url, action FROM triage WHERE site=?", (site,))}

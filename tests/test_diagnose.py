@@ -437,6 +437,36 @@ class Diagnose(unittest.TestCase):
             self.assertEqual(set(json.loads(r["fresh"])), {"audit", "inspection", "google_search", "bing_search", "crawler", "bing_crawl"})
 
 
+class CrawlReadOnce(unittest.TestCase):
+    """PF6: the sites' telemetry spans come from one query in one schema check, and publish.build uses the per-URL crawl
+    read diagnose made in the same run instead of reading it again."""
+
+    def test_one_schema_check_and_one_crawl_read_per_site_for_diagnose_and_publish(self):
+        from engine import publish
+        f = Fixture(self)
+        for s in ("one.test", "two.test", "none.test"):
+            urls = [f.page(s, coverage=INDEXED, verdict="PASS") for _ in range(3)]
+            if s != "none.test":
+                f.telemetry(s, days=3, hits=[(u, 2, 200) for u in urls[:2]])
+        f.db.commit()
+        results = triage.run(f.db, ["one.test", "two.test", "none.test"], with_manual=False)
+        with patch.object(crawl, "_migrate", side_effect=crawl._migrate) as migrate, \
+                patch.object(crawl, "pages", side_effect=crawl.pages) as pages:
+            diagnose.run(f.db, results, now=NOW)
+            self.assertEqual(migrate.call_count, 1, "one schema check (an executescript commit) per run, not per site")
+            reads = pages.call_count
+            _, tables, _ = publish.build(f.db, results, "2026-12-03T12:00:00+00:00")
+        self.assertEqual(reads, 2, "the sites with telemetry; none.test has nothing to read")
+        self.assertEqual(pages.call_count, 2, "publish reads none of them again")
+        idx = [publish.COLS.index(c) for c in publish.CRAWL_COLS]
+        for s in results:
+            fresh = crawl.pages(f.db, s)                       # what publish read on its own before
+            want = [[(fresh.get(r[0]) or {}).get(publish.CRAWL_COLS[publish.COLS[i]]) or "" for i in idx]
+                    for r in tables[s]["rows"]]
+            self.assertEqual([[r[i] for i in idx] for r in tables[s]["rows"]], want, s)
+        self.assertEqual(sum(1 for r in tables["one.test"]["rows"] if r[idx[2]] == 1), 2, "the crawl cells are filled")
+
+
 class DecidePure(unittest.TestCase):
     """decide() reads nothing but its arguments: the same inputs, the same answer, whenever it runs."""
 

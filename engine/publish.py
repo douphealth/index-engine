@@ -152,7 +152,9 @@ def build(db, results, generated_at, submitted=None, disabled=(), intel=None):
                              FROM triage t JOIN urls u ON u.url=t.url LEFT JOIN audits a ON a.url=t.url
                              LEFT JOIN gsc g ON g.url=t.url LEFT JOIN perf p ON p.url=t.url
                              WHERE t.site=? ORDER BY t.value DESC""", (site,)).fetchall()
-        fetched_by = crawl.pages(db, site)
+        fetched_by = res.get("crawl_pages")                 # diagnose's read in this analysis (crawl.pull runs before it)
+        if not isinstance(fetched_by, dict):
+            fetched_by = crawl.pages(db, site)
         crawl_sum = crawl.site_summary(db, site, known=fetched_by)
         mix, evidence = diagnosis(db, site)
         sites.append({
