@@ -40,3 +40,20 @@ test("0009 uses exactly the owner-only words of engine/cleanup.py and public/gui
   assert.deepEqual(likes, guide);
   assert.deepEqual(likes, py);
 });
+
+test("0010 applies after 0009: action_state with its checks, and every write moves the state version", () => {
+  const sql = upTo("0011");
+  const n = () => Number(sql.prepare("SELECT n FROM state_version WHERE id = 1").get().n);
+  const t = new Date().toISOString();
+  const v0 = n();
+  sql.prepare("INSERT INTO action_state (key, site, status, until, updated_at) VALUES ('opps:a.com', 'a.com', 'snoozed', ?, ?)").run(t, t);
+  assert.equal(n(), v0 + 1, "insert");
+  sql.prepare("UPDATE action_state SET status = 'dismissed', until = NULL WHERE key = 'opps:a.com'").run();
+  assert.equal(n(), v0 + 2, "update");
+  sql.prepare("DELETE FROM action_state WHERE key = 'opps:a.com'").run();
+  assert.equal(n(), v0 + 3, "delete");
+  assert.throws(() => sql.prepare("INSERT INTO action_state (key, status, updated_at) VALUES ('x', 'hidden', ?)").run(t), /CHECK/);
+  assert.throws(() => sql.prepare("INSERT INTO action_state (key, status) VALUES ('x', 'dismissed')").run(), /NOT NULL/);
+  assert.deepEqual(files().filter((f) => f >= "0010"), ["0010_action_state.sql"], "exactly one new migration");
+  sql.exec(require("node:fs").readFileSync(path.join(DIR, "0010_action_state.sql"), "utf8"));       // applying it twice is harmless
+});
