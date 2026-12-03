@@ -23,7 +23,7 @@ def memory_db():
 
 
 def day(n, hour=8):
-    """ISO time n days after day 0 (ten days ago, so inside the 120-day window)."""
+    """ISO time n days after day 0 (ten days ago, so inside the 30-day window)."""
     base = dt.datetime.now(dt.timezone.utc).replace(hour=hour, minute=0, second=0, microsecond=0) - dt.timedelta(days=10)
     return (base + dt.timedelta(days=n)).isoformat()
 
@@ -37,9 +37,11 @@ class Verification(unittest.TestCase):
     def setUp(self):
         self.db = memory_db()
 
-    def inspect(self, url, at, verdict, coverage):
-        self.db.execute("INSERT OR REPLACE INTO gsc(url, inspected_at, verdict, coverage) VALUES(?,?,?,?)",
-                        (url, at, verdict, coverage))
+    def inspect(self, url, at, verdict, coverage, crawled=None):
+        """An inspection at `at` that reports Google's last crawl at `crawled` (by default an hour before it)."""
+        crawled = crawled or (dt.datetime.fromisoformat(at) - dt.timedelta(hours=1)).isoformat()
+        self.db.execute("INSERT OR REPLACE INTO gsc(url, inspected_at, verdict, coverage, last_crawl) VALUES(?,?,?,?,?)",
+                        (url, at, verdict, coverage, crawled))
 
     def test_a_link_inspected_before_it_went_in_has_no_inspection_after_it(self):
         target = f"https://{SITE}/t/"
@@ -48,11 +50,26 @@ class Verification(unittest.TestCase):
         self.inspect(target, day(-1), "NEUTRAL", "Crawled - currently not indexed")
         row = rows_by(actioncards.verification(self.db), "link")[0]
         self.assertEqual((row["id"], row["site"], row["url"], row["status"], row["live"]), ("a" * 16, SITE, target, "applied", 1))
-        self.assertIsNone(row["inspected_at"])
-        self.assertEqual(row["google"], "crawled")
+        self.assertEqual((row["inspected_at"], row["google"]), (None, None), "Google's verdict from before the change")
         self.inspect(target, day(3), "PASS", "Submitted and indexed")
         row = rows_by(actioncards.verification(self.db), "link")[0]
         self.assertEqual((row["inspected_at"], row["google"]), (day(3), "indexed"))
+
+    def test_an_inspection_after_the_change_that_reports_an_older_crawl_says_nothing_about_it(self):
+        """EC5: an inspection returns the state of Google's last crawl. A cleanup applied at 15:30 and inspected at
+        15:32, whose last crawl was months before, read as 'not indexed in a later inspection' (and a link as verified)."""
+        for cid, crawled in (("before", day(-150)), ("never", ""), ("none", None), ("after", day(1, 12))):
+            url = f"https://{SITE}/{cid}/"
+            self.db.execute("INSERT INTO cleanup_ops(id, site, url, status, applied_at, result) VALUES(?,?,?,?,?,?)",
+                            (cid, SITE, url, "applied", day(1), "gone from the live page"))
+            self.db.execute("INSERT INTO gsc(url, inspected_at, verdict, coverage, last_crawl) VALUES(?,?,?,?,?)",
+                            (url, day(2), "PASS", "Submitted and indexed", crawled))
+        self.db.execute("INSERT INTO owner_state(url, site, requested_at) VALUES(?,?,?)", (f"https://{SITE}/before/", SITE, day(1)))
+        rows = {r["id"]: (r["inspected_at"], r["google"]) for r in rows_by(actioncards.verification(self.db), "cleanup")}
+        self.assertEqual(rows, {"before": (None, None), "never": (None, None), "none": (None, None),
+                                "after": (day(2), "indexed")})
+        req = rows_by(actioncards.verification(self.db), "request")[0]
+        self.assertEqual((req["inspected_at"], req["google"]), (None, None), "a request is judged the same way")
 
     def test_cleanup_results_map_to_live_seen_unknown_and_not_yet(self):
         for cid, result in (("c1", "cut 2 sections; gone from the live page"),
@@ -89,6 +106,43 @@ class Verification(unittest.TestCase):
         self.assertEqual(len(ver["rows"]), 6)
         capped = actioncards.verification(self.db, cap=3)
         self.assertEqual([r[1] for r in capped["rows"]], ["l4", "l3", None])     # newest first
+
+    def test_the_summary_keeps_the_last_30_days_and_at_most_400_changes(self):
+        """PF3: 120 days and 3,000 rows put 97 KB in every summary on 3 Dec 2026, growing ~25 rows a day to ~588 KB."""
+        now = dt.datetime.now(dt.timezone.utc)
+        for i, days in enumerate((29, 31, 60)):
+            self.db.execute("INSERT INTO link_ops(id, site, target, status, applied_at) VALUES(?, ?, ?, 'applied', ?)",
+                            (f"d{days}", SITE, f"https://{SITE}/d{i}/", (now - dt.timedelta(days=days)).isoformat()))
+        self.assertEqual([r[1] for r in actioncards.verification(self.db)["rows"]], ["d29"])
+        for i in range(450):
+            self.db.execute("INSERT INTO cleanup_ops(id, site, url, status, applied_at) VALUES(?, ?, ?, 'applied', ?)",
+                            (f"c{i:03d}", SITE, f"https://{SITE}/c{i}/", (now - dt.timedelta(minutes=i + 1)).isoformat()))
+        rows = actioncards.verification(self.db)["rows"]
+        self.assertEqual(len(rows), 400)
+        self.assertEqual((rows[0][1], rows[-1][1]), ("c000", "c399"), "the newest 400")
+
+    def test_a_change_google_judged_keeps_its_row_past_30_days_and_ahead_of_the_cap(self):
+        """PF3 follow-up: a change's card reads 'verified' only from its row, so the rows Google judged after the change
+        stay for 120 days and go in before the cap fills. The 30 days and the cap cut rows with no verdict yet, whose
+        card reads the same without them (awaiting or overdue, from its own applied date). On the audit DB 463 changes
+        fell in 30 days, so a plain newest-400 cut dropped judged ones, and 6 verified links were 30-40 days old."""
+        now = dt.datetime.now(dt.timezone.utc)
+
+        def ago(days=0, minutes=0):
+            return (now - dt.timedelta(days=days, minutes=minutes)).isoformat()
+        for lid, days in (("seen40", 40), ("seen130", 130), ("plain40", 40)):
+            url = f"https://{SITE}/{lid}/"
+            self.db.execute("INSERT INTO link_ops(id, site, target, status, applied_at) VALUES(?, ?, ?, 'applied', ?)",
+                            (lid, SITE, url, ago(days)))
+            if lid.startswith("seen"):
+                self.inspect(url, ago(days - 5), "PASS", "Submitted and indexed")
+        for i in range(5):
+            self.db.execute("INSERT INTO cleanup_ops(id, site, url, status, applied_at) VALUES(?, ?, ?, 'applied', ?)",
+                            (f"c{i}", SITE, f"https://{SITE}/c{i}/", ago(minutes=i + 1)))
+        self.assertEqual([r[1] for r in actioncards.verification(self.db)["rows"]], ["c0", "c1", "c2", "c3", "c4", "seen40"])
+        rows = actioncards.verification(self.db, cap=4)["rows"]
+        self.assertEqual([r[1] for r in rows], ["c0", "c1", "c2", "seen40"], "newest first; the cap cut c3 and c4")
+        self.assertEqual(dict(zip(actioncards.VERIFICATION_COLS, rows[-1]))["google"], "indexed")
 
 
 def decision(**kw):

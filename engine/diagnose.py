@@ -5,16 +5,20 @@ Triage (engine/triage.py) decides the bucket and the flags. This adds what triag
 history, verified crawler telemetry (crawl_hits holds only requests from Google's and Bing's published ranges), search
 performance on both engines, the owner's own exclusions, and how old each source is. Every URL gets a class, a cause, a
 confidence, an evidence chain (source, when it was observed, the fact, and whether it supports the cause, argues against
-it or is context) and one action, or 'none: intentional'.
+it or is context), when each source was last read (triage.fresh: timestamps, never ages, so an unchanged diagnosis
+stays byte-identical from one run to the next; the dashboard computes the ages) and one action, or 'none: intentional'.
 
 Rules this module keeps:
   * no network and no submission: it reads the local database and writes only triage's six diagnosis columns;
+  * every age it weighs is in whole days between UTC dates, so on unchanged data its answer changes only when the UTC
+    date does, never between two runs of one day;
   * a contradiction (Google's verdict older than other evidence) is acted on by a re-inspection, which is a read
     (google.inspection_candidates), never by a submission;
   * a submission never counts as indexed;
   * the engine never guesses intent: a noindex is intentional only with an approved prune, the owner's documented
-    exclusion, or a standing exclusion the sitemap agrees with; a recent unexplained one goes to the owner. An
-    intentional exclusion that still earns clicks is low confidence and asks the owner to confirm it.
+    exclusion, or a standing exclusion the sitemap agrees with; a recent unexplained one goes to the owner, and so does
+    a recent one on a page with clicks on a site with a documented exclusion. An intentional exclusion that still earns
+    clicks is low confidence and asks the owner to confirm it.
 
 Classes: technical | intentional | insufficient | content | indexed_ok. The causes and the thresholds come from the
 indexation audit of 3 Dec 2026 (10,977 URLs)."""
@@ -90,18 +94,62 @@ def _day(ts):
     return str(ts)[:10] if ts else None
 
 
-def _r(v):
-    return None if v is None else round(v, 1)
+def _today(now):
+    """The UTC date of now (an aware datetime; a naive one is taken as UTC)."""
+    return (now if now.tzinfo else now.replace(tzinfo=dt.timezone.utc)).astimezone(dt.timezone.utc).date()
 
 
-def _age(ts, now):
-    """Days from ts to now, or None."""
+def _days(ts, today):
+    """Whole days from ts's UTC date to today (a date), or None. It is the same all day long, so the diagnosis of
+    unchanged data changes only when the UTC date does."""
     d = parse_ts(ts)
-    return None if d is None else (now - d).total_seconds() / 86400
+    return None if d is None else (today - d.date()).days
+
+
+def _stamp(ts):
+    """When a source was read, for triage.fresh: a UTC time 'YYYY-MM-DDTHH:MM:SSZ', a bare day 'YYYY-MM-DD' as given,
+    or None."""
+    d = parse_ts(ts)
+    if d is None:
+        return None
+    return str(ts).strip()[:10] if len(str(ts).strip()) == 10 else d.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def inspection_stale_after(state):
     return 2 * config.REINSPECT_DAYS.get(state or "other", 10)
+
+
+def last_impression_day(r, x):
+    """The latest day the page's Google impressions can be on (a date), or None when nothing places them. Two bounds:
+    page_trend's end (impr_end: the end of the last 28-day window the page had impressions in), and the end of the 90
+    days of Search data (pulled at gsc_at, ending two days before the pull's local date, so at most the day before its
+    UTC date), less the last EVIDENCE_DAYS when those hold none."""
+    out = []
+    try:
+        if r["impr_end"]:
+            out.append(dt.date.fromisoformat(str(r["impr_end"])[:10]))
+    except ValueError:
+        pass
+    pulled = parse_ts(x.get("gsc_at"))
+    if pulled:
+        end = pulled.date() - dt.timedelta(days=1)
+        out.append(end if r["recent"] else end - dt.timedelta(days=config.EVIDENCE_DAYS))
+    return min(out) if out else None
+
+
+def impressions_after(r, x, inspected_at):
+    """True when the page's Google impressions can be from a day after its inspection: only those contradict the
+    verdict (GR5). Impressions that all predate it are older news than the verdict."""
+    last, seen = last_impression_day(r, x), parse_ts(inspected_at)
+    return bool(last and seen and last > seen.date())
+
+
+def repeated(hist, inspected_at, st):
+    """True when the inspection before the latest one gave the same verdict (st): Google was asked again and said the
+    same, so impressions no longer make the verdict outdated and the page is not re-inspected every day for them."""
+    seen = parse_ts(inspected_at)
+    before = [cov for at, cov in hist if seen and parse_ts(at) and parse_ts(at) < seen]
+    return bool(before) and state_of(before[-1]) == st
 
 
 # ---------------------------------------------------------------- what the site knows (one read per source)
@@ -169,7 +217,7 @@ def crawl_cover(db, site, rows, fetched=None, span=None):
             "error_kind": kinds.most_common(1)[0][0] if kinds else None}
 
 
-def site_context(db, site, res, now=None):
+def site_context(db, site, res, now=None, span=None):
     """Everything decide() needs about the site, read once: Google's indexed rate and site-wide judgment, the onboarding
     day, the newest sitemap read, verified Googlebot per URL and the telemetry span, a passing outage, the inspection
     history, recent blocks, per-URL extras and each quality flag's lift."""
@@ -180,8 +228,8 @@ def site_context(db, site, res, now=None):
     rate = counts.get("INDEXED", 0) / known if known >= 20 else None
     reads = [sm.get("lastDownloaded") for sm in meta.get("gsc_sitemaps") or [] if sm.get("lastDownloaded")]
     vis = (((res.get("recovery") or {}).get("visibility") or {}).get("google") or {}).get("state")
-    span = crawl.telemetry_span(db, site)
-    fetched = crawl.pages(db, site) if span[1] else {}
+    span = span or crawl.telemetry_span(db, site)
+    fetched = crawl.pages(db, site, last=span[0]) if span[1] else {}
     onboarded = db.execute("SELECT MIN(first_seen) FROM urls WHERE site=?", (site,)).fetchone()[0]
     # How common each quality flag is among the site's indexed vs not-indexed pages: a flag Google indexes just as often
     # explains nothing.
@@ -215,19 +263,20 @@ def _quality(flags, lift=None):
 def decide(r, flags, x, ctx):
     """The primary cause for one URL. Pure: everything comes from the arguments.
     r: a triage.load_site row as a dict, plus 'bucket' and 'action' (triage's); flags: triage's flags; x: extras() for
-    the URL; ctx: site_context(). Returns {cls, cause, confidence, summary, action, evidence, fresh}."""
+    the URL; ctx: site_context(). Returns {cls, cause, confidence, summary, action, evidence, fresh}: fresh holds when
+    each source was last read (_stamp), never an age, so the stored row does not move with the clock."""
     b = r["bucket"]
     url = r["url"]
-    now = ctx["now"]
+    today = _today(ctx["now"])
     c = ctx["crawl"].get(url) if ctx["crawl_days"] else None
     c = c if c and c.get("g_30d") else None              # bingbot only: nothing from Googlebot
     hist = ctx["history"].get(url, [])
     clicks = (r["gsc_clicks"] or 0) + (r["bing_clicks"] or 0)
-    age = lambda ts: _age(ts, now)                       # noqa: E731
-    fresh = {"audit": _r(age(r["checked_at"])), "inspection": _r(age(r["inspected_at"])),
-             "google_search": _r(age(x.get("gsc_at"))), "bing_search": _r(age(x.get("bing_at"))),
-             "crawler": _r(age(ctx["crawl_last"])) if ctx["crawl_days"] else None,
-             "bing_crawl": _r(age(r["bing_checked"]))}
+    age = lambda ts: _days(ts, today)                    # noqa: E731
+    stamps = {"audit": r["checked_at"], "inspection": r["inspected_at"], "google_search": x.get("gsc_at"),
+              "bing_search": x.get("bing_at"), "crawler": ctx["crawl_last"] if ctx["crawl_days"] else None,
+              "bing_crawl": r["bing_checked"]}
+    fresh = {k: _stamp(v) for k, v in stamps.items()}
     st = state_of(r["coverage"], r["verdict"])
     insp_day = _day(r["inspected_at"])
     E = []
@@ -251,8 +300,8 @@ def decide(r, flags, x, ctx):
     elif ctx["crawl_days"]:
         E.append(ev("crawler", ctx["crawl_last"], f"No verified Googlebot request in the {ctx['crawl_days']} days read, "
                                                   f"up to {ctx['crawl_last']}", "0"))
-    else:
-        E.append(ev("crawler", now.isoformat(), "No crawler telemetry for this site: Googlebot's visits are not known", "0"))
+    else:                                               # no data, so no date: never the time of the run
+        E.append(ev("crawler", None, "No crawler telemetry for this site: Googlebot's visits are not known", "0"))
     if r["gsc_impr"] or r["gsc_clicks"]:
         E.append(ev("google_search", x.get("gsc_at") or r["impr_end"],
                     f"{r['gsc_clicks']} clicks, {r['gsc_impr']} impressions on Google in {config.PERF_DAYS} days"
@@ -264,11 +313,10 @@ def decide(r, flags, x, ctx):
         items = E + [ev(s, a, f) for s, a, f in extra] + [ev(s, a, f, "-") for s, a, f in against]
         lvl = LEVELS.index(conf)
         limit = inspection_stale_after(st) if primary == "inspection" else STALE.get(primary)
-        if primary and limit is not None and fresh.get(primary) is not None and fresh[primary] > limit:
-            lvl -= 1
-            stamp = {"audit": r["checked_at"], "inspection": r["inspected_at"], "google_search": x.get("gsc_at"),
-                     "bing_search": x.get("bing_at"), "crawler": ctx["crawl_last"], "bing_crawl": r["bing_checked"]}[primary]
-            items.append(ev(SOURCE_OF[primary], stamp, f"Stale: this evidence is {fresh[primary]:.0f} days old", "-"))
+        days = age(stamps[primary]) if primary else None
+        if limit is not None and days is not None and days > limit:
+            lvl -= 1                                    # worded by its limit, not its age: the same text every day
+            items.append(ev(SOURCE_OF[primary], stamps[primary], f"Stale: over {limit} days old", "-"))
         lvl -= len(against)
         if cls == "intentional" and clicks:
             lvl = 0                                     # clicks are at stake: the owner confirms it
@@ -315,7 +363,9 @@ def decide(r, flags, x, ctx):
             if r["in_sitemap"]:
                 return out("technical", "NOINDEX_IN_SITEMAP", "high", "Noindexed, yet a sitemap lists it: mixed signals.",
                            "Decide: remove the noindex if it should rank, else drop it from the sitemap.", "audit", equity)
-            if ctx["site"] in OWNER_NOINDEX_SITES:
+            # The owner's own prune explains a noindex, except a recent one on a page that still earned clicks: that is
+            # put to the owner like any recent unexplained noindex (a prompt to confirm, never an action) (GR8).
+            if ctx["site"] in OWNER_NOINDEX_SITES and not (recent and clicks):
                 return out("intentional", "OWNER_NOINDEX", "high", f"Noindexed by {OWNER_NOINDEX_SITES[ctx['site']]}; the sitemap leaves it out too.",
                            NONE, "audit", equity,
                            [("owner", r["checked_at"], f"This site's owner keeps pages out of Google on purpose: {OWNER_NOINDEX_SITES[ctx['site']]}")])
@@ -380,9 +430,11 @@ def decide(r, flags, x, ctx):
     contra = []
     if seen_after:
         contra.append(("crawler", c["g_ok_last"], f"Verified Googlebot fetched it on {c['g_ok_last']}, after the inspection of {insp_day}"))
-    if st in ("unknown", "discovered") and r["gsc_impr"]:
+    if (st in ("unknown", "discovered") and r["gsc_impr"] and impressions_after(r, x, r["inspected_at"])
+            and not repeated(hist, r["inspected_at"], st)):
         contra.append(("google_search", x.get("gsc_at") or r["impr_end"],
-                       f"{r['gsc_impr']} Google impressions in {config.PERF_DAYS} days contradict '{r['coverage']}'"))
+                       f"{r['gsc_impr']} Google impressions in {config.PERF_DAYS} days, up to "
+                       f"{last_impression_day(r, x)}, contradict '{r['coverage']}'"))
     if contra:                                          # the contradictions are this cause's own evidence
         return out("insufficient", "VERDICT_OUTDATED", "medium", "Google's last verdict is older than other Google evidence.",
                    "Re-inspect it before acting (no submission).", "inspection", (), contra)
@@ -498,11 +550,14 @@ class Tally(Counter):
 
 def run(db, results, now=None):
     """Diagnose every URL of every site in triage.run's results and write triage's six diagnosis columns (one
-    executemany per site). Reads the local database only. Returns {site: Tally}."""
+    executemany per site). Reads the local database only. Returns {site: Tally}; leaves each site's crawl.pages() read
+    in results[site]["crawl_pages"] for publish.build."""
     now = now or dt.datetime.now(dt.timezone.utc)
     tallies = {}
+    spans = crawl.telemetry_spans(db)
     for site, res in results.items():
-        ctx = site_context(db, site, res, now)
+        ctx = site_context(db, site, res, now, span=spans.get(site, (None, 0)))
+        res["crawl_pages"] = ctx["crawl"]               # publish.build's per-URL crawl cells: crawl.pull writes before analysis
         actions = res.get("actions")
         if actions is None:                             # results from an older triage.run
             actions = {u: a for u, a in db.execute("SELECT url, action FROM triage WHERE site=?", (site,))}

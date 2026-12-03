@@ -170,6 +170,26 @@ class Diagnose(unittest.TestCase):
         self.assertEqual(len(owner), 1)
         self.assertIn("gutf_prune_noindex_ids", owner[0]["fact"])
 
+    def test_a_recent_noindex_with_clicks_on_gearuptofit_is_put_to_the_owner(self):
+        """GR8: on gearuptofit every noindex outside the sitemap read as the owner's own prune, before the recent-change
+        rule, so a page noindexed days ago that still earned clicks never got the 'confirm it was on purpose' prompt."""
+        f, s = self.f, "gearuptofit.com"
+        recent_clicks = f.page(s, noindex=1, in_sitemap=0, gsc_clicks=3, gsc_impr=50)
+        recent_none = f.page(s, noindex=1, in_sitemap=0)
+        old_clicks = f.page(s, noindex=1, in_sitemap=0, gsc_clicks=3, gsc_impr=50)
+        for u, days in ((recent_clicks, 5), (recent_none, 5), (old_clicks, 45)):
+            f.db.execute("INSERT INTO alerts(at, site, url, kind, severity, message) VALUES(?,?,?,?,?,?)",
+                         (ago(days), s, u, "became_blocked", "high", "Was indexable, now noindex"))
+        f.run(s)
+        got = f.row(recent_clicks)
+        self.assertEqual((got["cls"], got["cause"]), ("technical", "NOINDEX_RECENT_CHANGE"))
+        self.assertTrue(got["cause_action"].startswith("Confirm the noindex was set on purpose"))
+        self.assertEqual(tuple(f.row(recent_none)[k] for k in ("cls", "cause", "confidence")), ("intentional", "OWNER_NOINDEX", "high"))
+        got = f.row(old_clicks)
+        self.assertEqual((got["cls"], got["cause"], got["confidence"]), ("intentional", "OWNER_NOINDEX", "low"))
+        self.assertEqual(got["cause_action"], "Confirm it should stay out: it still earns 3 clicks.")
+        self.assertEqual(diagnose.decisions(s, f.tallies[s]), [], "one page: a prompt on the page, no decision card")
+
     def test_redirects(self):
         f = self.f
         documented = f.page("gearuptofit.com", hops=1, final_url="https://gearuptofit.com/new/", in_sitemap=0)
@@ -218,7 +238,8 @@ class Diagnose(unittest.TestCase):
     def test_an_unknown_verdict_older_than_other_google_evidence_is_outdated(self):
         f, s = self.f, "one.test"
         fetched = f.page(s, coverage=UNKNOWN, inspected=5)
-        shown = f.page(s, coverage=UNKNOWN, inspected=5, gsc_impr=40)
+        shown = f.page(s, coverage=UNKNOWN, inspected=5, gsc_impr=40, recent=10)
+        self.trend(shown, 1)                                                     # impressions up to yesterday's data
         plain = f.page(s, coverage=UNKNOWN, inspected=5, published=5)
         f.telemetry(s, days=10, hits=[(fetched, 2, 200), (plain, 7, 200)])
         f.run(s)
@@ -227,6 +248,44 @@ class Diagnose(unittest.TestCase):
             self.assertEqual((got["cls"], got["cause"], got["confidence"]), ("insufficient", "VERDICT_OUTDATED", "medium"))
             self.assertIn("no submission", got["cause_action"])
         self.assertNotEqual(f.row(plain)["cause"], "VERDICT_OUTDATED", "fetched before the inspection: no contradiction")
+
+    def trend(self, url, end_days_ago, impr=10):
+        self.f.db.execute("INSERT INTO page_trend(url, site, gi_now, g_end) VALUES(?,?,?,?)",
+                          (url, url.split("/")[2], impr, day(end_days_ago)))
+
+    def test_only_impressions_after_the_inspection_contradict_it(self):
+        """GR5: any impression in 90 days made an 'unknown'/'discovered' verdict outdated, even when every impression
+        predated the inspection, which kept the page off the request list and re-inspected it every day."""
+        f, s = self.f, "one.test"
+        DISCOVERED = "Discovered - currently not indexed"
+        before = f.page(s, coverage=DISCOVERED, inspected=1, gsc_impr=60, gsc_clicks=4)     # none in the last 14 days
+        self.trend(before, 59)                                                             # the last ones by 5 Oct
+        inside = f.page(s, coverage=UNKNOWN, inspected=5, gsc_impr=40, recent=10)          # 10 in the 14 days before
+        self.trend(inside, 1)
+        newer = f.page(s, coverage=UNKNOWN, inspected=1, gsc_impr=40, recent=10)           # inspected after the data end
+        self.trend(newer, 2)
+        f.run(s)
+        self.assertNotEqual(f.row(before)["cause"], "VERDICT_OUTDATED", "all its impressions predate the inspection")
+        self.assertNotIn("no submission", f.row(before)["cause_action"])
+        self.assertNotEqual(f.row(newer)["cause"], "VERDICT_OUTDATED", "the Search data ends before the inspection")
+        got = f.row(inside)
+        self.assertEqual(got["cause"], "VERDICT_OUTDATED", "impressions up to yesterday's data can be after it")
+        self.assertTrue(any(e["src"] == "google_search" and e["dir"] == "+" and f"up to {day(1)}" in e["fact"]
+                            for e in got["evidence"]), got["evidence"])
+
+    def test_a_reinspection_that_repeats_the_verdict_ends_the_contradiction(self):
+        """GR5: re-inspected because of its impressions, a page Google still calls unknown is judged on that verdict, no
+        longer held off the request list and re-read every day (gearuptofit /watch-match/ read 'unknown' 4 times)."""
+        f, s = self.f, "one.test"
+        DISCOVERED = "Discovered - currently not indexed"
+        again, changed = (f.page(s, coverage=UNKNOWN, inspected=5, gsc_impr=40, recent=10) for _ in range(2))
+        for u in (again, changed):
+            self.trend(u, 1)
+        f.history(again, (12, UNKNOWN), (5, UNKNOWN))
+        f.history(changed, (12, DISCOVERED), (5, UNKNOWN))
+        f.run(s)
+        self.assertNotEqual(f.row(again)["cause"], "VERDICT_OUTDATED")
+        self.assertEqual(f.row(changed)["cause"], "VERDICT_OUTDATED", "a different earlier verdict is no repeat")
 
     def test_age_newness_needs_positive_evidence(self):
         f = self.f
@@ -301,7 +360,41 @@ class Diagnose(unittest.TestCase):
         stale = [e for e in got["evidence"] if e["fact"].startswith("Stale")]
         self.assertEqual(len(stale), 1)
         self.assertEqual((stale[0]["src"], stale[0]["dir"]), ("audit", "-"))
-        self.assertEqual(got["fresh"]["audit"], 10.0)
+        self.assertEqual(stale[0]["fact"], f"Stale: over {diagnose.STALE['audit']} days old", "its limit, not its age")
+        self.assertEqual(got["fresh"]["audit"], (NOW - dt.timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                         "when the audit read it, not how old that is")
+
+    def test_freshness_is_when_each_source_was_read(self):
+        """GR2/PF2: triage.fresh holds the sources' own times (the dashboard computes the ages), never an age."""
+        f, s = self.f, "one.test"
+        u = f.page(s, coverage=CRAWLED, inspected=3, last_crawl=5, gsc_impr=4, bing_impr=2)
+        f.telemetry(s, days=4)
+        f.run(s)
+        stamp = lambda days: (NOW - dt.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")     # noqa: E731
+        self.assertEqual(f.row(u)["fresh"], {"audit": stamp(1), "inspection": stamp(3), "google_search": stamp(0.5),
+                                             "bing_search": stamp(0.5), "crawler": day(1), "bing_crawl": None})
+
+    def test_unchanged_data_gives_the_same_row_all_day(self):
+        """GR2/PF2: a diagnosis stored ages to 0.1 day, so the same data diagnosed 10 minutes or an hour later changed
+        16 to 22 of 22 diagnosis parts. Now only the UTC date can change it."""
+        f, s = self.f, "one.test"
+        noon = dt.datetime.combine(NOW.date(), dt.time(12, tzinfo=dt.timezone.utc))
+        stamp = lambda days: (noon - dt.timedelta(days=days)).isoformat()                       # noqa: E731
+        urls = [f.page(s, coverage=CRAWLED, inspected=3, last_crawl=5), f.page(s, noindex=1, checked=10),
+                f.page(s, coverage=UNKNOWN, published=5), f.page(s, coverage=INDEXED, verdict="PASS")]
+        limit = diagnose.STALE["audit"]
+        f.db.execute("UPDATE audits SET checked_at=? WHERE url=?", (stamp(1.25), urls[0]))
+        f.db.execute("UPDATE audits SET checked_at=? WHERE url=?", (stamp(limit - 0.02), urls[1]))   # over the limit at 12:29
+        rows = []
+        for later in (dt.timedelta(0), dt.timedelta(minutes=10), dt.timedelta(hours=1), dt.timedelta(hours=11, minutes=59)):
+            f.run(s, now=noon + later)
+            rows.append([tuple(f.db.execute("SELECT cls, cause, confidence, cause_action, evidence, fresh FROM triage "
+                                            "WHERE url=?", (u,)).fetchone()) for u in urls])
+        for later in rows[1:]:
+            self.assertEqual(later, rows[0])
+        self.assertEqual(rows[0][1][1:3], ("NOINDEX_IN_SITEMAP", "high"))
+        f.run(s, now=noon + dt.timedelta(hours=12))                          # the next UTC day
+        self.assertEqual(f.row(urls[1])["confidence"], "medium", f"the audit is now over {limit} days old")
 
     def test_without_telemetry_the_crawler_rules_are_skipped(self):
         f, s = self.f, "one.test"
@@ -312,7 +405,9 @@ class Diagnose(unittest.TestCase):
         got = f.row(u)
         self.assertEqual(got["cause"], "FAILURE_FIXED_NOT_RECRAWLED")
         self.assertIsNone(got["fresh"]["crawler"])
-        self.assertTrue(any(e["src"] == "crawler" and e["dir"] == "0" and "No crawler telemetry" in e["fact"] for e in got["evidence"]))
+        none = [e for e in got["evidence"] if e["src"] == "crawler"]
+        self.assertEqual([(e["dir"], e["at"]) for e in none], [("0", None)], "no data, so no date: never the run's time")
+        self.assertIn("No crawler telemetry", none[0]["fact"])
 
     def test_every_row_is_complete_and_the_run_needs_no_network(self):
         f, s = self.f, "one.test"
@@ -335,10 +430,41 @@ class Diagnose(unittest.TestCase):
             items = json.loads(r["evidence"])
             self.assertTrue(items)
             for e in items:
-                self.assertTrue(e["src"] in ("audit", "google_inspection", "google_history", "crawler", "google_search",
-                                             "bing_search", "bing_crawl", "content", "owner") and e["at"], e)
+                self.assertIn(e["src"], ("audit", "google_inspection", "google_history", "crawler", "google_search",
+                                         "bing_search", "bing_crawl", "content", "owner"))
+                self.assertTrue(e["at"] or e["fact"].startswith("No crawler telemetry"), e)    # dated unless no data
                 self.assertIn(e["dir"], ("+", "-", "0"))
             self.assertEqual(set(json.loads(r["fresh"])), {"audit", "inspection", "google_search", "bing_search", "crawler", "bing_crawl"})
+
+
+class CrawlReadOnce(unittest.TestCase):
+    """PF6: the sites' telemetry spans come from one query in one schema check, and publish.build uses the per-URL crawl
+    read diagnose made in the same run instead of reading it again."""
+
+    def test_one_schema_check_and_one_crawl_read_per_site_for_diagnose_and_publish(self):
+        from engine import publish
+        f = Fixture(self)
+        for s in ("one.test", "two.test", "none.test"):
+            urls = [f.page(s, coverage=INDEXED, verdict="PASS") for _ in range(3)]
+            if s != "none.test":
+                f.telemetry(s, days=3, hits=[(u, 2, 200) for u in urls[:2]])
+        f.db.commit()
+        results = triage.run(f.db, ["one.test", "two.test", "none.test"], with_manual=False)
+        with patch.object(crawl, "_migrate", side_effect=crawl._migrate) as migrate, \
+                patch.object(crawl, "pages", side_effect=crawl.pages) as pages:
+            diagnose.run(f.db, results, now=NOW)
+            self.assertEqual(migrate.call_count, 1, "one schema check (an executescript commit) per run, not per site")
+            reads = pages.call_count
+            _, tables, _ = publish.build(f.db, results, "2026-12-03T12:00:00+00:00")
+        self.assertEqual(reads, 2, "the sites with telemetry; none.test has nothing to read")
+        self.assertEqual(pages.call_count, 2, "publish reads none of them again")
+        idx = [publish.COLS.index(c) for c in publish.CRAWL_COLS]
+        for s in results:
+            fresh = crawl.pages(f.db, s)                       # what publish read on its own before
+            want = [[(fresh.get(r[0]) or {}).get(publish.CRAWL_COLS[publish.COLS[i]]) or "" for i in idx]
+                    for r in tables[s]["rows"]]
+            self.assertEqual([[r[i] for i in idx] for r in tables[s]["rows"]], want, s)
+        self.assertEqual(sum(1 for r in tables["one.test"]["rows"] if r[idx[2]] == 1), 2, "the crawl cells are filled")
 
 
 class DecidePure(unittest.TestCase):

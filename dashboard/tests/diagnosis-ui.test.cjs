@@ -24,7 +24,9 @@ const PART = { site: "one.example", generated_at: "2026-12-03T10:00:00Z", schema
                 ["google_inspection", "2026-11-20T09:00:00", "+", "Google: Excluded by 'noindex' tag; last crawl 2026-11-18"],
                 ["crawler", "2026-12-02", "0", "No verified Googlebot request in the 35 days read, up to 2026-12-02"],
                 ["bing_search", "2026-12-02T06:00:00", "-", "3 clicks, 40 impressions on Bing"]],
-            f: { audit: 2.1, inspection: 13.2, google_search: null, bing_search: 1.2, crawler: 1.4, bing_crawl: null } } } };
+            f: { audit: "2026-12-01T08:00:00Z", inspection: "2026-11-20T09:00:00Z", google_search: null,
+                 bing_search: "2026-12-02T06:00:00Z", crawler: "2026-12-02", bing_crawl: null } } } };
+const NOW = Date.parse("2026-12-03T10:00:00Z");
 const row = (extra = {}) => ({ url: URL1, site: "one.example", cls: "intentional", cause: "STANDING_NOINDEX", confidence: "low",
   cause_action: "Confirm it should stay out: it still earns 3 clicks.", meta: { site: "one.example", table_at: "2026-12-03T10:00:00Z" }, ...extra });
 function stub(part) {
@@ -101,14 +103,31 @@ test("text from the part is text: a <script> in a fact is never markup", async (
 test("the freshness row names the oldest cited source and its age, flagged when the engine found it out of date", async () => {
   const { D } = load();
   const { e, f } = PART.rows[URL1];
-  assert.deepEqual([D.freshness(h, { ...f, bing_crawl: 40 }, e)].map((n) => [n.attrs.class, n.attrs.text]),
+  assert.deepEqual([D.freshness(h, { ...f, bing_crawl: "2026-10-01T00:00:00Z" }, e, NOW)].map((n) => [n.attrs.class, n.attrs.text]),
     [["small muted", "Oldest evidence: Google inspection, 13 days old."]], "a source the evidence does not cite is not named");
-  const old = D.freshness(h, { audit: 21.6, inspection: 3, crawler: null },
-    [["audit", "2026-11-12", "+", "Live page: HTTP 200"], ["google_inspection", "2026-12-01", "+", "Google: indexed"],
-     ["audit", "2026-11-12", "-", "Stale: this evidence is 22 days old"]]);
+  const old = D.freshness(h, { audit: "2026-11-11T20:00:00Z", inspection: "2026-11-30T10:00:00Z", crawler: null },
+    [["audit", "2026-11-11", "+", "Live page: HTTP 200"], ["google_inspection", "2026-12-01", "+", "Google: indexed"],
+     ["audit", "2026-11-11", "-", "Stale: over 8 days old"]], NOW);
   assert.equal(old.attrs.class, "small warn");
   assert.equal(old.attrs.text, "Oldest evidence: Our check, 22 days old. The main evidence is out of date, so this is less certain until it is read again.");
   assert.equal(D.freshness(h, { audit: null }, []).attrs.text, "Evidence dates were not recorded.");
+});
+
+test("ages are computed here from when each source was read, so an unchanged upload never needs sending again", () => {
+  const { D } = load();
+  const f = { audit: "2026-12-01T08:00:00Z", crawler: "2026-12-02", inspection: "2026-11-20T09:00:00" };
+  const e = [["audit", "x", "+", ""], ["crawler", "x", "0", ""], ["google_inspection", "x", "+", ""]];
+  assert.equal(D.freshness(h, f, e, NOW).attrs.text, "Oldest evidence: Google inspection, 13 days old.");
+  assert.equal(D.freshness(h, f, e, NOW + 5 * 86400000).attrs.text, "Oldest evidence: Google inspection, 18 days old.",
+    "the same upload read five days later is five days older");
+  assert.equal(D.ageDays("2026-12-02", NOW), 1 + 10 / 24, "a bare day is that day's start, UTC");
+  assert.equal(D.ageDays("2026-12-03T09:00:00", NOW), 1 / 24, "a time without a zone is UTC, as the engine stores it");
+  assert.equal(D.ageDays("2026-12-03T09:00:00+00:00", NOW), 1 / 24);
+  assert.equal(D.ageDays("2026-12-03T10:30:00Z", NOW), 0, "a clock a little ahead is now, not the future");
+  assert.equal(D.ageDays("2026-12-05T10:00:00Z", NOW), null);
+  assert.equal(D.ageDays(4.5, NOW), 4.5, "an older upload's age in days still reads");
+  for (const bad of [null, undefined, "", "soon", -1, NaN, {}]) assert.equal(D.ageDays(bad, NOW), null, String(bad));
+  assert.equal(D.freshness(h, { audit: "nonsense" }, [["audit", "x", "+", ""]], NOW).attrs.text, "Evidence dates were not recorded.");
 });
 
 test("'Reported indexed' only for the two indexed causes; indexed pages fetch no evidence", async () => {

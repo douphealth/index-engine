@@ -296,13 +296,15 @@ def _path(url):
     return p
 
 
-def pages(db, site):
+def pages(db, site, last=None):
     """{url: {"g_last", "g_7d", "g_30d", "b_last", "b_30d", "g_errors_7d", "g_ok_last", "g_bad"}} for the site's known
     URLs that a crawler fetched in the kept days. A URL is matched by its path, with and without the trailing slash.
     g_ok_last: the last day verified Googlebot got an answer under 400; g_bad: {day: status} for the days it got 400 or
-    more (429, a slow-down request, is not the page's fault and is left out; the highest status of a day is kept)."""
-    _migrate(db)
-    last = db.execute("SELECT MAX(day) FROM crawl_days WHERE site=?", (site,)).fetchone()[0]
+    more (429, a slow-down request, is not the page's fault and is left out; the highest status of a day is kept).
+    last: the site's last day read when the caller already has it (telemetry_spans): no schema check, no extra query."""
+    if last is None:
+        _migrate(db)
+        last = db.execute("SELECT MAX(day) FROM crawl_days WHERE site=?", (site,)).fetchone()[0]
     if not last:
         return {}
     week = (dt.date.fromisoformat(last) - dt.timedelta(days=6)).isoformat()
@@ -338,6 +340,13 @@ def telemetry_span(db, site):
     _migrate(db)
     last, n = db.execute("SELECT MAX(day), COUNT(*) FROM crawl_days WHERE site=?", (site,)).fetchone()
     return last, n or 0
+
+
+def telemetry_spans(db):
+    """{site: (last day read, days read)} for every site with crawler telemetry, in one query (a site without any is
+    left out: telemetry_span's (None, 0))."""
+    _migrate(db)
+    return {site: (last, n) for site, last, n in db.execute("SELECT site, MAX(day), COUNT(*) FROM crawl_days GROUP BY site")}
 
 
 MISSING_KINDS = (("plugin or theme file", lambda p: p.startswith("/wp-content/plugins/") or p.startswith("/wp-content/themes/")),

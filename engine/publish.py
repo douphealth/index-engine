@@ -152,7 +152,9 @@ def build(db, results, generated_at, submitted=None, disabled=(), intel=None):
                              FROM triage t JOIN urls u ON u.url=t.url LEFT JOIN audits a ON a.url=t.url
                              LEFT JOIN gsc g ON g.url=t.url LEFT JOIN perf p ON p.url=t.url
                              WHERE t.site=? ORDER BY t.value DESC""", (site,)).fetchall()
-        fetched_by = crawl.pages(db, site)
+        fetched_by = res.get("crawl_pages")                 # diagnose's read in this analysis (crawl.pull runs before it)
+        if not isinstance(fetched_by, dict):
+            fetched_by = crawl.pages(db, site)
         crawl_sum = crawl.site_summary(db, site, known=fetched_by)
         mix, evidence = diagnosis(db, site)
         sites.append({
@@ -239,7 +241,8 @@ def build(db, results, generated_at, submitted=None, disabled=(), intel=None):
 def diagnosis(db, site):
     """(diagnosis_mix, evidence) for one site from triage's v3 columns. diagnosis_mix is {classes, causes (the
     CAUSES_TOP most common), low_confidence} or None before diagnose has run; evidence is {url: {e: [[src, at, dir,
-    fact], ...], f: {source: age in days}}} for the pages not confirmed indexed, with each 'at' as stored."""
+    fact], ...], f: {source: when it was last read, ISO or None}}} for the pages not confirmed indexed, with each 'at'
+    and each time as stored: nothing in it depends on when it is built, so an unchanged part is not uploaded again."""
     classes, causes, low, evidence = Counter(), Counter(), 0, {}
     for r in db.execute("SELECT url, cls, cause, confidence, evidence, fresh FROM triage WHERE site=? AND cls IS NOT NULL",
                         (site,)):
@@ -367,7 +370,14 @@ class Upload:
             at = stored_at(key) if callable(stored_at) else None
             return at if isinstance(at, str) else None
         stored = answer.get("generated_at") if isinstance(answer, dict) and answer.get("skipped") else None
-        for name, body in parts(table).items() if self.parts_ok else ():
+        bodies = parts(table)
+        if "diagnosis" not in bodies and self._holds(f"{key}:diagnosis"):
+            # The site had a diagnosis part and has none now (every page confirmed indexed, or no diagnosis this run):
+            # an empty one, so the evidence of an older upload never shows under today's table. Sent like any part,
+            # so it is skipped while unchanged.
+            bodies["diagnosis"] = {"site": table["site"], "generated_at": table["generated_at"],
+                                   "schema_version": table["schema_version"], "part": "diagnosis", "rows": {}}
+        for name, body in bodies.items() if self.parts_ok else ():
             if name in self.refused:
                 continue
             _, answer = self.put(f"{key}:{name}", body, optional=True)
@@ -379,6 +389,11 @@ class Upload:
                 log("[dashboard] the dashboard does not accept site parts yet; the full site tables were uploaded")
                 break
         return stored or table["generated_at"]
+
+    def _holds(self, key):
+        """True when this engine sent the key to this dashboard before (dash.stored_at knows it)."""
+        stored_at = getattr(self.dash, "stored_at", None)
+        return callable(stored_at) and stored_at(key) is not None
 
     def run_log(self, run_id, text):
         """This run's own log (dash.put_log), under log:<run_id>."""

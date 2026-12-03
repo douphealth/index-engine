@@ -107,8 +107,8 @@ class V3PayloadTests(unittest.TestCase):
             url = f"https://{self.SITE}/{path}/"
             evidence = json.dumps([{"src": "audit", "at": "2026-11-20T08:00:00+00:00", "fact": "noindex in the page", "dir": "-"},
                                    {"src": "google_inspection", "at": None, "fact": "not inspected", "dir": "0"}])
-            fresh = json.dumps({"audit": 13, "inspection": None, "google_search": 2, "bing_search": None, "crawler": 1,
-                                "bing_crawl": None})
+            fresh = json.dumps({"audit": "2026-11-20T08:00:00Z", "inspection": None, "google_search": "2026-12-01T08:34:12Z",
+                                "bing_search": None, "crawler": "2026-12-01", "bing_crawl": None})
             self.db.execute("INSERT INTO urls(url,site,kind,in_sitemap) VALUES(?,?,?,?)", (url, self.SITE, "post", 1))
             self.db.execute("INSERT INTO triage(url,site,bucket,value,cls,cause,confidence,cause_action,evidence,fresh) "
                             "VALUES(?,?,?,?,?,?,?,?,?,?)", (url, self.SITE, bucket, 10 - i, cls, cause, conf,
@@ -150,7 +150,9 @@ class V3PayloadTests(unittest.TestCase):
         row = part["rows"][f"https://{self.SITE}/two/"]
         self.assertEqual(row["e"], [["audit", "2026-11-20T08:00:00+00:00", "-", "noindex in the page"],
                                     ["google_inspection", None, "0", "not inspected"]])
-        self.assertEqual(row["f"]["audit"], 13)
+        self.assertEqual(row["f"], {"audit": "2026-11-20T08:00:00Z", "inspection": None, "google_search": "2026-12-01T08:34:12Z",
+                                    "bing_search": None, "crawler": "2026-12-01", "bing_crawl": None},
+                         "when each source was read, as diagnose stored it: the page computes the ages")
         self.assertNotIn("2026-12-03", json.dumps(part["rows"]))       # never the upload time
 
     def test_the_full_site_table_never_carries_the_evidence(self):

@@ -232,6 +232,19 @@ class SiteAnalysis(unittest.TestCase):
         self.assertFalse(re.search(r"\d", json.dumps(a["observed"])))
         self.assertEqual(a["summary"]["observed"], a["observed"])
 
+    def test_the_estimate_of_unchanged_pages_does_not_change_with_the_clock(self):
+        """GR2/PR3: a run-time stamp in the result made every site's aeo part and table differ on every run, so the
+        dashboard's unchanged-upload skip never fired. The part is dated by its table's generated_at."""
+        from engine import dashboard
+        add_page(self.db, "/a/", feats(), impr=150)
+        add_page(self.db, "/b/", self.weak(), impr=150)
+        got = []
+        for clock in ("2026-12-03T10:00:00+00:00", "2026-12-03T11:00:00+00:00"):
+            with patch("engine.aeo.now_iso", return_value=clock):
+                got.append(aeo.analyze(self.db, SITE))
+        self.assertNotIn("at", got[0])
+        self.assertEqual(dashboard.content_hash(got[0]), dashboard.content_hash(got[1]))
+
     def test_summary_shape_and_flags(self):
         add_page(self.db, "/a/", feats(schema={"date_future": True}, stats={"sentences": 5, "attributed": 0}))
         add_page(self.db, "/b/", feats(schema={"foreign_site": True, "team_author": True}),
