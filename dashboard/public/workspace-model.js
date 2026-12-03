@@ -46,15 +46,25 @@
   const BROKEN = ["SERVER_ERROR", "FETCH_FAILED", "BROKEN"];
   const BLOCKED = [...BROKEN, "ROBOTS_BLOCKED", "NOINDEX", "REDIRECTS", "CANONICAL_ELSEWHERE", "NOT_HTML"];
   const listed = v => v === 1 || v === true || v === "1" || v === "true";
-  function focusOf(bucket, flags, inSitemap) {
+  function focusOf(bucket, flags, inSitemap, cause) {
     const out = [];
     if (BROKEN.includes(bucket)) out.push("broken");
     if (BLOCKED.includes(bucket) && listed(inSitemap)) out.push("conflicts");
     if (!BLOCKED.includes(bucket) && (bucket === "GOOGLE_PICKED_OTHER" || flags.includes("TRUST_RISK") || flags.includes("NEAR_DUPLICATE"))) out.push("decisions");
+    if (cause === "VERDICT_OUTDATED") out.push("contradictions");      // Google's verdict is older than what we see now: re-inspect
     return out;
   }
+  // The diagnosis (engine/diagnose.py, columns cls, cause, confidence, cause_action; absent from older tables): an
+  // exclusion the engine is confident was intentional, or a page with evidence it is indexed, is not work.
+  const QUALITY = ["TRUST_RISK", "NEAR_DUPLICATE", "HEAVY_PAGE", "NOT_IN_SITEMAP", "TEMPLATE_ARTIFACT"];
+  function review(row, flags) {
+    const quiet = row.cls === "indexed_ok" || (row.cls === "intentional" && row.confidence !== "low");
+    return (row.bucket !== "INDEXED" && !quiet) || flags.some(f => QUALITY.includes(f));
+  }
+  const NONE = "none: intentional";
+  const nextText = v => String(v) === NONE ? "No action: intentional" : String(v);
   function counts(items) {
-    const out = { broken: 0, conflicts: 0, decisions: 0, review: 0 };
+    const out = { broken: 0, conflicts: 0, decisions: 0, contradictions: 0, review: 0 };
     for (const r of list(items)) {
       for (const k of r.focus || []) out[k]++;
       if (r.review) out.review++;
@@ -104,12 +114,12 @@
         const snapshotAge = age(table.generated_at, now);
         const followup = verification(row, owner, now);
         items.push({ ...row, url, site: meta.site, title: String(row.title || row.url), flags, owner, meta,
-          tier, group, label, next: String(row.action || next), ignored: Object.hasOwn(owner, "ignored") ? owner.ignored === 1 || owner.ignored === true : flags.includes("IGNORED"),
-          paused: disabled.has(meta.site), auditAge, snapshotAge, followup, focus: focusOf(row.bucket, flags, row.in_sitemap),
+          tier, group, label, next: nextText(row.cause_action || row.action || next), ignored: Object.hasOwn(owner, "ignored") ? owner.ignored === 1 || owner.ignored === true : flags.includes("IGNORED"),
+          paused: disabled.has(meta.site), auditAge, snapshotAge, followup, focus: focusOf(row.bucket, flags, row.in_sitemap, row.cause),
           stale: snapshotAge === null || snapshotAge > 1.5 || auditAge === null || auditAge > 7,
           clicks: (num(row.gsc_clicks) || 0) + (num(row.bing_clicks) || 0),
           clicksKnown: num(row.gsc_clicks) !== null || num(row.bing_clicks) !== null,
-          review: row.bucket !== "INDEXED" || flags.some(f => ["TRUST_RISK", "NEAR_DUPLICATE", "HEAVY_PAGE", "NOT_IN_SITEMAP", "TEMPLATE_ARTIFACT"].includes(f)),
+          review: review(row, flags),
         });
       }
       coverage.push({ site: meta.site, loaded: true, count, invalid, paused: disabled.has(meta.site), generatedAt: table.generated_at });
@@ -132,7 +142,7 @@
       if (/^[\s]*[=+@-]/.test(s) || /^[\t\r\n]/.test(s)) s = "'" + s;
       return '"' + s.replace(/"/g, '""') + '"';
     };
-    const fields = ["site", "url", "title", "bucket", "label", "checked_at", "inspected_at", "google_verdict", "reason", "next"];
+    const fields = ["site", "url", "title", "bucket", "label", "cls", "cause", "confidence", "checked_at", "inspected_at", "google_verdict", "reason", "next"];
     return [fields, ...rows.map(r => fields.map(k => r[k]))].map(row => row.map(cell).join(",")).join("\r\n");
   }
   root.IndexWorkspace = Object.freeze({ build, select, counts, verification, pageURL, age, num, setting, csv, TYPES });
