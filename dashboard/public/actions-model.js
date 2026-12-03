@@ -12,7 +12,7 @@
   "use strict";
   const DAY = 86400000;
   const BULK_LIMIT = 50;              // more prunes than this at once are approved one site at a time (TodayModel.BULK_LIMIT)
-  const VERIFY_DAYS = 14;             // a change with no later Google inspection after this long is overdue (REQUEUE_DAYS)
+  const VERIFY_DAYS = 14;             // a change Google has not re-crawled after this long is overdue (REQUEUE_DAYS)
   const array = (v) => (Array.isArray(v) ? v : []);
   const num = (n) => (Number.isFinite(Number(n)) ? Math.max(0, Number(n)) : 0);
   const isNum = (n) => n !== null && n !== undefined && n !== "" && typeof n !== "boolean" && Number.isFinite(Number(n));
@@ -171,14 +171,21 @@
     return hit ? { value: Number(hit.money), low: isNum(hit.money_lo) ? Number(hit.money_lo) : null, high: isNum(hit.money_hi) ? Number(hit.money_hi) : null,
       currency: hit.currency, basis: "your own revenue per click; success odds not measured" } : null;
   }
+  // value-ui.js's rule, so an amount reads the same everywhere: cents below 10 and whenever an end is under 0.50, and
+  // an amount under one cent gets the digits it needs. Returns [min, max] fraction digits for all the values given.
+  function moneyDigits(...vals) {
+    const ns = vals.map(Number).filter(Number.isFinite).map(Math.abs);
+    const top = Math.max(0, ...ns), least = Math.min(Infinity, ...ns.filter((n) => n > 0));
+    const d = least < 0.005 ? Math.min(6, Math.ceil(-Math.log10(least)) + 1) : top < 10 || least < 0.5 ? 2 : 0;
+    return [Math.min(d, 2), d];
+  }
   function moneyText(m) {
     if (!m) return "Revenue unknown";
     const both = isNum(m.low) && isNum(m.high);
-    // Cents below 10 (for a range, when its top is below 10, so both ends read alike), as value-ui.js money() shows
-    // them: a known 0.30 is never "€0".
-    const d = Math.abs(Number(both ? m.high : m.value)) < 10 ? 2 : 0;
+    // Both ends of a range share one format, so a known 0.30 is never "€0".
+    const [lo, d] = both ? moneyDigits(m.low, m.high) : moneyDigits(m.value);
     let f;
-    try { f = new Intl.NumberFormat("en-US", { style: "currency", currency: m.currency, minimumFractionDigits: d, maximumFractionDigits: d }); }
+    try { f = new Intl.NumberFormat("en-US", { style: "currency", currency: m.currency, minimumFractionDigits: lo, maximumFractionDigits: d }); }
     catch { f = { format: (x) => `${m.currency} ${d ? Number(x).toFixed(d) : fmt(Math.round(x))}` }; }
     const range = both ? `${f.format(m.low)}-${f.format(m.high)}` : f.format(m.value);
     return `About ${range} / 4 wks · ${m.basis}`;
@@ -225,7 +232,7 @@
   }
   const GOOGLE_LABEL = { indexed: "Indexed in a later inspection; causation unproven", not_indexed: "Not indexed in a later inspection",
     out: "Out of Google in a later inspection; causation unproven", still_indexed: "Still in Google at a later inspection",
-    awaiting: "Awaiting a later Google inspection", overdue: `No Google inspection in the ${VERIFY_DAYS} days since` };
+    awaiting: "Awaiting a later Google inspection", overdue: `Google has not re-crawled it in the ${VERIFY_DAYS} days since` };
   /** A prune that a later inspection finds neither indexed nor in the state it aims at (crawled, discovered, unknown, or
       no state at all): out of the index or not known, but not yet shown as the noindex or redirect. Never "still in Google". */
   const notShownLabel = (row, google) => `${google ? "Not indexed in a later inspection" : "Inspected again"}; Google has not shown the ${
@@ -265,7 +272,7 @@
     const pending = prune ? c((x) => x.google === "not_shown") : 0;
     if (pending) parts.push(`${fmt(pending)} where Google has not shown the rule yet`);
     if (c((x) => x.google === "awaiting")) parts.push(`${fmt(c((x) => x.google === "awaiting"))} awaiting a later Google inspection`);
-    if (c((x) => x.google === "overdue")) parts.push(`${fmt(c((x) => x.google === "overdue"))} with no inspection in ${VERIFY_DAYS} days`);
+    if (c((x) => x.google === "overdue")) parts.push(`${fmt(c((x) => x.google === "overdue"))} not re-crawled by Google in ${VERIFY_DAYS} days`);
     const ats = v.map((x) => x.at).filter(Boolean).sort();
     return { n, live: c((x) => x.live === true), notLive: c((x) => x.live === false), google: ok, at: ats[ats.length - 1] || null,
       label: parts.join(" · ") || "Not checked yet", rows: v };

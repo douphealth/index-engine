@@ -76,8 +76,10 @@
     if (!x || x.money === null || x.money === undefined || !Number.isFinite(Number(x.money)) || !/^[A-Z]{3}$/.test(x.currency || "")) return "";
     const lo = Number.isFinite(Number(x.money_lo)) && x.money_lo !== null ? Number(x.money_lo) : Number(x.money);
     const hi = Number.isFinite(Number(x.money_hi)) && x.money_hi !== null ? Number(x.money_hi) : Number(x.money);
-    // Cents below 10 (judged on the top of the range, so both ends read alike), as value-ui.js shows money.
-    const m = Math.abs(hi) < 10 ? (n) => Number(n).toFixed(2) : fmtN;
+    // value-ui.js's rule (cents below 10 or when an end is under 0.50; more digits under one cent), both ends alike.
+    const ns = [lo, hi].map(Math.abs), top = Math.max(...ns), least = Math.min(Infinity, ...ns.filter((n) => n > 0));
+    const d = least < 0.005 ? Math.min(6, Math.ceil(-Math.log10(least)) + 1) : top < 10 || least < 0.5 ? 2 : 0;
+    const m = (n) => Number(n).toLocaleString("en-US", { minimumFractionDigits: Math.min(d, 2), maximumFractionDigits: d });
     return lo === hi ? ` (about ${x.currency} ${m(lo)})` : ` (about ${x.currency} ${m(lo)}-${m(hi)})`;
   };
   const fmt = (n) => Number(n || 0).toLocaleString("en-US");

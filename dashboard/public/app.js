@@ -323,7 +323,8 @@ async function loadSite(site, part) {
   inflight[key] = (async () => {
     const r = await api.raw(path, { etag: have ? meta.etag : null });
     if (r.status === 304) { S.siteMeta[key] = { ...meta, checkedFor: want }; return have; }
-    // No diagnosis part means no page of the site needs one (it is uploaded only when it has rows): not a sign that parts are missing.
+    // No diagnosis part means the engine has not uploaded one for this site yet (it uploads an empty part once a site
+    // has none to show): not a sign that parts are missing.
     if (r.status === 404 && part === "diagnosis") { S.sites[key] = null; S.siteMeta[key] = { checkedFor: want }; return null; }
     if (r.status === 404 && part) { S.noParts[site] = want; return null; }
     if (r.status === 404) { S.sites[key] = null; S.siteMeta[key] = { checkedFor: want }; return null; }

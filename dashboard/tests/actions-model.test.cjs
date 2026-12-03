@@ -118,6 +118,8 @@ test("GR7: moneyText shows the cents below 10, so a known small amount never rea
   assert.equal(m(12.4, null, null), "About €12 / 4 wks · b");
   assert.equal(m(9, 3.2, 14.6), "About €3-€15 / 4 wks · b", "a range whose top is 10 or more: whole amounts at both ends");
   assert.match(m(0.3, null, null, "ZZZ"), /^About ZZZ\s0\.30 \/ 4 wks · b$/, "a currency without a symbol keeps its cents too");
+  assert.equal(m(5, 0.3, 15), "About €0.30-€15.00 / 4 wks · b", "a low end under 0.50 keeps its cents, as value-ui shows it");
+  assert.equal(m(0.004, null, null), "About €0.004 / 4 wks · b", "an amount under one cent is never €0.00");
 });
 
 test("lifecycle and verification: a PASS before the change stays applied, after it is verified; undone is reverted", () => {

@@ -451,6 +451,9 @@ test("GR7: a small known amount shows its cents, never 'about EUR 0-0'", () => {
   assert.match(why({ money: 0.3, money_lo: 0.1, money_hi: 0.45 }), /\(about EUR 0\.10-0\.45\)\.$/);
   assert.match(why({ money: 4.5, money_lo: null, money_hi: null }), /\(about EUR 4\.50\)\.$/);
   assert.match(why({ money: 9, money_lo: 3.2, money_hi: 14.6 }), /\(about EUR 3-15\)\.$/, "from a top of 10 up, whole amounts as before");
+  assert.match(why({ money: 5, money_lo: 0.3, money_hi: 15 }), /\(about EUR 0\.30-15\.00\)\.$/, "a low end under 0.50 keeps its cents");
+  assert.match(why({ money: 0.004, money_lo: null, money_hi: null }), /\(about EUR 0\.004\)\.$/, "under one cent is never 0.00");
+  assert.match(why({ money: 1500, money_lo: 1200, money_hi: 2400 }), /\(about EUR 1,200-2,400\)\.$/, "thousands keep their separators");
 });
 
 test("D5: effort_min is read when the engine sends it; with the same minutes the order is unchanged", () => {
