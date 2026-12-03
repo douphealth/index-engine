@@ -355,6 +355,30 @@ def passing_outage(rows, buckets):
     return {"day": day, "n": n, "codes": dict(codes.most_common(3)), "later": len(later)}
 
 
+KNOWN_BUCKETS = ("INDEXED", "CRAWLED_NOT_INDEXED", "DISCOVERED_NOT_INDEXED", "UNKNOWN_TO_GOOGLE", "GOOGLE_STALE",
+                 "GOOGLE_PICKED_OTHER")
+
+
+def fresh_sitemap_read(meta):
+    """The site's sitemap Search Console read most recently, when that was within 30 days; else None."""
+    reads = [sm for sm in meta.get("gsc_sitemaps") or [] if sm.get("lastDownloaded")]
+    fresh = min(reads, key=lambda sm: days_since(sm["lastDownloaded"]) or 0) if reads else None
+    return fresh if fresh and (days_since(fresh["lastDownloaded"]) or 99) <= 30 else None
+
+
+def site_judgment(counts, meta):
+    """True when Google's verdicts read as a judgment about the whole site, not a discovery problem: with at least 20
+    pages Google has a verdict on, it indexes under half, and it passed over 30% or more (crawled or discovered, not
+    indexed), or has not even queued 30% or more although it read a sitemap in the last 30 days."""
+    known = sum(counts.get(b, 0) for b in KNOWN_BUCKETS)
+    if known < 20:
+        return False
+    idx = counts.get("INDEXED", 0) / known
+    quality = (counts.get("CRAWLED_NOT_INDEXED", 0) + counts.get("DISCOVERED_NOT_INDEXED", 0)) / known
+    unknown = counts.get("UNKNOWN_TO_GOOGLE", 0) / known
+    return idx < 0.5 and (quality >= 0.3 or (unknown >= 0.3 and bool(fresh_sitemap_read(meta))))
+
+
 def site_diagnosis(counts, meta, missing=0, conflicts=0, excluded=None, blocked_earners=(0, 0), near_dup=(0, 0), thin=0,
                    trust=0, heavy=0, outage=None):
     """Plain-English verdict for the whole site. outage: passing_outage() for the site, or None."""
@@ -403,10 +427,8 @@ def site_diagnosis(counts, meta, missing=0, conflicts=0, excluded=None, blocked_
         idx = counts.get("INDEXED", 0) / known
         quality = (counts.get("CRAWLED_NOT_INDEXED", 0) + counts.get("DISCOVERED_NOT_INDEXED", 0)) / known
         unknown = counts.get("UNKNOWN_TO_GOOGLE", 0) / known
-        reads = [sm for sm in meta.get("gsc_sitemaps") or [] if sm.get("lastDownloaded")]
-        fresh = min(reads, key=lambda sm: days_since(sm["lastDownloaded"]) or 0) if reads else None
-        fresh = fresh if fresh and (days_since(fresh["lastDownloaded"]) or 99) <= 30 else None
-        if idx < 0.5 and (quality >= 0.3 or (unknown >= 0.3 and fresh)):
+        fresh = fresh_sitemap_read(meta)
+        if site_judgment(counts, meta):
             seen = (f" and has not even queued {unknown:.0%}, although it read {fresh['path'].rsplit('/', 1)[-1]} on "
                     f"{fresh['lastDownloaded'][:10]}" if unknown >= 0.2 and fresh else "")
             msgs.append(("site", f"Google indexes {idx:.0%} of the checked pages. It looked at, then passed over, {quality:.0%}{seen}. "
@@ -452,7 +474,7 @@ def run(db, sites, with_manual=True):
         dup_title = {u: next(x for x in us if x != u) for us in title_groups.values() if len(us) > 1 for u in us}
 
         owner = {o["url"]: o for o in db.execute("SELECT url, ignored, requested_at FROM owner_state")}
-        buckets, counts = {}, Counter()
+        buckets, counts, actions = {}, Counter(), {}
         db.execute("DELETE FROM triage WHERE site=?", (site,))
         for r in rows:
             bucket, flags, reason, action = classify(r, inl, coverage, dups.get(r["url"]), dup_title.get(r["url"]), site)
@@ -474,6 +496,7 @@ def run(db, sites, with_manual=True):
             if "IGNORED" in flags:
                 action = "Ignored by the owner (dashboard): never submitted, kept off the work lists. " + action
             buckets[r["url"]] = (bucket, flags)
+            actions[r["url"]] = action
             counts[bucket] += 1
             db.execute("INSERT INTO triage(url, site, bucket, flags, reason, action, value, google, bing) VALUES(?,?,?,?,?,?,?,?,?)",
                        (r["url"], site, bucket, ",".join(flags), reason, action, value_score(r),
@@ -498,7 +521,8 @@ def run(db, sites, with_manual=True):
         db.execute("INSERT INTO snapshots VALUES(?,?,?)", (now, site, json.dumps(snap)))
         db.commit()
         results[site] = {"counts": counts, "diagnosis": diag, "plan": plan, "manual": manual, "dups": dups,
-                         "snapshot": snap, "meta": meta, "rows": rows, "buckets": buckets, "owner": owner}
+                         "snapshot": snap, "meta": meta, "rows": rows, "buckets": buckets, "owner": owner,
+                         "actions": actions}          # {url: the action stored in triage.action} (engine/diagnose.py)
     return results
 
 

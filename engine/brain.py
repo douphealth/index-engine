@@ -66,7 +66,14 @@ def analyze(db, sites):
                 res["buckets"][url] = (bucket, list(flags) + ["TEMPLATE_ARTIFACT"])
                 db.execute("UPDATE triage SET flags = CASE WHEN flags = '' THEN 'TEMPLATE_ARTIFACT' ELSE flags || ',TEMPLATE_ARTIFACT' END "
                            "WHERE url=?", (url,))
-    # hook:diagnose
+    try:
+        from . import diagnose
+        diag = diagnose.run(db, results)
+        for _s, _msgs in diagnose.site_rollup(db, results, diag).items():
+            results[_s]['diagnosis'].extend(_msgs)
+            results[_s].setdefault('decisions', []).extend(diagnose.decisions(_s, diag.get(_s)))
+    except Exception as e:
+        log(f'[diagnose] failed: {str(e)[:160]}')
     pruned, demoted = prune_targets(db, results), demoted_sites(results)
     # hook:learning
     meta, actions, gains, potential = model.score(db, request_rate=impact.request_rate(db), skip_urls=pruned,
