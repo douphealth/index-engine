@@ -77,7 +77,15 @@ const ActionsUI = (() => {
           if (!el) { el = renderItem(items[i], i); el.setAttribute("data-vi", String(i)); live.set(i, el); }
           kids.push(el);
         }
-        body.replaceChildren(...kids);
+        // Only what enters or leaves the window is inserted or removed. An item that stays is never taken out of the
+        // page, so it keeps keyboard focus, and maybeRender's "not while typing" guard still sees the note being typed.
+        const keep = new Set(kids);
+        for (const n of [...body.childNodes]) if (!keep.has(n)) body.removeChild(n);
+        let ref = null;
+        for (let k = kids.length - 1; k >= 0; k--) {      // from the end: each new item goes before the one after it
+          if (kids[k].parentNode !== body) body.insertBefore(kids[k], ref);
+          ref = kids[k];
+        }
       }
       if (measure()) o = offsets();
       pads(o);

@@ -1116,6 +1116,39 @@ test("the windowed list: a long list keeps only the cards near the screen", asyn
   list.detach();
 });
 
+test("WD1: when the window moves, the cards that stay are never taken out of the page, so a focused one keeps focus", async () => {
+  await reload();
+  const h_ = vm.runInThisContext("h"), UI = vm.runInThisContext("ActionsUI");
+  const frame = () => new Promise((r) => realTimeout(r, 40));
+  const box = h_("div", {});
+  let scrollY = 0, onScroll = null;
+  box.getBoundingClientRect = () => ({ top: -scrollY, height: 0 });
+  const add = globalThis.addEventListener;
+  globalThis.addEventListener = (type, fn) => { if (type === "scroll") onScroll = fn; };
+  let list;
+  try { list = UI.vlist(box, Array.from({ length: 300 }, (_, i) => i), (i) => h_("article", {}, h_("button", { type: "button" }, `card ${i}`)), { estimate: 168, overscan: 6 }); }
+  finally { globalThis.addEventListener = add; }
+  await frame();
+  const body = box.childNodes[1];
+  const before = list.range;
+  const target = body.childNodes.find((n) => n.getAttribute("data-vi") === "6");
+  // The browser blurs a focused element the moment it is taken out of the page: count every time that happens to it.
+  let parent = target.parentNode, detached = 0;
+  Object.defineProperty(target, "parentNode", { configurable: true, get: () => parent, set: (v) => { if (v === null) detached++; parent = v; } });
+  scrollY = 10 * 178;                             // ten cards down: some leave at the top, others enter at the bottom
+  onScroll(); await frame();
+  const after = list.range;
+  assert.ok(after[0] > before[0] && after[1] > before[1] && after[0] <= 6, `the window moved and still holds card 6: ${before} -> ${after}`);
+  assert.equal(detached, 0, "card 6 stayed in the page the whole time");
+  assert.deepEqual(body.childNodes.map((n) => Number(n.getAttribute("data-vi"))), Array.from({ length: after[1] - after[0] }, (_, k) => after[0] + k),
+    "every card of the window, in order, once");
+  scrollY = 0; onScroll(); await frame();          // and back up
+  assert.deepEqual(list.range, before);
+  assert.equal(detached, 0);
+  assert.deepEqual(body.childNodes.map((n) => Number(n.getAttribute("data-vi"))), Array.from({ length: before[1] }, (_, k) => k));
+  list.detach();
+});
+
 test("D4: 601 prune rows keep at most about 60 cards in the page; the bulk count still covers all 601", async () => {
   await reload((summary, state) => { state.prunes = Array.from({ length: 601 }, (_, i) => pruneRow(`p${i}`, "frenchyfab.com")); });
   await go("#/prune?site=frenchyfab.com");
