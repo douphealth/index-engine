@@ -290,6 +290,25 @@ class ScoreTests(unittest.TestCase):
         self.assertIn(meta['forecast_quality'], ('better than a flat guess', 'about the same as a flat guess',
                                                  'no better than a flat guess'))
 
+    def test_the_shadow_test_reads_no_links_of_its_own(self):
+        # PF5: score() reads the links table for the model (frame) and hands what it read to the shadow test
+        reads, odds = [], []
+        for real in (True, False):
+            db = portfolio_db()
+            seen = []
+            db.set_trace_callback(lambda s, seen=seen: seen.append(s) if 'FROM links' in s else None)
+            stub = patch.object(modeleval, 'daily', wraps=modeleval.daily) if real else                 patch.object(modeleval, 'daily', return_value=None)
+            with stub as daily:
+                model.score(db, now=NOW)
+            db.set_trace_callback(None)
+            self.assertEqual(daily.call_count, 1)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM model_eval WHERE role='live'").fetchone()[0], int(real),
+                             'the real shadow test scored the live model')
+            reads.append(len(seen))
+            odds.append(odds_of(db))
+        self.assertEqual(reads[0], reads[1], 'the shadow test reads the links table no more than score() without it')
+        self.assertEqual(odds[0], odds[1])
+
     def test_a_failing_shadow_test_does_not_stop_the_odds(self):
         db = portfolio_db()
         with patch.object(modeleval, 'daily', side_effect=RuntimeError('boom')), patch.object(model, 'log') as logged:

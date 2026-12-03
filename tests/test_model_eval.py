@@ -208,6 +208,58 @@ def at(day, hour=12):
     return dt.datetime(2026, 11, day, hour, tzinfo=dt.timezone.utc)
 
 
+def migrate(db):
+    for sql in store.MIGRATIONS:
+        try:
+            db.execute(sql)
+        except sqlite3.OperationalError:
+            pass
+    return db
+
+
+def add_links(db, n=6000, step=3):
+    """Links between the pages of portfolio(), from pages that serve their own content (and one that redirects)."""
+    migrate(db)
+    srcs = [f"https://s{i % 4}.test/p{i}/" for i in range(0, n, step)]
+    db.executemany("INSERT INTO audits(url, status, hops) VALUES(?, 200, 0)", [(s,) for s in srcs[1:]])
+    db.execute("INSERT INTO audits(url, status, hops) VALUES(?, 301, 1)", (srcs[0],))
+    db.executemany("INSERT OR IGNORE INTO links(src, dst, in_content) VALUES(?,?,1)",
+                   [(s, f"https://s{j % 4}.test/p{j}" + ("/" if j % 2 else ""))
+                    for k, s in enumerate(srcs) for j in ((k * 7 + 1) % n, (k * 13 + 2) % n)])
+
+
+def trace_links(db):
+    seen = []
+    db.set_trace_callback(lambda s: seen.append(s) if "FROM links" in s else None)
+    return seen
+
+
+class LinkSourceTests(unittest.TestCase):
+    """PF5: the shadow test counts the links from pages indexed at a cut out of what model.frame already read."""
+    def test_frame_passes_on_the_link_sources_it_read_and_the_counts_are_the_same(self):
+        db = sqlite3.connect(":memory:")
+        db.row_factory = sqlite3.Row
+        db.executescript(store.SCHEMA)
+        migrate(db)
+        db.executemany("INSERT INTO audits(url, status, hops) VALUES(?,?,?)",
+                       [("https://a.test/x/", 200, 0), ("https://a.test/y/", 200, 0), ("https://a.test/old/", 301, 1)])
+        db.executemany("INSERT INTO links(src, dst, in_content) VALUES(?,?,?)",
+                       [("https://a.test/x/", "https://a.test/p/", 1), ("https://a.test/y/", "https://a.test/p", 0),
+                        ("https://a.test/old/", "https://a.test/p/", 1), ("https://a.test/x/", "https://a.test/q/", 0),
+                        ("https://a.test/z/", "https://a.test/q/", 1)])          # z was never fetched: not counted
+        src = {}
+        model.frame(db, link_sources=src)
+        self.assertEqual(src, {"https://a.test/p": {"https://a.test/x/", "https://a.test/y/"},
+                               "https://a.test/q": {"https://a.test/x/"}})
+        for idx in (set(), {"https://a.test/x/"}, {"https://a.test/y/", "https://a.test/old/", "https://a.test/z/"},
+                    {"https://a.test/x/", "https://a.test/y/"}):
+            self.assertEqual(me.inl_indexed_as_of(db, idx, sources=src), me.inl_indexed_as_of(db, idx))
+        seen = trace_links(db)
+        self.assertEqual(me.inl_indexed_as_of(db, {"https://a.test/x/"}, sources=src),
+                         {"https://a.test/p": 1, "https://a.test/q": 1})
+        self.assertEqual(seen, [], "no second read of the links table")
+
+
 class TemporalPlattTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -282,6 +334,21 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(sorted(c["decision"] for c in cand.values()), ["promoted", "rejected"])
         if best == "agepost-calib-v1":
             self.assertIsNotNone(ev["calibrator"], "the live calibrator is fitted for the spec that is live now")
+
+    def test_given_the_link_sources_of_frame_daily_reads_no_links_and_gives_the_same_result(self):
+        got = []
+        for share in (False, True):
+            db, lab = portfolio()
+            add_links(db)
+            src = {}
+            if share:
+                model.frame(db, link_sources=src)
+            seen = trace_links(db)
+            ev = me.daily(db, lab, "base-v1", SPECS, now=at(22), B=200, **({"link_sources": src} if share else {}))
+            db.set_trace_callback(None)
+            got.append((ev, [tuple(r) for r in db.execute("SELECT * FROM model_eval ORDER BY spec")], len(seen)))
+        self.assertEqual(got[1][:2], got[0][:2], "exactly the same test and rows")
+        self.assertEqual((got[0][2], got[1][2]), (1, 0))
 
     def test_a_failed_check_starts_the_count_again_and_each_check_uses_new_verdicts(self):
         db, lab = portfolio()

@@ -306,8 +306,13 @@ def _link_pairs(db):
     return [(src, dst.rstrip("/")) for src, dst in cur]
 
 
-def inl_indexed_as_of(db, idx, pairs=None):
-    """model._link_counts' third count, with the source pages' labels as of the cut (`idx`) instead of today's."""
+def inl_indexed_as_of(db, idx, pairs=None, sources=None):
+    """model._link_counts' third count, with the source pages' labels as of the cut (`idx`) instead of today's.
+    `sources` ({dst without trailing slash: set of source pages}, from model.frame(link_sources=...)) or `pairs` (from
+    _link_pairs) saves reading the links table again; the result is the same."""
+    if sources is not None:
+        idx = idx if isinstance(idx, (set, frozenset)) else set(idx)
+        return {k: n for k, s in sources.items() if (n := len(s & idx))}
     counts = defaultdict(set)
     for src, dst in (pairs if pairs is not None else _link_pairs(db)):
         if src in idx:
@@ -450,16 +455,16 @@ def first_judging_day(registered_at):
 
 class _Data:
     """What daily() and temporal_platt() compute once per call: splits, link counts as of each cut, raw scores."""
-    def __init__(self, db, lab, hist):
-        self.db, self.lab, self.hist = db, lab, hist
+    def __init__(self, db, lab, hist, link_sources=None):
+        self.db, self.lab, self.hist, self.sources = db, lab, hist, link_sources
         self.impr = impressions(db)
         self._pairs, self._inl, self._split, self._raw, self._cal = None, {}, {}, {}, {}
 
     def inl(self, cut):
         if cut not in self._inl:
-            if self._pairs is None:
+            if self._pairs is None and self.sources is None:
                 self._pairs = _link_pairs(self.db)
-            self._inl[cut] = inl_indexed_as_of(self.db, indexed_as_of(self.hist, cut), self._pairs)
+            self._inl[cut] = inl_indexed_as_of(self.db, indexed_as_of(self.hist, cut), self._pairs, self.sources)
         return self._inl[cut]
 
     def split(self, cut, end=None):
@@ -572,7 +577,7 @@ def evaluated_today(db, now):
                       (day.isoformat(), (day + dt.timedelta(days=1)).isoformat())).fetchone() is not None
 
 
-def daily(db, lab, live_name, specs, now=None, B=2000, since=None):
+def daily(db, lab, live_name, specs, now=None, B=2000, since=None, link_sources=None):
     """The daily shadow test. None when model_eval already has a row for today (UTC). Otherwise:
       * the live model's forecast of the verdicts Google gave since midnight UTC WINDOW_DAYS ago, against a constant
         at the training base rate (one 'baseline' row per cut);
@@ -585,6 +590,7 @@ def daily(db, lab, live_name, specs, now=None, B=2000, since=None):
         several, the lowest Brier). The same rows score the live model and the candidate; a calibrated spec uses the
         calibrator fitted on [cut - 7d, cut);
       * the live calibrator fitted on the last 7 days (for the spec that is live after this test), if it has one.
+    `link_sources`: the link sources model.frame read (model.score passes them), so the links table is read once.
     Writes the model_eval rows, deletes rows older than KEEP_DAYS and returns {evaluated_at, live, candidates, promote,
     promote_reason, calibrator}."""
     now = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
@@ -593,7 +599,7 @@ def daily(db, lab, live_name, specs, now=None, B=2000, since=None):
     stamp = end = _ts(now)                         # verdicts up to now: the same rows on every machine
     reg = {name: Spec.of(name, d) for name, d in specs.items()}
     live = reg[live_name]
-    data = _Data(db, lab, history(db))
+    data = _Data(db, lab, history(db), link_sources)
     week_ago = (now.date() - dt.timedelta(days=WINDOW_DAYS)).isoformat()
     rows, baselines = [], {}
 
@@ -710,7 +716,8 @@ def daily(db, lab, live_name, specs, now=None, B=2000, since=None):
 
 # ---------------------------------------------------------------- the study (diagnostic)
 def study(db, B=2000, out=print, cut=None):
-    recs = model.frame(db)
+    src = {}
+    recs = model.frame(db, link_sources=src)
     lab_all = [r for r in recs if r["bucket"] in model.POS | model.NEG]
     y_all = np.array([1.0 if r["bucket"] in model.POS else 0.0 for r in lab_all])
     sites_all = np.array([r["site"] for r in lab_all])
@@ -734,8 +741,7 @@ def study(db, B=2000, out=print, cut=None):
     cut = cut or cut_date([hist[r["url"]][0][0] for r in lab_all if hist.get(r["url"])])
     impr = impressions(db)
     train, test = forecast_split(lab_all, hist, cut, impr=impr)
-    pairs = _link_pairs(db)
-    inl = inl_indexed_as_of(db, indexed_as_of(hist, cut), pairs)
+    inl = inl_indexed_as_of(db, indexed_as_of(hist, cut), sources=src)
     yte = np.array([row[1] for row in test])
     ste = np.array([row[0]["site"] for row in test])
     res["split"] = {"cut": cut, "train": len(train), "train_indexed": int(sum(y for _, y, _ in train)),
@@ -770,7 +776,7 @@ def study(db, B=2000, out=print, cut=None):
     # 4. interactions chosen before looking at the test: forward selection on an inner forecast split ending at the cut
     inner_cut = (parse_ts(cut) - dt.timedelta(days=7)).date().isoformat()
     itrain, itest = forecast_split(lab_all, hist, inner_cut, end=cut, impr=impr)
-    inl_in = inl_indexed_as_of(db, indexed_as_of(hist, inner_cut), pairs)
+    inl_in = inl_indexed_as_of(db, indexed_as_of(hist, inner_cut), sources=src)
 
     def inner(inter):
         p, y_, _ = evaluate(Spec("x", inter), itrain, itest, inl_in)
