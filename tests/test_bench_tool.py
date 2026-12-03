@@ -29,6 +29,18 @@ class BenchToolTests(unittest.TestCase):
         lookup = next(r for k, r in rows.items() if "JOIN" not in k)
         self.assertEqual(lookup[3], [])                             # a primary-key SEARCH is not a scan
 
+    def test_the_warm_memo_snapshot_is_every_memo_row_or_none_on_an_older_engine(self):
+        db = sqlite3.connect(":memory:")
+        self.assertEqual(bench.memo_snapshot(db), [])               # no content_memo table: nothing to warm
+        db.execute("CREATE TABLE content_memo(url TEXT, kind TEXT, site TEXT, digest TEXT, data TEXT,"
+                   " PRIMARY KEY(url, kind))")
+        db.executemany("INSERT INTO content_memo VALUES(?,?,?,?,?)",
+                       [("https://a.com/x", "out_anchors", "a.com", "d1", "[]"),
+                        ("https://a.com/y", "tokens", "a.com", "d2", "{}")])
+        self.assertEqual(sorted(bench.memo_snapshot(db)),
+                         [("https://a.com/x", "out_anchors", "a.com", "d1", "[]"),
+                          ("https://a.com/y", "tokens", "a.com", "d2", "{}")])
+
     def test_the_network_is_refused(self):
         import socket
         saved = (socket.socket.connect, socket.socket.connect_ex, socket.create_connection, socket.getaddrinfo)

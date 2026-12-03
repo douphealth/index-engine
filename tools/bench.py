@@ -11,7 +11,9 @@ on their own, plus any OPTIONAL_STEPS this build has), the alerts and crawl summ
 (publish.build). The fresh tick runs analysis + report + payload on every new post.
 
 A first, untimed pass records every SQL statement (tracing slows SQLite) and warms the file cache; then --runs timed
-passes follow. Reported: median and minimum seconds of each workload (the minimum is the least disturbed by other
+passes follow. With --warm-memo every timed copy first gets the content memo (content_memo: per-post work such as
+the anchors each post already links with) that the untimed pass left, untimed, as the PC keeps it between runs; without
+it every timed pass also pays the one-time memo build. Reported: median and minimum seconds of each workload (the minimum is the least disturbed by other
 work on the PC), the payload's size per key (JSON and gzip, what Dashboard.put
 sends), whether each site table would be skipped as unchanged against the hashes the live engine stored, and every
 distinct SQL statement's query plan: full scans (SCAN, with or without an index) of tables over --big rows, how often
@@ -206,15 +208,23 @@ def _time_analysis_steps():
     return _wrap_optional(OPTIONAL_STEPS)
 
 
-def one_run(src, tmp, run_no, watch=None, profile=None):
+def one_run(src, tmp, run_no, watch=None, profile=None, memo_rows=None):
     """Times of every workload on a fresh copy; with watch, every statement is recorded; returns (times, extra)."""
     work = Path(tmp) / f"run{run_no}"
     work.mkdir()
     path = _copy_db(src, work)
-    return _workloads(path, work, watch, profile)
+    return _workloads(path, work, watch, profile, memo_rows)
 
 
-def _workloads(path, work, watch, profile):
+def memo_snapshot(db):
+    """Every content_memo row the untimed pass left ([] on an engine without the table)."""
+    try:
+        return db.execute("SELECT url, kind, site, digest, data FROM content_memo").fetchall()
+    except sqlite3.OperationalError:
+        return []
+
+
+def _workloads(path, work, watch, profile, memo_rows=None):
     from engine import (audit, brain, cleanup, config, crawl, holdout, links, prune, publish, report, revival, store)
     from engine.util import now_iso
     config.OUT = work / "out"                    # report.write's CSVs
@@ -237,6 +247,10 @@ def _workloads(path, work, watch, profile):
     with contextlib.redirect_stdout(quiet):
         with step("connect"):
             db = store.connect(path)
+        if memo_rows:                            # --warm-memo: the memo as the PC keeps it between runs (untimed)
+            db.executemany("INSERT OR REPLACE INTO content_memo(url, kind, site, digest, data) VALUES(?,?,?,?,?)",
+                           memo_rows)
+            db.commit()
         if watch:
             watch.attach(db)
         sites = list(config.SITES)
@@ -312,6 +326,8 @@ def main(argv=None):
     ap.add_argument("--compare", help="a JSON written by an earlier --out: print before -> after")
     ap.add_argument("--profile", action="store_true", help="cProfile the first run (top functions by own time)")
     ap.add_argument("--keep", action="store_true", help="keep the temporary copies")
+    ap.add_argument("--warm-memo", action="store_true",
+                    help="time each pass with the content memo the untimed pass built (the PC's steady state)")
     ap.add_argument("--tmp", help="folder for the temporary copies (default: the system's temp folder)")
     args = ap.parse_args(argv)
     sys.path.insert(0, str(ROOT))
@@ -329,13 +345,14 @@ def main(argv=None):
         # OS file cache, so the timed passes that follow start alike.
         _, extra0 = one_run(args.db, tmp, 0, watch=watch)
         db = extra0.pop("db")
+        memo_rows = memo_snapshot(db) if args.warm_memo else None
         sizes = table_sizes(db)
         plan_rows = plans(db, watch, sizes, args.big)
         db.close()
         drop = (lambda i: None) if args.keep else (lambda i: shutil.rmtree(Path(tmp) / f"run{i}", ignore_errors=True))
         drop(0)
         for i in range(1, args.runs + 1):
-            t, extra = one_run(args.db, tmp, i, profile=prof if i == 1 else None)
+            t, extra = one_run(args.db, tmp, i, profile=prof if i == 1 else None, memo_rows=memo_rows)
             extra.pop("db").close()
             drop(i)
             runs.append(t)
@@ -352,7 +369,7 @@ def main(argv=None):
     pay = extra0["payload"]
     scans = [p for p in plan_rows if p[3]]
     result = {
-        "db": str(args.db), "runs": args.runs, "python": sys.version.split()[0], "sqlite": sqlite3.sqlite_version,
+        "db": str(args.db), "runs": args.runs, "warm_memo": bool(args.warm_memo), "python": sys.version.split()[0], "sqlite": sqlite3.sqlite_version,
         "seconds_median": med, "seconds_min": low, "seconds_total_excl_connect": total,
         "seconds_min_total_excl_connect": round(sum(low[k] for k in work), 3),
         "seconds_fresh_tick_cpu": round(med["analysis"] + med["report.write"] + med["publish.build"], 3),
