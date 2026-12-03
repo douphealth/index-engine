@@ -91,7 +91,10 @@ def _controls(target, before, after, linked, n=CONTROLS):
 
 
 def measure_growth(target, anchor, before, after, linked, anchor_rows=None):
-    """Difference-in-differences for one page that already ranked. Pure function (tested directly)."""
+    """Difference-in-differences for one page that already ranked. Pure function (tested directly).
+    clicks_log / impr_log: the page's log change minus the controls' median log change. An average over pages must be
+    taken of these logs (ledger.summary): the mean of the lifts exp(log) - 1 is biased upwards whenever pages vary
+    (Jensen), about +55% on pages nothing happened to."""
     b, a = before.get(target, (0, 0, None)), after.get(target, (0, 0, None))
     ctrl = _controls(target, before, after, linked)
     if not ctrl:
@@ -100,11 +103,13 @@ def measure_growth(target, anchor, before, after, linked, anchor_rows=None):
     c_clicks = med([_log_change(cb[0], ca[0]) for _u, cb, ca in ctrl])
     c_impr = med([_log_change(cb[1], ca[1]) for _u, cb, ca in ctrl])
     c_pos = med([ca[2] - cb[2] for _u, cb, ca in ctrl if ca[2] is not None and cb[2] is not None])
+    d_clicks, d_impr = _log_change(b[0], a[0]) - c_clicks, _log_change(b[1], a[1]) - c_impr
     out = {"before": {"clicks": b[0], "impr": b[1], "pos": round(b[2], 1) if b[2] else None},
            "after": {"clicks": a[0], "impr": a[1], "pos": round(a[2], 1) if a[2] else None},
            "controls": [u for u, _b, _a in ctrl],
-           "clicks_lift": round(math.exp(_log_change(b[0], a[0]) - c_clicks) - 1, 3),
-           "impr_lift": round(math.exp(_log_change(b[1], a[1]) - c_impr) - 1, 3),
+           "clicks_lift": round(math.exp(d_clicks) - 1, 3),
+           "impr_lift": round(math.exp(d_impr) - 1, 3),
+           "clicks_log": round(d_clicks, 4), "impr_log": round(d_impr, 4),
            "pos_change": round((a[2] - b[2]) - c_pos, 1) if a[2] is not None and b[2] is not None else None}
     if anchor_rows:
         q = (anchor or "").lower().strip()
@@ -238,8 +243,8 @@ RANDOMIZED = {"index": "link", "cleanup": "cleanup"}
 CAL_META, CAL_KEEP = "__calibration__", 60
 BRAKE_METRICS = (("index", "On {n} cleaned pages, the share Google had indexed at its first look 28 days later was lower "
                            "than on similar pages left alone (90% range {lo:+.0f} to {hi:+.0f} points)."),
-                 ("google_impr", "On {n} cleaned pages, Google impressions in the 28 days after did worse than on similar "
-                                 "pages left alone (90% range {lo:+.0f}% to {hi:+.0f}%)."))
+                 ("google_impr", "On {n} cleaned pages, the typical page's Google impressions in the 28 days after did worse "
+                                 "than on similar pages left alone (90% range {lo:+.0f}% to {hi:+.0f}%)."))
 
 
 def _multiplier(lift, n):

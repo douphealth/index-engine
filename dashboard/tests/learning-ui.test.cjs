@@ -106,7 +106,7 @@ test("results: n under 15 reads 'not enough data yet', a measured cell gives bot
   assert.match(t, /not enough data yet \(9 of 15\)/);
   assert.match(t, /indexed at Google's first look after 7 days: 1% against 1% for similar pages; difference 0 points \(90% range -1 points to \+2 points\) \(98 pages\)/);
   assert.match(t, /Googlebot came back within 7 days: 6% against 8% for similar pages; difference -2 points/);
-  assert.match(t, /Google impressions: \+12% beyond similar pages \(90% range \+2% to \+25%\) \(18 pages\); 1 during a site-wide swing/);
+  assert.match(t, /Google impressions: \+12% for the typical page, beyond similar pages \(90% range \+2% to \+25%\) \(18 pages\); 1 during a site-wide swing/);
   assert.match(t, /98 with a reconstructed baseline/);
   assert.match(t, /not enough data yet \(0 of 15\).*first readings from 28 Dec 2026/);
   const past = text(results({ results: { ledger: { ...LEDGER, next_due: { cleanup: { "28": { google: "2026-11-24T06:00:10+00:00" } } } } } }));

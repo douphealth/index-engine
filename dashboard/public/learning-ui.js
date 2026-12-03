@@ -118,7 +118,7 @@
     const what = { google_impr: "Google impressions", google_clicks: "Google clicks", google_pos: "average position" }[metric];
     if (!what) return null;
     if (metric === "google_pos") return null;               // position moves are shown in the older Results cards
-    return `${kind === "request" ? "requested → " : ""}${what}: ${num(c.effect) ? rel(c.effect) : "–"} beyond similar pages` +
+    return `${kind === "request" ? "requested → " : ""}${what}: ${num(c.effect) ? rel(c.effect) : "–"} for the typical page, beyond similar pages` +
       `${range(c.ci, rel)} (${n} pages)${c.site_swing ? `; ${fmt(c.site_swing)} during a site-wide swing` : ""}`;
   }
 
