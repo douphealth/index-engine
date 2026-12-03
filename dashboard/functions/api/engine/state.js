@@ -1,6 +1,8 @@
 // The engine on the owner's PC pulls settings, URL decisions, queued commands and link/cleanup/prune work; doubles as
-// its heartbeat (busy: null; a locked tick posts /api/engine/heartbeat instead).
-import { engineIdentity, handle, json, now, sweepStuckCommands } from "../../../lib/http.js";
+// its heartbeat (busy: null; a locked tick posts /api/engine/heartbeat instead). That engine_last_seen upsert is its
+// only write: a pending command older than PENDING_EXPIRY_HOURS is not handed out, and stuck or expired commands are
+// closed by the watchdog cron (lib/notify.js runWatchdog, every 15 minutes).
+import { ago, engineIdentity, handle, HOUR_MS, json, now, PENDING_EXPIRY_HOURS } from "../../../lib/http.js";
 
 // Sites whose own rules forbid unapproved changes (gearuptofit AGENTS.md): never auto-approved.
 export const STRICT_SITES = ["gearuptofit.com"];
@@ -14,11 +16,11 @@ const list = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === "string") :
 
 export const onRequestGet = handle(async ({ request, env }) => {
   const { host, version, capabilities } = engineIdentity(request);
-  const [, settings, urls, commands, links, cleanups, prunes] = await env.DB.batch([
-    sweepStuckCommands(env),
+  const [settings, urls, commands, links, cleanups, prunes] = await env.DB.batch([
     env.DB.prepare("SELECT key, value, updated_at FROM settings WHERE key NOT IN ('engine_health', 'notify_state')"),
     env.DB.prepare("SELECT url, site, ignored, requested_at FROM url_state WHERE ignored = 1 OR requested_at IS NOT NULL"),
-    env.DB.prepare("SELECT * FROM commands WHERE status = 'pending' ORDER BY id"),
+    env.DB.prepare("SELECT * FROM commands WHERE status = 'pending' AND created_at >= ? ORDER BY id")
+      .bind(ago(PENDING_EXPIRY_HOURS * HOUR_MS)),
     env.DB.prepare("SELECT id, site, source, target, anchor, status FROM link_proposals WHERE status IN ('approved', 'undo') ORDER BY updated_at"),
     // Approved cleanups and undo requests; Autonomous mode adds proposed ones below.
     env.DB.prepare("SELECT id, site, url, sections, status FROM cleanup_proposals WHERE status IN ('approved', 'undo') ORDER BY updated_at"),

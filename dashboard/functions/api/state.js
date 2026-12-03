@@ -4,7 +4,12 @@
 // The response carries an ETag (the state version kept by migration 0007's triggers). The browser keeps its copy
 // (private, no-cache) and asks again with If-None-Match; when nothing changed the answer is an empty 304 that costs
 // one row read. The engine's heartbeat is not a change here: /api/status reports it.
-import { ago, etagMatches, handle, HOUR_MS, json, sweepStuckCommands, stateEtag, stateVersion } from "../../lib/http.js";
+//
+// A GET never writes: stuck or expired commands and week-old good news are closed by the watchdog cron
+// (lib/notify.js runWatchdog, every 15 minutes), so reading the dashboard leaves D1 as it was. The only GETs that write
+// are GET /api/engine/state (the engine_last_seen heartbeat) and GET /api/status (status.js caches its counts in
+// state_version for the version they were counted at; that UPDATE does not move the version).
+import { ago, etagMatches, handle, HOUR_MS, json, stateEtag, stateVersion } from "../../lib/http.js";
 
 const ALERT_COLS = "id, at, site, url, kind, severity, message, acked, resolved_at, resolved_reason";
 const OPEN = "acked = 0 AND resolved_at IS NULL";
@@ -21,13 +26,8 @@ function runRow(r, i) {
   return { ...r, options: parse(r.options, {}), summary: slim };
 }
 
-const autoAckOld = (env) => env.DB.prepare(
-  "UPDATE alerts SET acked = 1 WHERE acked = 0 AND severity IN ('good', 'info') AND at < ?").bind(ago(7 * 24 * HOUR_MS));
-
 export const onRequestGet = handle(async ({ request, env }) => {
-  // Housekeeping first (a stuck or expired command, good news older than a week): it changes the version when it acts.
-  const [, , ver] = await env.DB.batch([sweepStuckCommands(env), autoAckOld(env), stateVersion(env)]);
-  const etag = stateEtag(ver.results[0]);
+  const etag = stateEtag(await stateVersion(env).first());
   if (etag && etagMatches(request.headers.get("If-None-Match"), etag)) {
     return new Response(null, { status: 304, headers: { ...CACHE, ETag: etag } });
   }
