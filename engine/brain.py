@@ -76,7 +76,6 @@ def analyze(db, sites):
         res["opportunities"] = opportunities.analyze(db, site, res["buckets"], prior=prior)
         # hook:keywords
         res["ai_access"] = aiaccess.summary(db, site)
-        # hook:aeo
         try:                                       # AI answer readiness: an estimate from page HTML (engine/aeo.py)
             from . import aeo
             res["aeo"] = aeo.analyze(db, site)

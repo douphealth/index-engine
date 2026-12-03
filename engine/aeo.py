@@ -18,7 +18,7 @@ from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
 from . import config, memo
-from .util import now_iso, parse_ts
+from .util import norm as util_norm, now_iso, parse_ts
 
 VERSION = "aeo-1"
 
@@ -965,11 +965,249 @@ def analyze(db, site):
            "access": access(db, site, [r["url"] for r in rows]),
            "worth_a_look": worth[:WORTH_MAX],
            "pages": [{"url": p["url"], "score": p["score"], "failed": p["failed"]} for p in listed],
-           "llms": None, "observed": obs}
+           "llms": llms_block(db, site), "observed": obs}
     out["summary"] = {"version": VERSION, "estimate": True, "pages_scored": len(pages), "pages_without_features": without,
                       "median": median, "bands": dict(bands), "worth_a_look_n": len(worth), "flags": dict(flags),
-                      "llms": None, "observed": dict(obs)}
+                      "llms": llms_summary(out["llms"]), "observed": dict(obs)}
     return out
+
+
+# ---------------------------------------------------------------- llms.txt: read once a run, checked, previewed, never published
+
+LLMS_MIN_CLICKS = 10            # an indexable page with this many search clicks belongs in llms.txt
+LLMS_MISSING_MAX, LLMS_SCRATCH_MAX, LLMS_LIST_MAX = 20, 30, 100
+LLMS_MAX_CHARS = 200_000        # largest measured file: 56,362 characters
+LLMS_TIMEOUT_S = 30
+LLMS_NOTE = ("Preview only: the engine never publishes llms.txt. It is an optional, proposed convention; no search "
+             "engine has said it uses it for ranking. A noindexed page listed here may be noindexed on purpose: remove "
+             "it from llms.txt or reconsider the noindex yourself.")
+LLMS_DROP = ("noindex", "broken", "canonical_other")
+_MD_LINK = re.compile(r"\[[^\]\n]*\]\((https?://[^)\s]+)\)")
+_BARE_URL = re.compile(r"https?://[^\s<>\[\]()\"'`]+")
+_URL_END = r"(?![^\s<>\[\]()\"'`])"        # the whole url, not the start of a longer one
+
+
+def _llms_get(site, session):
+    """(status, content type, text) of the site's /llms.txt; at most LLMS_MAX_CHARS characters are read."""
+    url = config.site_base(site).rstrip("/") + "/llms.txt"
+    r = session.get(url, headers={"User-Agent": config.UA}, timeout=LLMS_TIMEOUT_S, stream=True)
+    try:
+        body, size = [], 0
+        for chunk in r.iter_content(65536):
+            body.append(chunk)
+            size += len(chunk)
+            if size >= 4 * LLMS_MAX_CHARS:
+                break
+        text = b"".join(body).decode("utf-8", "replace")[:LLMS_MAX_CHARS]
+        return r.status_code, r.headers.get("Content-Type") or "", text
+    finally:
+        r.close()
+
+
+def llms_kind(status, ctype, text):
+    """'file' | 'html' (a page instead of the file, a soft 404) | 'missing' | 'error'."""
+    if status == 200:
+        return "html" if (text or "").lstrip().startswith("<") or "text/html" in (ctype or "").lower() else "file"
+    return "missing" if status in (404, 410) else "error"
+
+
+def fetch_llms(db, sites, session=None):
+    """One GET of /llms.txt per site, stored in llms_txt. A failed read keeps the previous row and its time, so the
+    dashboard shows the file as stale rather than gone. Reads only: nothing is ever written to a site."""
+    from .util import fetched, log
+    if session is None:
+        import requests
+        session = requests.Session()
+    for site, got, err in fetched(sites, lambda s: _llms_get(s, session)):
+        status, ctype, text = got if got else (None, "", "")
+        kind = "error" if err else llms_kind(status, ctype, text)
+        if kind == "error":
+            had = db.execute("SELECT 1 FROM llms_txt WHERE site=?", (site,)).fetchone()
+            log(f"[aeo] {site}: llms.txt not read ({type(err).__name__ if err else f'HTTP {status}'})"
+                + ("; the last copy is kept" if had else ""))
+            if had:
+                continue
+        keep = text if kind == "file" else None
+        sha = hashlib.sha256(keep.encode("utf-8")).hexdigest()[:16] if keep is not None else None
+        db.execute("INSERT OR REPLACE INTO llms_txt(site, fetched_at, status, kind, sha, text) VALUES(?,?,?,?,?,?)",
+                   (site, now_iso(), status, kind, sha, keep))
+    db.commit()
+
+
+def _key(url):
+    """A page's identity for matching listed links: host without www, path without its trailing slash."""
+    p = urlsplit(url)
+    return bare((p.hostname or "").lower()), (p.path or "/").rstrip("/") or "/"
+
+
+def _own_links(text, site_host):
+    """[(raw url as written, normalised url)] of the site's own pages in a piece of llms.txt, in order, once each."""
+    out, seen = [], set()
+    for raw in _MD_LINK.findall(text) + [u.rstrip(".,;:!?*_") for u in _BARE_URL.findall(text)]:
+        n = util_norm(raw)
+        if n and bare((urlsplit(n).hostname or "").lower()) == site_host and raw not in seen:
+            seen.add(raw)
+            out.append((raw, n))
+    return out
+
+
+LLMS_PAGES_SQL = """
+SELECT u.url, a.status, a.noindex, a.canonical_state, a.final_url, a.hops, a.error, a.title, a.description,
+       a.robots_google, a.ctype, COALESCE(p.gsc_clicks, 0) + COALESCE(p.bing_clicks, 0) AS clicks,
+       COALESCE(p.gsc_impr, 0) + COALESCE(p.bing_impr, 0) AS impr
+  FROM urls u LEFT JOIN audits a ON a.url = u.url LEFT JOIN perf p ON p.url = u.url
+ WHERE u.site = ?"""
+# Indexable, as for the estimate, and not a redirect: a list points at the address a reader lands on.
+INDEXABLE_SQL = (" AND a.status = 200 AND a.noindex = 0 AND COALESCE(a.canonical_state, '') != 'other'"
+                 " AND a.robots_google = 1 AND a.ctype LIKE '%html%' AND (COALESCE(a.hops, 0) = 0 OR a.final_url = u.url)")
+
+
+def _state(r):
+    """What a listed page is, from the engine's own audit: ok | noindex | broken | canonical_other | redirected |
+    unknown. A redirect to a page that is noindexed or broken counts as that, since following it lands there."""
+    if r is None or (r["status"] is None and not r["error"]):
+        return "unknown"
+    if r["error"] or r["status"] is None or r["status"] >= 400:
+        return "broken"
+    if r["noindex"]:
+        return "noindex"
+    if (r["canonical_state"] or "") == "other":
+        return "canonical_other"
+    if (r["hops"] or 0) > 0 and r["final_url"] and _key(r["final_url"]) != _key(r["url"]):
+        return "redirected"
+    return "ok" if r["status"] == 200 else "unknown"
+
+
+def _variants(url):
+    """The ways a page's address may be stored: http or https, with or without www, with or without the end slash."""
+    from urllib.parse import urlunsplit
+    p = urlsplit(url)
+    host, path = bare((p.hostname or "").lower()), (p.path or "/")
+    paths = {path, path.rstrip("/") or "/", path.rstrip("/") + "/"}
+    return [urlunsplit((sch, h, pa, "", "")) for sch in ("https", "http") for h in (host, "www." + host) for pa in paths]
+
+
+def _pages_by_key(db, site, urls):
+    """{page key: audit row} for the stored pages any of these urls may name. Only those rows are read."""
+    want = sorted({v for u in urls for v in _variants(u)})
+    out = {}
+    for i in range(0, len(want), 400):
+        chunk = want[i:i + 400]
+        for r in db.execute(LLMS_PAGES_SQL + f" AND u.url IN ({','.join('?' * len(chunk))})", (site, *chunk)):
+            k = _key(r["url"])
+            if k not in out or r["url"] in urls:  # the exact address wins over a variant of it
+                out[k] = r
+    return out
+
+
+def _top_pages(db, site, n, min_clicks=0):
+    """The n most clicked indexable pages (then most seen), with at least min_clicks search clicks."""
+    return db.execute(LLMS_PAGES_SQL + INDEXABLE_SQL + " AND COALESCE(p.gsc_clicks, 0) + COALESCE(p.bing_clicks, 0) >= ?"
+                      " ORDER BY clicks DESC, impr DESC, u.url LIMIT ?", (site, min_clicks, n)).fetchall()
+
+
+def llms_check(db, site, text):
+    """What a live llms.txt lists, judged by the engine's audit (reads only): {links, states {norm url: state},
+    issues {noindex[], broken[], redirected [[url, final url]], canonical_other[], unknown n}, missing [{url, title,
+    clicks}]: of the LLMS_MISSING_MAX most clicked indexable pages (LLMS_MIN_CLICKS+ search clicks), those it does
+    not list}."""
+    site_host = bare(site.split("://")[-1].split("/")[0].lower())
+    links = _own_links(text or "", site_host)
+    by_key = _pages_by_key(db, site, {n for _, n in links})
+    states, finals = {}, {}
+    for _raw, n in links:
+        if n in states:
+            continue
+        r = by_key.get(_key(n))
+        states[n] = _state(r)
+        if states[n] == "redirected":
+            finals[n] = r["final_url"]
+    issues = {k: [] for k in ("noindex", "broken", "redirected", "canonical_other")}
+    for n, st in states.items():
+        if st in issues and len(issues[st]) < LLMS_LIST_MAX:
+            issues[st].append([n, finals[n]] if st == "redirected" else n)
+    issues["unknown"] = sum(1 for st in states.values() if st == "unknown")
+    listed = {_key(n) for n in states}
+    missing = [{"url": r["url"], "title": r["title"] or "", "clicks": r["clicks"]}
+               for r in _top_pages(db, site, LLMS_MISSING_MAX, LLMS_MIN_CLICKS) if _key(r["url"]) not in listed]
+    return {"links": len(states), "states": states, "finals": finals, "issues": issues, "missing": missing}
+
+
+def _entry(r):
+    """'- [title](url): description' from the audit's own title and description only (no description, no suffix)."""
+    title = re.sub(r"\s+", " ", (r["title"] or "").replace("[", "(").replace("]", ")")).strip()
+    line = f"- [{title}]({r['url']})" if title else f"- {r['url']}"
+    desc = _clip(r["description"] or "", 160)
+    return line + (f": {desc}" if desc else "") + "\n"
+
+
+def llms_preview(db, site, text, check):
+    """A corrected llms.txt to copy by hand: {text, removed [{url, state, line}], rewritten [{from, to}], added [url]}.
+    With a live file its text is kept verbatim except: lines whose only own links are noindexed, broken or canonical
+    elsewhere are dropped; redirected links point at where they land; well-visited pages it misses are appended.
+    Without one, a file is drafted from the home page's title and description and the most visited indexable pages.
+    Reads only: nothing here is ever sent to a site."""
+    site_host = bare(site.split("://")[-1].split("/")[0].lower())
+    states, finals = check.get("states") or {}, check.get("finals") or {}
+    removed, rewritten, added = [], [], []
+    if text:
+        out = []
+        for line in text.splitlines(keepends=True):
+            own = _own_links(line, site_host)
+            if own and all(states.get(n) in LLMS_DROP for _, n in own):
+                removed.append({"url": own[0][1], "state": states.get(own[0][1]), "line": _clip(line, 200)})
+                continue
+            for raw, n in own:
+                if states.get(n) == "redirected":
+                    line, hits = re.subn(re.escape(raw) + _URL_END, lambda _m, to=finals[n]: to, line)
+                    if hits and {"from": raw, "to": finals[n]} not in rewritten:
+                        rewritten.append({"from": raw, "to": finals[n]})
+            out.append(line)
+        body = "".join(out)
+        urls = [m["url"] for m in check.get("missing") or []]
+        rows = _pages_by_key(db, site, set(urls))
+        extra = [r for r in (rows.get(_key(u)) for u in urls) if r is not None]
+        if extra:
+            body = (body if body.endswith("\n") or not body else body + "\n") + "\n## Most visited pages\n\n"
+            body += "".join(_entry(r) for r in extra)
+            added = [r["url"] for r in extra]
+        return {"text": body, "removed": removed, "rewritten": rewritten, "added": added}
+    home_url = util_norm(config.site_base(site) + "/")
+    home = _pages_by_key(db, site, {home_url}).get(_key(home_url))
+    title = re.sub(r"\s+", " ", (home["title"] if home is not None else "") or "").strip() or site_host
+    desc = _clip((home["description"] if home is not None else "") or "", 300)
+    top = _top_pages(db, site, LLMS_SCRATCH_MAX)
+    body = f"# {title}\n\n" + (f"> {desc}\n\n" if desc else "") + "## Main pages\n\n" + "".join(_entry(r) for r in top)
+    return {"text": body, "removed": [], "rewritten": [], "added": [r["url"] for r in top]}
+
+
+def llms_block(db, site):
+    """The 'llms' part of the analysis: the stored live file, what is wrong with it, and the preview. None before the
+    first read."""
+    import difflib
+    row = db.execute("SELECT fetched_at, status, kind, sha, text FROM llms_txt WHERE site=?", (site,)).fetchone()
+    if row is None:
+        return None
+    text = row["text"] if row["kind"] == "file" else None
+    check = llms_check(db, site, text or "")
+    prev = llms_preview(db, site, text, check)
+    if row["kind"] == "error":                  # never read: say so rather than draft a file the site may already have
+        prev = {"text": "", "removed": [], "rewritten": [], "added": []}
+    diff = "" if text is None else "\n".join(difflib.unified_diff(
+        text.splitlines(), prev["text"].splitlines(), "live llms.txt", "preview", n=0, lineterm=""))
+    return {"live": {"kind": row["kind"], "status": row["status"], "fetched_at": row["fetched_at"],
+                     "links": check["links"], "sha": row["sha"]},
+            "issues": check["issues"], "missing": check["missing"], "preview": prev["text"],
+            "removed": prev["removed"][:LLMS_LIST_MAX], "rewritten": prev["rewritten"][:LLMS_LIST_MAX],
+            "added": prev["added"], "diff": diff[:50_000], "note": LLMS_NOTE}
+
+
+def llms_summary(block):
+    if not block:
+        return None
+    i = block["issues"]
+    return {"kind": block["live"]["kind"], "fetched_at": block["live"]["fetched_at"], "noindex_listed": len(i["noindex"]),
+            "broken_listed": len(i["broken"]), "missing_top": len(block["missing"])}
 
 
 IMPACT_NONE = {"value": None, "unit": None, "low": None, "high": None, "confidence": "low",
@@ -1015,4 +1253,20 @@ def decisions(site, analysis):
             "remove figures that cannot be sourced.",
             [{"label": "Pages with unsourced statistics", "value": _clip(f"{n:,}, for example {_example(urls)}", 120),
               "source": "audit", "at": at, "href": urls[0] if urls else None}]))
+    llms = analysis.get("llms") or {}
+    issues = llms.get("issues") or {}
+    bad_n, broken_n = len(issues.get("noindex") or []), len(issues.get("broken") or [])
+    if bad_n or broken_n:
+        live = llms.get("live") or {}
+        href = config.site_base(site).rstrip("/") + "/llms.txt"
+        evidence = [{"label": label, "value": _clip(f"{len(urls):,}, for example {_example(urls)}", 120),
+                     "source": "llms_txt", "at": live.get("fetched_at"), "href": href}
+                    for label, urls in (("Listed pages set to noindex", issues.get("noindex") or []),
+                                        ("Listed pages that do not open", issues.get("broken") or [])) if urls]
+        out.append(_decision(
+            site, "llms", f"llms.txt lists {_plural(bad_n + broken_n, 'page')} that search engines skip or cannot open",
+            "llms.txt is a short list of a site's main pages that some AI tools read. Yours lists pages that are set "
+            "to noindex or that return an error. A noindexed page may be noindexed on purpose: remove it from "
+            "llms.txt or reconsider the noindex. The site page has a corrected copy to paste in; the engine never "
+            "changes llms.txt itself.", evidence))
     return out

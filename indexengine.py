@@ -1124,7 +1124,11 @@ def pipeline(db, args, sites):
             queries.pull_bing(db, bclient, bsites, max_total=QUERY_DAILY_MAX)   # more pages are read on idle ticks
         if not args.no_creds:
             aiaccess.run(db, sites)                                # can search and AI crawlers read each site?
-            # hook:llms
+            try:                                                   # llms.txt: one read per site, never written
+                from engine import aeo as _aeo
+                _aeo.fetch_llms(db, sites)
+            except Exception as e:
+                log(f"[aeo] llms.txt check failed: {type(e).__name__}: {str(e)[:160]}")
             crawl.pull(db, sites)                                  # which pages Googlebot/Bingbot fetched (Cloudflare analytics)
             # hook:revenue
     if props and args.inspect_max != 0:
