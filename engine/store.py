@@ -171,6 +171,7 @@ MIGRATIONS = [
     # 1 when the run did the whole job on every enabled site (indexengine.full_scope), 0 for a scoped or fresh one; NULL
     # on rows from before 1 Dec 2026. Only a full run closes a dead daily run's alert (alerts.later_full_run_ok).
     "ALTER TABLE local_runs ADD COLUMN full INT",
+    "ALTER TABLE ai_access ADD COLUMN known_state TEXT",
 ]
 
 

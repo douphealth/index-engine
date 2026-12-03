@@ -108,10 +108,15 @@ def site_gate(site, items):
         result = subprocess.run([sys.executable, str(gate), "gate", "--file", listfile], cwd=str(Path(gate).parent.parent),
                                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=3600,
                                 creationflags=NO_WINDOW)
+        out = result.stdout or ""
         if result.returncode != 0:
-            log(f"[submit] {site}: site gate exited {result.returncode} - submitting nothing")
-            return []
-        out = result.stdout
+            # site_guard.py exits 1 when any URL is held (BLOCK/WAIT) and ends with "SAFE TO SUBMIT: n of m".
+            # Anything else (a crash, another exit code, a cut-off verdict) submits nothing.
+            total = re.search(r"(?m)^SAFE TO SUBMIT: (\d+) of (\d+)", out)
+            n_pass = len(re.findall(r"(?m)^PASS\s+\S+", out))
+            if result.returncode != 1 or not total or int(total.group(2)) != len(items) or int(total.group(1)) != n_pass:
+                log(f"[submit] {site}: site gate exited {result.returncode} without a complete verdict - submitting nothing")
+                return []
     except Exception as e:
         log(f"[submit] {site}: site gate failed to run ({type(e).__name__}) - submitting nothing")
         return []
@@ -140,7 +145,7 @@ def _bing_sent_today(db, site):
 
 def bing_wait_note(left, sent_today, daily, monthly):
     """One sentence on the URLs the Bing API could not take: how many wait, why, and for how long."""
-    if daily is None or monthly is None:
+    if daily is None:
         return f"{left} URLs wait: Bing's allowance could not be read"
     if monthly == 0 and daily > 0:
         why = "this month's Bing allowance is used"
@@ -148,7 +153,9 @@ def bing_wait_note(left, sent_today, daily, monthly):
         why = (f"today's Bing allowance is used ({sent_today} sent today)" if sent_today
                else "Bing gives this site no URL allowance today")
     note = f"{why}; {left} URLs wait"
-    if monthly is not None and left > monthly:
+    if monthly == 0 and daily > 0:
+        note += " for next month's allowance"
+    elif monthly and left > monthly:
         note += f", more than the {monthly} left in this month's allowance"
     elif sent_today:
         days = -(-left // sent_today)
@@ -209,7 +216,14 @@ def run(db, sites, bing_client=None, bing_sites=None, indexnow_client=None, dry_
                 except Exception as e:
                     log(f"[submit] {site}: Bing quota check failed: {e}")
             # Both quota fields are remaining allowances; neither may be exceeded.
-            allowance = min(max(0, daily), max(0, monthly)) if daily is not None and monthly is not None else 0
+            if daily is None:
+                allowance = 0
+            elif monthly is None:
+                allowance = max(0, daily)
+                if waiting:
+                    log(f"[submit] {site}: Bing did not report a monthly allowance; the daily one ({daily}) applies")
+            else:
+                allowance = min(max(0, daily), max(0, monthly))
             items = waiting[: min(allowance, cap)]
             n_ok = 0
             if not waiting:
@@ -225,7 +239,8 @@ def run(db, sites, bing_client=None, bing_sites=None, indexnow_client=None, dry_
                         log(f"[submit] {site}: Bing SubmitUrlBatch HTTP {code} {text} - stopping")
                         break
                     n_ok += len(chunk)
-                log(f"[submit] {site}: Bing API accepted {n_ok} URLs (daily quota {daily})")
+                log(f"[submit] {site}: Bing API accepted {n_ok} URLs (daily quota {daily}, monthly "
+                    f"{monthly if monthly is not None else 'not reported'})")
                 sent["bing"] = n_ok
             # Say what is left behind and why, unless the owner's own per-site limit is what held it back.
             if waiting and not dry_run and allowance < min(len(waiting), cap):

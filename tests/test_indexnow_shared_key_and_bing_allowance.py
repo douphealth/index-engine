@@ -263,6 +263,24 @@ class Submitting(KeysFile):
             result.returncode = 0
             self.assertEqual(submit.site_gate(SITE, items), items)
 
+    def test_gate_exit_one_with_its_full_verdict_still_passes_the_pass_lines(self):
+        ok, held = BASE + "/p0000/", BASE + "/p0001/"
+        items = [(ok, None), (held, None)]
+        out = f"PASS  {ok}\nBLOCK {held}  <- noindex\n\nSAFE TO SUBMIT: 1 of 2   (do not submit the BLOCK lines)\n"
+        with patch.dict(config.SITE_GATES, {SITE: Path(__file__)}):
+            for code, stdout, want in [(1, out, [(ok, None)]), (2, out, []), (1, f"PASS  {ok}\nPASS  {held}\n", []),
+                                       (1, out.replace("1 of 2", "1 of 3"), [])]:
+                result = submit.subprocess.CompletedProcess([], code, stdout=stdout)
+                with patch.object(submit.subprocess, "run", return_value=result):
+                    self.assertEqual(submit.site_gate(SITE, items), want, (code, stdout))
+
+    def test_a_monthly_allowance_bing_does_not_report_is_unknown_not_zero(self):
+        add_pages(self.db, 12)
+        bing = FakeBing(daily=100, monthly=None)
+        summary, _ = self.run_submit({}, bing=bing)
+        self.assertEqual(summary[SITE], {"bing": 12})
+        self.assertTrue(any("did not report a monthly allowance" in line for line in self.logs), self.logs)
+
     def test_nothing_waiting_asks_bing_nothing_and_says_so(self):
         add_pages(self.db, 5)
         bing = FakeBing(daily=100)

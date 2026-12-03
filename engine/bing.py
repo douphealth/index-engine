@@ -46,7 +46,12 @@ class BingClient:
 
     def quota(self, site_url):
         d = self._get("GetUrlSubmissionQuota", siteUrl=site_url) or {}
-        return int(d.get("DailyQuota") or 0), int(d.get("MonthlyQuota") or 0)
+        def num(v):
+            try:
+                return None if v is None else int(v)
+            except (TypeError, ValueError):
+                return None
+        return num(d.get("DailyQuota")), num(d.get("MonthlyQuota"))
 
     def submit(self, site_url, urls):
         r = self._send("SubmitUrlBatch", {"siteUrl": site_url, "urlList": urls}, timeout=120)
