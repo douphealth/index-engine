@@ -26,7 +26,7 @@ const find = (n, pred, out = []) => {
 };
 
 const MODEL = {
-  quality: "fair", auc: 0.795, forecast_quality: "no better than the site average", oof: { brier: 0.157, ece: 0.0431 },
+  quality: "fair", auc: 0.795, forecast_quality: "no better than a flat guess", oof: { brier: 0.157, ece: 0.0431 },
   live: { name: "base-v1", since: "2026-12-05T16:00:00+00:00", calibrated: false, calibrator: null,
     why: "The model the engine has always used; no other model has forecast Google's later verdicts better yet." },
   forecast: { evaluated_at: "2026-12-05T16:00:00+00:00", cut: "2026-11-28", n: 6605, indexed: 1021, brier: 0.1426, ece: 0.1037,
@@ -71,7 +71,7 @@ const results = (summary) => { const { P } = load(); return P.render("results", 
 test("the plan panel names the live model, why, the later-verdict check and every candidate", () => {
   const out = plan(MODEL), t = text(out);
   assert.match(t, /Live model: Standard since 5 Dec 2026\. The model the engine has always used/);
-  assert.match(t, /Checked against 6,605 pages Google judged after 28 Nov 2026: no better than the site average \(4% worse than each site's average\)/);
+  assert.match(t, /Checked against 6,605 pages Google judged after 28 Nov 2026: no better than a flat guess for every page \(the share of all pages indexed before then\), 4% worse\./);
   assert.match(t, /Standard, calibrated on the last 7 days of Google verdicts: waiting \(412 later verdicts so far\)/);
   assert.match(t, /Age by page type: rejected/);
   assert.match(t, /Age by page type, calibrated: passed, waiting for your approval of the new odds meaning/);
@@ -82,12 +82,17 @@ test("the plan panel names the live model, why, the later-verdict check and ever
   assert.match(t, /Standard, calibrated on the last 7 days of Google verdicts: waiting \(412 later verdicts so far\)\./, "no one-site words without the flag");
 });
 
-test("a skill at or below zero reads 'no better than the site average'; a positive one says how much better", () => {
+test("a skill at or below zero reads 'no better than a flat guess'; a positive one says how much better", () => {
   const worse = text(plan({ ...MODEL, forecast: { ...MODEL.forecast, skill: -0.03 } }));
-  assert.match(worse, /no better than the site average \(3% worse/);
+  assert.match(worse, /no better than a flat guess for every page \(the share of all pages indexed before then\), 3% worse\./);
   const better = text(plan({ ...MODEL, forecast: { ...MODEL.forecast, skill: 0.051 } }));
-  assert.match(better, /: 5% better than each site's average\./);
+  assert.match(better, /: 5% better than a flat guess for every page \(the share of all pages indexed before then\)\./);
   assert.doesNotMatch(better, /no better/);
+  const same = text(plan({ ...MODEL, forecast: { ...MODEL.forecast, skill: 0 } }));
+  assert.match(same, /no better than a flat guess for every page \(the share of all pages indexed before then\)\./);
+  // ST4: the comparison is ONE rate for all sites, so no line may claim a per-site average
+  for (const t of [worse, better, same]) assert.doesNotMatch(t, /site's average|site average/);
+  assert.match(worse, /for one flat rate for all sites/);
 });
 
 test("without a forecast the panel says it was not checked yet", () => {

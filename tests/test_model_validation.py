@@ -228,12 +228,15 @@ class SpecTests(unittest.TestCase):
         self.assertEqual(m0['names'], model.NAMES)
 
     def test_forecast_quality_words(self):
+        # ST4: the check compares with ONE flat rate for every page of every site, never each site's own average
         self.assertEqual(model.forecast_quality(None), 'not checked yet')
-        self.assertEqual(model.forecast_quality(0.05), 'better than the site average')
-        self.assertEqual(model.forecast_quality(0.02), 'about the site average')
-        self.assertEqual(model.forecast_quality(0.001), 'about the site average')
-        self.assertEqual(model.forecast_quality(0.0), 'no better than the site average')
-        self.assertEqual(model.forecast_quality(-0.032), 'no better than the site average')
+        self.assertEqual(model.forecast_quality(0.05), 'better than a flat guess')
+        self.assertEqual(model.forecast_quality(0.02), 'about the same as a flat guess')
+        self.assertEqual(model.forecast_quality(0.001), 'about the same as a flat guess')
+        self.assertEqual(model.forecast_quality(0.0), 'no better than a flat guess')
+        self.assertEqual(model.forecast_quality(-0.032), 'no better than a flat guess')
+        for skill in (None, 0.05, 0.01, -0.2):
+            self.assertNotIn('site', model.forecast_quality(skill))
 
 
 class ScoreTests(unittest.TestCase):
@@ -284,8 +287,8 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual([(c['name'], c['decision']) for c in meta['shadow']], [('calib-v1', 'passed_needs_owner')])
         self.assertNotIn('spec', store.get_meta(db, model.LIVE_META))
         self.assertIsNotNone(meta['forecast'], 'the live forecast row is read back')
-        self.assertIn(meta['forecast_quality'], ('better than the site average', 'about the site average',
-                                                 'no better than the site average'))
+        self.assertIn(meta['forecast_quality'], ('better than a flat guess', 'about the same as a flat guess',
+                                                 'no better than a flat guess'))
 
     def test_a_failing_shadow_test_does_not_stop_the_odds(self):
         db = portfolio_db()
@@ -383,7 +386,7 @@ class ScoreTests(unittest.TestCase):
         f = meta['forecast']
         self.assertEqual((f['n'], f['cut'], f['base_rate_brier']), (1200, '2026-11-25', 0.145))
         self.assertAlmostEqual(f['skill'], round(1 - 0.15 / 0.145, 4))
-        self.assertEqual(meta['forecast_quality'], 'no better than the site average')
+        self.assertEqual(meta['forecast_quality'], 'no better than a flat guess')
         self.assertEqual(meta['shadow'][0]['name'], 'agepost-v1')
         self.assertEqual(meta['shadow'][0]['decision'], 'waiting')
 

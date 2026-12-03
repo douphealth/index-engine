@@ -394,15 +394,20 @@ CAL_MAX_DAYS = 3                    # an older calibrator says too little about 
 STANDARD_WHY = "The model the engine has always used; no other model has forecast Google's later verdicts better yet."
 
 
+FLAT = "a flat guess"                # the forecast check's baseline: ONE rate for every page of every site
+
+
 def forecast_quality(skill):
-    """Plain words for the live model's forecast skill against the site average (1 - Brier / base-rate Brier)."""
+    """Plain words for the live model's forecast skill (1 - Brier / baseline Brier). The baseline is one flat guess for
+    every page of every site, the share of all training pages indexed before the cut (modeleval.daily's 'baseline'
+    row), not each site's own share: the words must not say 'site average'."""
     if skill is None:
         return "not checked yet"
     if skill > 0.02:
-        return "better than the site average"
+        return f"better than {FLAT}"
     if skill <= 0:
-        return "no better than the site average"
-    return "about the site average"
+        return f"no better than {FLAT}"
+    return f"about the same as {FLAT}"
 
 
 def _eval_rows(db, live_name):

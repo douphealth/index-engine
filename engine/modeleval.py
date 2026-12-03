@@ -609,7 +609,8 @@ def daily(db, lab, live_name, specs, now=None, B=2000, since=None):
                 out = {"brier": _r(brier(y, const)), "ece": _r(ece(y, const)[0]), "rate": _r(rate)}
                 rows.append(_row(stamp, "baseline" if cut == week_ago else f"baseline@{cut}", "baseline", cut, len(train),
                                  test, out, decision="baseline",
-                                 reason=f"a constant {rate:.4f} (the share indexed before the cut)"))
+                                 reason=f"one constant {rate:.4f} for every page of every site (the share of all "
+                                        "training pages indexed before the cut)"))
             baselines[cut] = out
         return baselines[cut]
 

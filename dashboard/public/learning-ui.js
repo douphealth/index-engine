@@ -36,12 +36,15 @@
   const modelName = (name) => MODEL[name] || "a newer model";
 
   /* ------------------------------------------------------------------ Plan: the model check */
+  // The check's baseline is ONE flat guess for every page of every site (the share of all pages indexed before then),
+  // not each site's own share (engine/modeleval.py daily, 'baseline' row).
+  const FLAT = "a flat guess for every page (the share of all pages indexed before then)";
   function forecastLine(f) {
     if (!f || !num(f.skill) || !num(f.n)) return "Not checked against later verdicts yet.";
     const head = `Checked against ${fmt(f.n)} pages Google judged after ${day(f.cut) || "the last check"}: `;
     const x = Math.round(f.skill * 100);
-    if (f.skill <= 0) return `${head}no better than the site average (${x < 0 ? `${-x}% worse than` : "the same as"} each site's average).`;
-    return `${head}${x}% better than each site's average.`;
+    if (f.skill <= 0) return `${head}no better than ${FLAT}${x < 0 ? `, ${-x}% worse` : ""}.`;
+    return `${head}${x}% better than ${FLAT}.`;
   }
 
   function candidateLine(c) {
@@ -62,7 +65,7 @@
     const r4 = (x) => (num(x) ? x.toFixed(4) : "–");
     const r3 = (x) => (num(x) ? x.toFixed(3) : "–");
     if (f) rows.push(`Live model on ${fmt(f.n)} later verdicts (${fmt(f.indexed)} indexed) from ${f.cut || "–"}: Brier ${r4(f.brier)} ` +
-      `against ${r4(f.base_rate_brier)} for each site's average, ECE ${r4(f.ece)}, AUC ${r3(f.auc)}, within-site AUC ${r3(f.auc_within_site)}.`);
+      `against ${r4(f.base_rate_brier)} for one flat rate for all sites, ECE ${r4(f.ece)}, AUC ${r3(f.auc)}, within-site AUC ${r3(f.auc_within_site)}.`);
     if (m.oof) rows.push(`Random 5-fold check on all verdicts: Brier ${r4(m.oof.brier)}, ECE ${r4(m.oof.ece)}.`);
     const live = m.live || {};
     if (live.calibrated && live.calibrator) rows.push(`Calibrator a=${r3(live.calibrator.a)}, b=${r3(live.calibrator.b)} ` +
