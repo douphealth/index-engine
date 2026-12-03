@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from engine import bing, links, store
+from engine import bing, brain, config, links, publish, recovery, store, util
 
 NEW_TABLES = {
     "aeo_pages": ["url", "version", "digest", "extracted_at", "changed_at", "data", "terms"],
@@ -203,6 +203,102 @@ class BingNinetyDays(unittest.TestCase):
         bing.store_page_trend(db, "a.example", {url: {days[0]: (2, 3)}})
         self.assertEqual({r[0]: r[1] for r in db.execute("SELECT url, b_90 FROM page_trend")},
                          {url: 2, known: 0})
+
+
+ROOT = Path(__file__).resolve().parents[1]
+# shared_contracts section 2: each anchor line, exactly as a wave-2 package replaces it, and the line it follows (+1)
+# or precedes (-1).
+HOOKS = {
+    "engine/brain.py": [("    # hook:diagnose", -1, "    pruned, demoted = prune_targets(db, results), demoted_sites(results)"),
+                        ("    # hook:learning", -1, "    meta, actions, gains, potential = model.score("),
+                        ("        # hook:keywords", 1, '        res["opportunities"] = opportunities.analyze('),
+                        ("        # hook:aeo", 1, '        res["ai_access"] = aiaccess.summary(db, site)'),
+                        ("    # hook:value", 1, "    link_sources(actions, results)")],
+    "indexengine.py": [("            # hook:ledger-measure", 1, "            measured.measure(db, gclient, props)"),
+                       ("            # hook:llms", 1, "            aiaccess.run(db, sites)"),
+                       ("            # hook:revenue", 1, "            crawl.pull(db, sites)")],
+}
+SITE = "a.test"
+
+
+def memory_db():
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.executescript(store.SCHEMA)
+    for migration in store.MIGRATIONS:
+        try:
+            db.execute(migration)
+        except sqlite3.OperationalError:
+            pass
+    return db
+
+
+def decision(slug, **extra):
+    return {"id": f"diagnose:{SITE}:{slug}", "producer": "diagnose", "kind": "indexation", "site": SITE,
+            "url": f"https://{SITE}/{slug}/", "title": f"Fix {slug}", "why": "Google has not indexed it.",
+            "evidence": [{"label": "Google", "value": "Crawled, not indexed", "source": "gsc_inspection", "at": None}],
+            "impact": {"value": 1, "unit": "pages_indexed", "low": 0, "high": 1, "confidence": "low",
+                       "basis": "One page."}, **extra}
+
+
+class AnalysisHooks(unittest.TestCase):
+    """brain.analyze gathers the decisions the producers put in results[site]['decisions'], publish validates them, and
+    every hook line sits where the contract says, once."""
+
+    def setUp(self):
+        self.db = memory_db()
+        self.addCleanup(self.db.close)
+        now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+        for k, path in enumerate(("/", "/tents/", "/stoves/")):
+            url, at = f"https://{SITE}{path}", (now - dt.timedelta(days=2 + k)).isoformat()
+            self.db.execute("INSERT INTO urls(url, site, kind, in_sitemap, in_wp, first_seen, published) "
+                            "VALUES(?,?,'post',1,1,?,?)", (url, SITE, at, at))
+            self.db.execute("INSERT INTO audits(url, checked_at, status, hops, ctype, noindex, robots_google, robots_bing, "
+                            "canonical_state, title, h1, words, sketch, out_links) "
+                            "VALUES(?,?,200,0,'text/html',0,1,1,'self',?,?,900,'[]',0)", (url, at, path, path))
+            self.db.execute("INSERT INTO gsc(url, inspected_at, coverage) VALUES(?,?,?)",
+                            (url, at, "Crawled - currently not indexed"))
+        self.db.commit()
+
+    def analyze(self):
+        with patch.object(brain, "_wp_sites", lambda sites: set()):
+            return brain.analyze(self.db, [SITE])
+
+    def test_without_a_producer_there_are_no_decisions(self):
+        results, intel = self.analyze()
+        self.assertEqual(intel["decisions"], [])
+        self.assertIn(SITE, results)
+
+    def test_a_producer_decision_reaches_the_summary_after_clean(self):
+        real = recovery.analyze
+
+        def producing(db, site, res):
+            res.setdefault("decisions", []).extend([decision("tents", tier=1), decision("stoves", url="https://elsewhere.test/x/"),
+                                                    decision("tents", tier=3)])
+            return real(db, site, res)
+        with patch.object(recovery, "analyze", producing):
+            results, intel = self.analyze()
+        self.assertEqual([d["id"] for d in intel["decisions"]], [f"diagnose:{SITE}:tents", f"diagnose:{SITE}:stoves",
+                                                                  f"diagnose:{SITE}:tents"])
+        with patch.object(config, "SITES", [SITE]):
+            summary, _, _ = publish.build(self.db, results, util.now_iso(), {}, (), intel)
+        self.assertEqual(summary["decisions_schema"], 1)
+        self.assertEqual([(d["id"], d["tier"]) for d in summary["decisions"]], [(f"diagnose:{SITE}:tents", 1)],
+                         "a URL on another site is left out and the first of two equal ids is kept")
+        self.assertFalse(summary["decisions"][0]["owner_only"])
+
+    def test_every_hook_line_is_in_place_once(self):
+        found = []
+        for name, hooks in HOOKS.items():
+            lines = (ROOT / name).read_text(encoding="utf-8").splitlines()
+            for anchor, where, neighbour in hooks:
+                self.assertEqual(lines.count(anchor), 1, anchor)
+                i = lines.index(anchor)
+                self.assertTrue(lines[i - where].startswith(neighbour), f"{anchor!r} next to {neighbour!r}")
+                found.append(anchor.strip())
+        anywhere = [line.strip() for p in [*sorted((ROOT / "engine").glob("*.py")), ROOT / "indexengine.py"]
+                    for line in p.read_text(encoding="utf-8").splitlines() if line.strip().startswith("# hook:")]
+        self.assertEqual(sorted(anywhere), sorted(found), "no other hook lines")
 
 
 if __name__ == "__main__":

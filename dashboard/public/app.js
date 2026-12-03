@@ -1002,6 +1002,8 @@ const OPP_KIND = {
   split: ["Your pages compete with each other", "Two or more of your pages share one search's impressions and none reaches the top 3."],
   engine_gap: ["Ranks on Bing, missing on Google", "Bing shows the page in its top 8 for a search. Google has not indexed the page, or has it indexed and reports it far lower or not at all for that search. One engine already ranks it, so the page can rank."],
 };
+// A kind an area module adds is named by that module (panels.js registerKind); null when nobody names it.
+const oppKind = (kind) => OPP_KIND[kind] || (globalThis.IEPanels ? IEPanels.kindLabel(kind) : null);
 const SEARCH_BOTS = [["Googlebot", "Google"], ["bingbot", "Bing"], ["OAI-SearchBot", "ChatGPT search"],
   ["ChatGPT-User", "ChatGPT browsing"], ["Claude-SearchBot", "Claude search"], ["Claude-User", "Claude browsing"],
   ["PerplexityBot", "Perplexity search"], ["Perplexity-User", "Perplexity browsing"]];
@@ -1114,7 +1116,8 @@ function viewResults() {
     growthCard, indexCard, experimentCard(), crawlAfterCard(),
     rows.length ? h("div", { class: "card stack" }, h("h2", { text: "Measured pages" }), h("div", { class: "tablewrap" }, h("table", {},
       h("thead", {}, h("tr", {}, ...["Page", "Before the link", "Links", "First link", "Result"].map((x, i) => h("th", { class: i === 2 ? "n hide-sm" : i === 1 || i === 3 ? "hide-sm" : null, text: x })))),
-      h("tbody", {}, ...rows)))) : null);
+      h("tbody", {}, ...rows)))) : null,
+    globalThis.IEPanels ? IEPanels.render("results", { summary: S.summary, h }) : null);
 }
 
 async function viewGrowth(params) {
@@ -1128,11 +1131,14 @@ async function viewGrowth(params) {
   const opp = (s) => s.opportunities || null;
   const withOpp = sites.filter((s) => opp(s) && opp(s).pairs);
   const ai = aiAccessCard(sites);
+  const ctx = { summary: S.summary, sites, h, loadSite };
+  const more = globalThis.IEPanels ? IEPanels.render("growth", ctx) : [];
   if (!withOpp.length) {
-    return h("div", { class: "stack" }, intro, h("div", { class: "card empty", text: "No search-query data yet. The next daily run reads Google's query report; Bing's per-page queries are read a few pages at a time every 10 minutes." }), ai);
+    return h("div", { class: "stack" }, intro, h("div", { class: "card empty", text: "No search-query data yet. The next daily run reads Google's query report; Bing's per-page queries are read a few pages at a time every 10 minutes." }), ai, ...more);
   }
   const order = [...withOpp].sort((a, b) => (opp(b).gain || 0) - (opp(a).gain || 0));
   const chosen = withOpp.some((s) => s.site === v.site) ? v.site : order[0].site;
+  ctx.site = chosen;                       // an area module's opportunity card also gets the site shown
   const open = (site) => { location.hash = `#/growth?site=${encodeURIComponent(site)}`; };
   const rows = order.map((s) => {
     const o = opp(s), cov = o.coverage || {};
@@ -1155,16 +1161,18 @@ async function viewGrowth(params) {
 
   const data = await loadSite(chosen, "opportunities");
   const all = ((data && data.opportunities) || {}).items || [];
-  const counts = Object.fromEntries(Object.keys(OPP_KIND).map((k) => [k, all.filter((x) => x.kind === k).length]));
+  const kinds = [...new Set([...Object.keys(OPP_KIND), ...all.map((x) => x.kind)])].filter((k) => oppKind(k));
+  const counts = Object.fromEntries(kinds.map((k) => [k, all.filter((x) => x.kind === k).length]));
   const kind = counts[v.kind] ? v.kind : "";
   const items = kind ? all.filter((x) => x.kind === kind) : all;
-  const filter = seg([["", `All ${all.length}`], ...Object.entries(OPP_KIND).filter(([k]) => counts[k]).map(([k, [title]]) => [k, `${title} ${counts[k]}`])],
+  const filter = seg([["", `All ${all.length}`], ...kinds.filter((k) => counts[k]).map((k) => [k, `${oppKind(k)[0]} ${counts[k]}`])],
     kind, (k) => { v.kind = k; v.shown = SHOW_STEP; render(); }, "Kind of opportunity");
   const pageLink = (u, title) => h("a", { href: `#/site/${encodeURIComponent(chosen)}?q=${encodeURIComponent(shortPath(u))}`, text: decodeEntities(title || "") || shortPath(u) || "/" });
   const query = (x, q) => h("div", { class: "small" }, h("span", { text: `“${q.query}”` }),
     h("span", { class: "muted tiny", text: `  position ${q.pos}, ${plural(q.impr, "impression")}, ${plural(q.clicks, "click")}` +
       (x.kind === "engine_gap" && x.google === "indexed" ? (q.google_pos != null ? `; Google position ${q.google_pos}` : "; no Google impressions") : "") }));
   const card = (x) => {
+    const c = globalThis.IEPanels && IEPanels.card(x.kind, x, ctx); if (c) return c;
     const tip = h("details", { class: "why" }, h("summary", { text: "What to do" }), h("div", { text: x.advice }));
     if (x.kind === "split") {
       return h("article", { class: "qcard" }, h("div", { class: "qcard-head" }, h("span", { text: `“${x.query}”` })),
@@ -1181,7 +1189,7 @@ async function viewGrowth(params) {
     const nOpen = lk.filter((l) => l.status === "proposed" || l.status === "approved").length;
     const clicks = qs.reduce((n, q) => n + (q.clicks || 0), 0) || x.clicks || 0;
     return h("article", { class: "qcard" }, h("div", { class: "qcard-head" }, pageLink(x.url, x.title)),
-      h("div", { class: "row small", style: { gap: "4px 6px" } }, h("span", { class: "chip", text: ENGINE[x.src] || x.src }), h("span", { class: "chip", text: OPP_KIND[x.kind][0] }),
+      h("div", { class: "row small", style: { gap: "4px 6px" } }, h("span", { class: "chip", text: ENGINE[x.src] || x.src }), h("span", { class: "chip", text: (oppKind(x.kind) || ["Opportunity"])[0] }),
         nApplied || nOpen ? h("a", { class: "tiny", href: `#/links?site=${encodeURIComponent(chosen)}`, text: `Internal links: ${nApplied} applied${nOpen ? `, ${nOpen} waiting` : ""}` }) : null),
       h("div", { class: "small muted", text: `Position ${x.pos} · ${plural(x.impr_total || x.impr, "impression")} · ${plural(clicks, "click")}` }),
       x.kind === "engine_gap"
@@ -1205,7 +1213,7 @@ async function viewGrowth(params) {
       "\"Rarely clicked\" is listed only when the page gets under half the usual rate and the shortfall has less than a 2% chance of being luck. " +
       "Searches for the site's own name and searches with no letters (\"17-8\") are left out. Nothing here is changed automatically." }));
   // The chosen site first (tapping a row of the table below opens it here, at the top), then every site.
-  return h("div", { class: "stack" }, intro, detail, h("h3", { text: "Every site", style: { margin: "6px 0 0" } }), table, method, ai);
+  return h("div", { class: "stack" }, intro, detail, h("h3", { text: "Every site", style: { margin: "6px 0 0" } }), table, method, ai, ...more);
 }
 
 /* A compact traffic card for the Analytics page. */
@@ -1340,7 +1348,8 @@ async function viewSite(site, params) {
     h("div", { class: "card" }, h("h2", { text: "Diagnosis" }),
       h("ul", { class: "diag" }, ...((meta.diagnosis || []).length ? meta.diagnosis : [["ok", "Nothing to flag."]]).map(([k, m]) => h("li", { class: k, text: m })))),
     h("h3", { text: "URLs" }), bucketBar(meta.counts, pick, v.bucket), controls, tableBox,
-    linkPlan(data));
+    linkPlan(data),
+    globalThis.IEPanels ? IEPanels.render("site", { site, s: meta, summary: S.summary, h, loadSite, params }) : null);
   return wrap;
 }
 
@@ -1375,7 +1384,8 @@ function detailRow(site, meta, r, col, st, redraw) {
       st.ignored ? h("button", { class: "btn small", onclick: () => act("unignore") }, "Stop ignoring")
         : h("button", { class: "btn small", title: "Hide from work lists and never submit", onclick: () => act("ignore") }, "Ignore"),
       st.requested_at ? h("span", { class: "chip", text: `requested ${rel(st.requested_at)}` }) : null),
-    note, h("div", {}, h("button", { class: "btn small", onclick: () => act("note", { note: note.value }) }, "Save note")))));
+    note, h("div", {}, h("button", { class: "btn small", onclick: () => act("note", { note: note.value }) }, "Save note")),
+    globalThis.IEPanels ? IEPanels.render("siteRow", { site, row: Object.fromEntries(Object.entries(col).map(([c, i]) => [c, r[i]])), h, loadSite }) : null)));
 }
 
 function linkPlan(data) {
@@ -1461,7 +1471,8 @@ function viewPlan(params) {
       drivers.length ? h("ul", { class: "plain small" }, ...drivers.map((d) => h("li", {},
         h("span", { class: d.direction === "raises" ? "good" : "bad", text: d.direction === "raises" ? "▲ " : "▼ " }),
         `${DRIVER[d.feature]} → ${d.direction === "raises" ? "higher" : "lower"} odds`))) : null,
-      h("p", { class: "muted tiny", style: { margin: 0 }, text: "Correlations, not proof of cause. Action scenarios are heuristics, not guaranteed gains." })));
+      h("p", { class: "muted tiny", style: { margin: 0 }, text: "Correlations, not proof of cause. Action scenarios are heuristics, not guaranteed gains." }),
+      globalThis.IEPanels ? IEPanels.render("plan", { summary: S.summary, h }) : null));
 
   const doIt = (a) => {
     if (a.action === "request") {
@@ -2623,6 +2634,7 @@ async function viewPages(params) {
         } }, "Re-audit website")),
       h("dl", { class: "small", style: { display: "grid", gridTemplateColumns: "minmax(0, 11em) minmax(0, 1fr)", gap: "2px 12px", margin: 0 } },
         ...facts.flatMap(([k, x]) => [h("dt", { class: "muted", text: k }), h("dd", { style: { margin: 0 }, text: x })])),
+      globalThis.IEPanels ? IEPanels.render("urlDetail", { site: row.site, row, h, loadSite }) : null,
       h("div", { class: "small" }, h("b", { text: "Follow-up: " }), row.followup.label, h("span", { class: "muted", text: ". A later observation does not prove the action caused it." })),
       h("div", { class: "qcard-actions" },
         h("button", { class: "btn", type: "button", onclick: () => save(row, row.ignored ? "unignore" : "ignore", {}, row.ignored ? "No longer ignored." : "Ignored: hidden from work lists and never submitted.") },
