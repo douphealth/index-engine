@@ -118,6 +118,39 @@ def inspection_stale_after(state):
     return 2 * config.REINSPECT_DAYS.get(state or "other", 10)
 
 
+def last_impression_day(r, x):
+    """The latest day the page's Google impressions can be on (a date), or None when nothing places them. Two bounds:
+    page_trend's end (impr_end: the end of the last 28-day window the page had impressions in), and the end of the 90
+    days of Search data (pulled at gsc_at, ending two days before the pull's local date, so at most the day before its
+    UTC date), less the last EVIDENCE_DAYS when those hold none."""
+    out = []
+    try:
+        if r["impr_end"]:
+            out.append(dt.date.fromisoformat(str(r["impr_end"])[:10]))
+    except ValueError:
+        pass
+    pulled = parse_ts(x.get("gsc_at"))
+    if pulled:
+        end = pulled.date() - dt.timedelta(days=1)
+        out.append(end if r["recent"] else end - dt.timedelta(days=config.EVIDENCE_DAYS))
+    return min(out) if out else None
+
+
+def impressions_after(r, x, inspected_at):
+    """True when the page's Google impressions can be from a day after its inspection: only those contradict the
+    verdict (GR5). Impressions that all predate it are older news than the verdict."""
+    last, seen = last_impression_day(r, x), parse_ts(inspected_at)
+    return bool(last and seen and last > seen.date())
+
+
+def repeated(hist, inspected_at, st):
+    """True when the inspection before the latest one gave the same verdict (st): Google was asked again and said the
+    same, so impressions no longer make the verdict outdated and the page is not re-inspected every day for them."""
+    seen = parse_ts(inspected_at)
+    before = [cov for at, cov in hist if seen and parse_ts(at) and parse_ts(at) < seen]
+    return bool(before) and state_of(before[-1]) == st
+
+
 # ---------------------------------------------------------------- what the site knows (one read per source)
 
 def history(db, site):
@@ -394,9 +427,10 @@ def decide(r, flags, x, ctx):
     contra = []
     if seen_after:
         contra.append(("crawler", c["g_ok_last"], f"Verified Googlebot fetched it on {c['g_ok_last']}, after the inspection of {insp_day}"))
-    if st in ("unknown", "discovered") and r["gsc_impr"]:
+    if st in ("unknown", "discovered") and r["gsc_impr"] and impressions_after(r, x, r["inspected_at"])             and not repeated(hist, r["inspected_at"], st):
         contra.append(("google_search", x.get("gsc_at") or r["impr_end"],
-                       f"{r['gsc_impr']} Google impressions in {config.PERF_DAYS} days contradict '{r['coverage']}'"))
+                       f"{r['gsc_impr']} Google impressions in {config.PERF_DAYS} days, up to "
+                       f"{last_impression_day(r, x)}, contradict '{r['coverage']}'"))
     if contra:                                          # the contradictions are this cause's own evidence
         return out("insufficient", "VERDICT_OUTDATED", "medium", "Google's last verdict is older than other Google evidence.",
                    "Re-inspect it before acting (no submission).", "inspection", (), contra)

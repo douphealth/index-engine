@@ -218,7 +218,8 @@ class Diagnose(unittest.TestCase):
     def test_an_unknown_verdict_older_than_other_google_evidence_is_outdated(self):
         f, s = self.f, "one.test"
         fetched = f.page(s, coverage=UNKNOWN, inspected=5)
-        shown = f.page(s, coverage=UNKNOWN, inspected=5, gsc_impr=40)
+        shown = f.page(s, coverage=UNKNOWN, inspected=5, gsc_impr=40, recent=10)
+        self.trend(shown, 1)                                                     # impressions up to yesterday's data
         plain = f.page(s, coverage=UNKNOWN, inspected=5, published=5)
         f.telemetry(s, days=10, hits=[(fetched, 2, 200), (plain, 7, 200)])
         f.run(s)
@@ -227,6 +228,44 @@ class Diagnose(unittest.TestCase):
             self.assertEqual((got["cls"], got["cause"], got["confidence"]), ("insufficient", "VERDICT_OUTDATED", "medium"))
             self.assertIn("no submission", got["cause_action"])
         self.assertNotEqual(f.row(plain)["cause"], "VERDICT_OUTDATED", "fetched before the inspection: no contradiction")
+
+    def trend(self, url, end_days_ago, impr=10):
+        self.f.db.execute("INSERT INTO page_trend(url, site, gi_now, g_end) VALUES(?,?,?,?)",
+                          (url, url.split("/")[2], impr, day(end_days_ago)))
+
+    def test_only_impressions_after_the_inspection_contradict_it(self):
+        """GR5: any impression in 90 days made an 'unknown'/'discovered' verdict outdated, even when every impression
+        predated the inspection, which kept the page off the request list and re-inspected it every day."""
+        f, s = self.f, "one.test"
+        DISCOVERED = "Discovered - currently not indexed"
+        before = f.page(s, coverage=DISCOVERED, inspected=1, gsc_impr=60, gsc_clicks=4)     # none in the last 14 days
+        self.trend(before, 59)                                                             # the last ones by 5 Oct
+        inside = f.page(s, coverage=UNKNOWN, inspected=5, gsc_impr=40, recent=10)          # 10 in the 14 days before
+        self.trend(inside, 1)
+        newer = f.page(s, coverage=UNKNOWN, inspected=1, gsc_impr=40, recent=10)           # inspected after the data end
+        self.trend(newer, 2)
+        f.run(s)
+        self.assertNotEqual(f.row(before)["cause"], "VERDICT_OUTDATED", "all its impressions predate the inspection")
+        self.assertNotIn("no submission", f.row(before)["cause_action"])
+        self.assertNotEqual(f.row(newer)["cause"], "VERDICT_OUTDATED", "the Search data ends before the inspection")
+        got = f.row(inside)
+        self.assertEqual(got["cause"], "VERDICT_OUTDATED", "impressions up to yesterday's data can be after it")
+        self.assertTrue(any(e["src"] == "google_search" and e["dir"] == "+" and f"up to {day(1)}" in e["fact"]
+                            for e in got["evidence"]), got["evidence"])
+
+    def test_a_reinspection_that_repeats_the_verdict_ends_the_contradiction(self):
+        """GR5: re-inspected because of its impressions, a page Google still calls unknown is judged on that verdict, no
+        longer held off the request list and re-read every day (gearuptofit /watch-match/ read 'unknown' 4 times)."""
+        f, s = self.f, "one.test"
+        DISCOVERED = "Discovered - currently not indexed"
+        again, changed = (f.page(s, coverage=UNKNOWN, inspected=5, gsc_impr=40, recent=10) for _ in range(2))
+        for u in (again, changed):
+            self.trend(u, 1)
+        f.history(again, (12, UNKNOWN), (5, UNKNOWN))
+        f.history(changed, (12, DISCOVERED), (5, UNKNOWN))
+        f.run(s)
+        self.assertNotEqual(f.row(again)["cause"], "VERDICT_OUTDATED")
+        self.assertEqual(f.row(changed)["cause"], "VERDICT_OUTDATED", "a different earlier verdict is no repeat")
 
     def test_age_newness_needs_positive_evidence(self):
         f = self.f
