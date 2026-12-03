@@ -12,7 +12,7 @@ import re
 import sqlite3
 from collections import Counter
 
-from . import config, crawl, doctor, linkgaps, opportunities, recovery, report, sitemaps, store
+from . import actioncards, config, crawl, doctor, linkgaps, opportunities, recovery, report, sitemaps, store
 from .triage import BLOCKERS
 from .util import log
 
@@ -128,6 +128,7 @@ def build(db, results, generated_at, submitted=None, disabled=(), intel=None):
     intel = intel or {}
     sites, tables, requests_ = [], {}, []
     glinks = report.result_links(db)
+    seen_at = {}                # url -> evidence_at, from the rows each site table already reads
     order = {s: i for i, s in enumerate(config.SITES)}
     for site in sorted(results, key=lambda s: order.get(s, len(order))):
         res = results[site]
@@ -183,6 +184,7 @@ def build(db, results, generated_at, submitted=None, disabled=(), intel=None):
             "lastmod_trusted": sitemaps.lastmod_trusted(meta) if meta.get("lastmod_health") else None,
             "diagnosis_mix": mix,
             "aeo": (res.get("aeo") or {}).get("summary"),
+            "freshness": actioncards.site_freshness(db, site),
         })
         cell = lambda r, c: ((fetched_by.get(r["url"]) or {}).get(CRAWL_COLS[c]) if c in CRAWL_COLS else r[c])  # noqa: E731
         tables[site] = {"site": site, "generated_at": generated_at, "schema_version": 2, "cols": COLS,
@@ -201,9 +203,11 @@ def build(db, results, generated_at, submitted=None, disabled=(), intel=None):
             tables[site]["_diagnosis"] = evidence             # uploaded only as the site:<s>:diagnosis part
         titles = {r["url"]: r["title"] for r in rows}
         odds = {r["url"]: r["odds"] for r in rows}
+        seen_at.update((r["url"], actioncards.evidence_at(r)) for r in rows)
         for m in res["manual"]:
             requests_.append({"site": site, "url": m["url"], "bucket": m["bucket"], "value": m["value"], "odds": odds.get(m["url"]),
-                              "title": titles.get(m["url"]) or "", "link": report.inspect_link(meta.get("gsc_property"), m["url"], glinks.get(m["url"]))})
+                              "title": titles.get(m["url"]) or "", "link": report.inspect_link(meta.get("gsc_property"), m["url"], glinks.get(m["url"])),
+                              "evidence_at": seen_at.get(m["url"]) or actioncards.evidence_at({})})
 
     imp = intel.get("impact") or {}
     series = {}
@@ -219,7 +223,16 @@ def build(db, results, generated_at, submitted=None, disabled=(), intel=None):
                "full_run_at": full_at, "full_run_trigger": full_trigger,
                "model": intel.get("model"), "impact": imp, "results": intel.get("results"),
                "experiment": intel.get("experiment"), "crawl_after": intel.get("crawl_after"),
-               "actions": [dict(a, gsc_link=glinks.get(a.get("url"))) for a in intel.get("actions") or []]}
+               "actions": [dict(a, gsc_link=glinks.get(a.get("url")),
+                                evidence_at=seen_at.get(a.get("url")) or actioncards.evidence_at({}))
+                           for a in intel.get("actions") or []],
+               # v3 (shared contracts 3g-3j): validated decisions, the engine's changes and what followed, the ranked
+               # opportunities and the owner's revenue data. Every key may be missing in an older payload.
+               "decisions_schema": actioncards.DECISIONS_SCHEMA,
+               "decisions": actioncards.clean(intel.get("decisions"), config.SITES, disabled),
+               "verification": actioncards.verification(db),
+               "ranked": intel.get("ranked"),
+               "revenue": actioncards.clean_revenue(intel.get("revenue"))}
     return summary, tables, run_totals(sites, submitted, imp)
 
 

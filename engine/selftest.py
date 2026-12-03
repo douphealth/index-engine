@@ -554,6 +554,11 @@ def main():
           "scored pages get odds; best actions include links for a stuck page")
     check({"gained", "lost", "requests", "links", "bing"} <= set(intel["impact"]), "impact report built")
     summ3, tabs3, _ = publish.build(db, res3, util.now_iso(), {}, (), intel)
+    ver3 = summ3.get("verification") or {}
+    check(ver3.get("cols") == ["kind", "id", "site", "url", "applied_at", "status", "live", "inspected_at", "google"]
+          and isinstance(ver3.get("rows"), list) and all(len(r) == 9 for r in ver3["rows"])
+          and summ3.get("decisions_schema") == 1 and isinstance(summ3.get("decisions"), list),
+          "the payload carries the verification table (9 columns) and the decision list")
     s3 = summ3["sites"][0]
     rec3, prune3 = s3["recovery"], {urlsplit(x["url"]).path: x for x in tabs3[base]["prune"]}
     check(rec3 and rec3["state"] in recovery.VIS_STATES and set(rec3["totals"]) == set(recovery.DECISIONS)
