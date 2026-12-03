@@ -29,7 +29,7 @@ WORKERS = 10
 CF_API = "https://api.cloudflare.com/client/v4"
 TASK = "Index Engine"
 FINE = ("ok", "login_ok", "not_applicable", "not_needed", "configured")    # every other status carries 'fix'
-SITE_COLUMNS = ("google", "bing", "indexnow", "wordpress", "cf_analytics", "cf_dns")
+SITE_COLUMNS = ("google", "bing", "indexnow", "wordpress", "cf_analytics", "cf_dns", "ga4")
 # WordPress sites whose REST API discovery cannot see yet (config.py: "WordPress (CyberPanel)"). A site whose meta
 # says wp, or that is in wp.SITE_DIRS, counts as WordPress as well.
 WORDPRESS_BY_CONFIG = {"outdoormisting.com"}
@@ -521,6 +521,16 @@ def _site_row(site, meta, results, gsc, bing_entries, cf, source):
         st = onboarding.get(engine_name)
         if st and st.get("state") != "done" and row[engine_name] != "ok":
             detail[engine_name] = f"Onboarding {st.get('state')}: {st.get('note') or ''}".strip()
+    # Google Analytics (engine/ga4.py): what the last full run found; this check makes no Analytics call of its own.
+    ga4 = meta.get("ga4") if isinstance(meta.get("ga4"), dict) else {}
+    row["ga4"] = str(ga4.get("state") or "unverified")
+    if row["ga4"] not in ("ok", "unverified"):
+        from .publish import GA4_FIX                    # one fix text for the dashboard's setup list and this check
+        detail["ga4"] = str(ga4.get("why") or "")[:200]
+        fix["ga4"] = GA4_FIX.get(row["ga4"]) or "Google Analytics could not be read; the next daily run tries again."
+    elif row["ga4"] == "unverified":
+        detail["ga4"] = "The engine has not looked for this site's Google Analytics property yet"
+        fix["ga4"] = "The next daily run looks for it; nothing to do unless it reports a problem."
     for col in SITE_COLUMNS:
         if row[col] not in FINE and not fix.get(col):
             fix[col] = FIX["unverified"] if row[col] in ("unverified", "configured") else (
