@@ -143,6 +143,22 @@ test("compliance 0.087 gives the low-compliance sentence; a CACE gives its effec
   assert.match(e, /Content cleanups: 42% .*; not measured yet; first pages measurable from 6 Jan 2027/);
 });
 
+test("an impossible or too uncertain effect is not shown as a result, and the measured share is said when it differs", () => {
+  const exp = {
+    link: { enrolled: { treat: 155, hold: 21 }, compliance: { treat: 0.3, hold: 0 }, compliance_measured: { treat: 0.25, hold: 0 },
+      cace: 0.75, cace_ci: [-0.33, 1.5], cace_reason: "its 90% range is still too wide to use", ready: false },
+    cleanup: { enrolled: { treat: 228, hold: 26 }, compliance: { treat: 0.423, hold: 0 }, compliance_measured: { treat: 0.423, hold: 0 },
+      cace: null, cace_ci: null, ready: false,
+      cace_reason: "the two groups differ by +93 points, more than the change could explain when only 42% more of the offered pages got it, so the comparison is not used" },
+    _meta: { min_compliance: 0.2 },
+  };
+  const t = text(results({ results: { ledger: LEDGER }, experiment: exp }));
+  assert.match(t, /Internal links: 30% of the offered pages got the change \(held back: 0%\); of the pages measured so far, 25% \(held back: 0%\); effect on the pages that got it: \+75 points \(90% range -33 points to \+150 points\); not used yet: its 90% range is still too wide to use\./);
+  assert.match(t, /Content cleanups: 42% of the offered pages got the change \(held back: 0%\); the two groups differ by \+93 points, more than the change could explain .*so the comparison is not used\./);
+  assert.doesNotMatch(t, /Content cleanups[^.]*of the pages measured so far/, "equal shares are said once");
+  assert.doesNotMatch(t, /\+219 points|not measured yet; first/);
+});
+
 test("an empty or missing ledger reads 'No action measured yet'", () => {
   assert.match(text(results({ results: { ledger: { kinds: {}, counts: {} } } })), /No action measured yet\./);
   assert.match(text(results({})), /No action measured yet\./);

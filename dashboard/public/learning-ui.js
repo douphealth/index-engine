@@ -153,13 +153,23 @@
       const x = (exp || {})[k];
       if (!x || !x.compliance) continue;
       const ct = x.compliance.treat, ch = x.compliance.hold;
-      const got = num(ct) ? `${pct(ct)} of the offered pages got the change${num(ch) ? ` (held back: ${pct(ch)})` : ""}` : "no offered page measured yet";
+      // The effect divides by the share among the MEASURED pages (compliance_measured); when it differs from the share
+      // of every enrolled page, both are said.
+      const m = x.compliance_measured || {}, mt = m.treat, mh = m.hold;
+      const differs = num(mt) && (Math.round(mt * 100) !== Math.round((num(ct) ? ct : -1) * 100) ||
+        Math.round((num(mh) ? mh : 0) * 100) !== Math.round((num(ch) ? ch : 0) * 100));
+      const got = (num(ct) ? `${pct(ct)} of the offered pages got the change${num(ch) ? ` (held back: ${pct(ch)})` : ""}` : "no offered page measured yet") +
+        (differs ? `; of the pages measured so far, ${pct(mt)}${num(mh) ? ` (held back: ${pct(mh)})` : ""}` : "");
       // Compliance is known before any outcome: a gap under the minimum is said at once, not only once measured.
       const minComp = num(((exp || {})._meta || {}).min_compliance) ? exp._meta.min_compliance : 0.2;
-      const low = num(ct) && ct - (num(ch) ? ch : 0) < minComp;
+      const gt = num(mt) ? mt : ct, gh = num(mt) ? mh : ch;
+      const low = num(gt) && gt - (num(gh) ? gh : 0) < minComp;
+      const LOW = "too few offered pages got the change", NONE = "not measured yet";
       let tail;
-      if (num(x.cace)) tail = `effect on the pages that got it: ${pts(x.cace)}${range(x.cace_ci, pts)}.`;
-      else if (x.cace_reason === "too few offered pages got the change" || low) tail = `too few offered pages got the change (${num(ct) ? pct(ct) : "–"}), so it cannot say what the change does yet.`;
+      if (num(x.cace)) tail = `effect on the pages that got it: ${pts(x.cace)}${range(x.cace_ci, pts)}` +
+        `${x.cace_reason ? `; not used yet: ${x.cace_reason}` : ""}.`;
+      else if (x.cace_reason === LOW || low) tail = `too few offered pages got the change (${num(gt) ? pct(gt) : "–"}), so it cannot say what the change does yet.`;
+      else if (x.cace_reason && x.cace_reason !== NONE) tail = `${x.cace_reason}.`;
       else tail = `not measured yet${x.next ? `; first pages measurable from ${day(x.next)}` : ""}.`;
       out.push(`${NAME[k]}: ${got}; ${tail}`);
     }

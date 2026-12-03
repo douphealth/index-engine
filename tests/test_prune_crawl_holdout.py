@@ -396,6 +396,40 @@ class HoldoutTest(unittest.TestCase):
         self.assertLess(got["p_value"], 0.06)
         self.assertEqual(got["excluded_pretreated"], 0)
 
+    def test_an_impossible_effect_is_not_used(self):
+        # ST7: every offered page indexed, no held one, but only half the measured offered pages got the change: an
+        # effect of +200 points on the pages that got it is impossible, so an assumption fails and nothing is used.
+        db = new_db()
+        t0 = dt.datetime(2026, 9, 1, tzinfo=dt.timezone.utc)
+        for i in range(44):
+            u, a = f"https://{S}/p{i}/", "hold" if i < 20 else "treat"
+            db.execute("INSERT INTO experiment VALUES(?,?,?,?,?,?)", ("cleanup", S, u, a, t0.isoformat(), "crawled"))
+            if a == "treat" and (i % 2 == 0 or i >= 40):    # half the measured offered pages, and the 4 never looked at
+                db.execute("INSERT INTO cleanup_ops(id, site, url, status, applied_at, auto) VALUES(?,?,?,?,?,1)",
+                           (f"op{i}", S, u, "applied", (t0 + dt.timedelta(days=2)).isoformat()))
+            if i < 40:
+                db.execute("INSERT INTO gsc_history(url, inspected_at, coverage) VALUES(?,?,?)",
+                           (u, (t0 + dt.timedelta(days=35)).isoformat(),
+                            "Submitted and indexed" if a == "treat" else "Crawled - currently not indexed"))
+        got = holdout.summary(db, now=dt.datetime(2026, 11, 28, tzinfo=dt.timezone.utc))["cleanup"]
+        self.assertEqual((got["treat"]["n"], got["hold"]["n"], got["lift"]), (20, 20, 1.0))
+        self.assertIsNone(got["cace"])
+        self.assertIsNone(got["cace_ci"])
+        self.assertIn("more than the change could explain", got["cace_reason"])
+        self.assertFalse(got["ready"])
+        self.assertEqual(got["compliance"], {"treat": 0.583, "hold": 0.0})           # 14 of the 24 offered pages
+        self.assertEqual(got["compliance_measured"], {"treat": 0.5, "hold": 0.0})    # the share the effect divides by
+        cal = results.calibration(None, exp={"cleanup": got}, led={})
+        self.assertEqual((cal["cleanup"], cal["source"]["cleanup"]), (1.0, "none"))
+
+    def test_an_effect_whose_range_reaches_beyond_what_is_possible_is_not_ready(self):
+        treat = [(int(i < 5), int(i < 4)) for i in range(16)]
+        hold = [(int(i < 2), 0) for i in range(16)]
+        itt_ci, cace, ci, why = holdout.effects(treat, hold, "holdout|link")
+        self.assertEqual(cace, 0.75)
+        self.assertGreater(ci[1], 1)
+        self.assertEqual(why, "its 90% range is still too wide to use")
+
     def test_randomized_result_outranks_the_observational_one(self):
         led = {"kinds": {"link": {"28": {"index": {"n": 40, "effect": -0.2, "ci": [-0.3, -0.1]}}}}}
         exp = {"link": {"ready": True, "lift": 0.3, "cace": 0.3, "cace_ci": [0.2, 0.42], "treat": {"n": 200}, "hold": {"n": 25}}}
