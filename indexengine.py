@@ -1126,7 +1126,18 @@ def pipeline(db, args, sites):
             aiaccess.run(db, sites)                                # can search and AI crawlers read each site?
             # hook:llms
             crawl.pull(db, sites)                                  # which pages Googlebot/Bingbot fetched (Cloudflare analytics)
-            # hook:revenue
+            try:                                                   # v3: the owner's revenue files and GA4 (read-only)
+                from engine import revenue, ga4
+                try:
+                    revenue.import_folder(db)                      # Index-Engine-Revenue: new files only, counts logged
+                except Exception as e:
+                    log(f"[revenue] the revenue folder could not be imported: {str(e)[:160]}")
+                c = ga4.client()
+                if c:
+                    ga4.resolve(db, c, sites)                      # weekly: which GA4 property collects each site
+                    ga4.pull(db, c, sites)                         # 90 days of landing pages, organic and all
+            except Exception as e:
+                log(f"[ga4] Google Analytics could not be read: {str(e)[:160]}")
     if props and args.inspect_max != 0:
         with stage("Google inspection"):
             google.inspect_due(db, gclient, props, max_per_site=args.inspect_max, include_taxonomy=args.include_taxonomy)

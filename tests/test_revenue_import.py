@@ -135,7 +135,7 @@ class Imports(Base):
         self.assert_rejected(res, "Row 2", "longer than 92 days")
         res = self.imp(f"start,end,site,amount,currency\n2026-11-02,2026-11-01,{G},5,USD\n")
         self.assert_rejected(res, "Row 2", "after the end")
-        res = self.imp(f"date,site,amount,currency\n2026-11-02,example.org,5,USD\n")
+        res = self.imp("date,site,amount,currency\n2026-11-02,example.org,5,USD\n")
         self.assert_rejected(res, "Row 2", "not a site of the engine")
         res = self.imp(f"date,site,url,amount,currency\n2026-11-02,{G},https://{M}/post-1/,5,USD\n")
         self.assert_rejected(res, "Row 2", f"not on {G}")
