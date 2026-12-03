@@ -957,7 +957,9 @@ def analyze(db, site):
                    key=lambda p: (-p["impr"], p["score"], p["url"]))
     listed = sorted(pages, key=lambda p: (-p["impr"], p["score"], p["url"]))[:PAGES_MAX]
     obs = observed(db, site)
-    out = {"version": VERSION, "estimate": True, "label": LABEL, "at": now_iso(),
+    # No run time in the result: the part is dated by its table's generated_at, and a result that only differs in the
+    # time it was computed would be uploaded again on every run (dashboard.put skips an unchanged body).
+    out = {"version": VERSION, "estimate": True, "label": LABEL,
            "pages_scored": len(pages), "pages_without_features": without, "median": median, "bands": bands,
            "points": dict(POINTS),
            "signal_pass_rates": {k: (round(pass_n[k] / avail_n[k], 3) if avail_n[k] else None) for k in SIGNALS},
