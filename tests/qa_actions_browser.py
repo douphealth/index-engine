@@ -169,6 +169,25 @@ def main():
         page.wait_for_timeout(120)
         return max(most, app_nodes(page, whole))
 
+    def honest_labels(page):
+        """On the payload copy: no currency symbol on any main page, and no blocked-crawler task from a check older than
+        48 hours (D5)."""
+        routes = ['#/', '#/actions', '#/approvals', '#/growth', '#/prune', '#/cleanups', '#/links', '#/sites', '#/plan',
+                  '#/pages?site=tenderatlas.shop', '#/site/tenderatlas.shop']   # pages whose site tables the copy holds
+        found = {}
+        for route in routes:
+            page.evaluate('async (r) => { location.hash = r; await render(); }', route)
+            page.wait_for_timeout(150)
+            hits = page.evaluate(r"(document.getElementById('app').innerText.match(/.{0,30}[$€£¥].{0,30}/g) || []).slice(0, 3)")
+            if hits:
+                found[route] = hits
+        assert not found, found
+        stale = page.evaluate("""() => IndexGuide.priorities(S.summary, S.st, Date.now()).filter((p) => ['bots', 'ai'].includes(p.kind))
+            .map((p) => [p.key, (S.summary.sites.find((s) => s.site === p.site).ai_access || {}).checked_at])
+            .filter(([, at]) => !(Date.now() - Date.parse(at || '') <= 48 * 3600000))""")
+        assert not stale, stale
+        checks.append(f'no currency symbol on {len(routes)} pages and no blocked-crawler task from a check over 48 h old')
+
     def long_lists(page):
         """The audit's probe of the two longest lists, on the local payload copy: Pages for tenderatlas.shop in 'All loaded
         URLs' (6,243 rows; baseline 50,300 elements, 2,852-3,068 ms) and the prune queue (601 rows; baseline 7,370
@@ -296,6 +315,7 @@ def main():
             page.evaluate('scrollTo(0, 0)')
         else:
             long_lists(page)
+            honest_labels(page)
 
         for width in [375, 768, 1440]:
             page.set_viewport_size({'width': width, 'height': 900})

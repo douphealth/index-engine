@@ -1302,6 +1302,8 @@ async function viewSite(site, params) {
   });
 
   const tableBox = h("div", {});
+  // The odds read as a one-week chance only once the engine has calibrated them on recent verdicts (summary.model.live).
+  const calibrated = Boolean(((S.summary.model || {}).live || {}).calibrated);
   function drawTable() {
     const rows = filtered();
     const pages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
@@ -1325,8 +1327,10 @@ async function viewSite(site, params) {
     fill(tableBox, 
       h("div", { class: "tablewrap" }, h("table", {},
         h("thead", {}, h("tr", {}, h("th", { text: `Page (${fmt(rows.length)})` }), h("th", { text: "State" }),
-          h("th", { class: "n hide-sm", text: "Odds", title: "Estimated chance Google indexes it (model trained on your sites)" }),
-          h("th", { class: "hide-sm", text: "Bing" }), h("th", { class: "n hide-sm", text: "Value" }))),
+          h("th", { class: "n hide-sm", text: "Odds", title: calibrated ? "Chance Google's next look (within about a week) finds it indexed, calibrated on recent verdicts"
+            : "Estimated chance Google indexes it (model trained on your sites)" }),
+          h("th", { class: "hide-sm", text: "Bing" }),
+          h("th", { class: "n hide-sm", text: "Traffic score", title: "5 per click + 0.05 per impression + small bonuses; not money" }))),
         slice.length ? body : h("tbody", {}, h("tr", {}, h("td", { colspan: 5, class: "empty", text: "No URLs match." }))))),
       h("div", { class: "pager" }, h("span", { class: "muted small", text: `Page ${v.page + 1} of ${pages}` }),
         h("button", { class: "btn small", disabled: v.page === 0, onclick: () => { v.page--; drawTable(); } }, "Previous"),

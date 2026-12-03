@@ -6,7 +6,13 @@ const assert = require("node:assert/strict");
 require("../public/guide.js");
 const G = globalThis.IndexGuide;
 const { derive } = G;
-const { nov30, MIN, NOW30 } = require("./today.test.cjs").fixtures;
+const { nov30: nov30Raw, MIN, NOW30 } = require("./today.test.cjs").fixtures;
+// The 30 Nov data, with the crawler check time its summary had (a check without one counts as stale, D5).
+const nov30 = () => {
+  const f = nov30Raw();
+  for (const s of f.summary.sites) if (s.ai_access && !s.ai_access.checked_at) s.ai_access.checked_at = "2026-11-30T08:35:00Z";
+  return f;
+};
 
 const NOW = Date.parse("2026-10-27T12:00:00Z");
 const ago = (min, now = NOW) => new Date(now - min * 60000).toISOString();
@@ -326,7 +332,7 @@ test("alerts become items only from per-event kinds, one per site and kind", () 
 
 test("Googlebot or Bingbot blocked is urgent with the bot's name", () => {
   const { summary, state } = nov30();
-  summary.sites.find((s) => s.site === "openclaw-skillshub.com").ai_access = { search_blocked: ["Googlebot", "PerplexityBot"] };
+  summary.sites.find((s) => s.site === "openclaw-skillshub.com").ai_access = { search_blocked: ["Googlebot", "PerplexityBot"], checked_at: "2026-11-30T08:35:00Z" };
   const list = G.priorities(summary, state, NOW30);
   const bots = list.find((p) => p.key === "site:bots:openclaw-skillshub.com");
   assert.deepEqual([bots.tier, bots.rank, bots.title], [0, 3, "Googlebot is blocked on openclaw-skillshub.com"]);
@@ -397,4 +403,72 @@ test("SIG-8: a 'publish' re-upload after a failed scheduled run is not the daily
   assert.equal(d.status, "failed");
   assert.equal(d.run.id, 1);
   assert.equal(G.dailyRunStatus([{ trigger: "fresh", status: "ok", started_at: "2026-11-30T15:00:00Z" }, runs[1]], settings, now).status, "failed");
+});
+
+/* ---------------------------------------------------------------- D5: honest labels */
+// Opportunities on tenderatlas.shop as the summary sends them (the 30 Nov fixture has none above the bar).
+const withOpps = (summary) => {
+  summary.sites.find((s) => s.site === "tenderatlas.shop").opportunities = { gain: 24, close_to_top: 2, long_tail: 1, low_ctr: 3, engine_gap: 0,
+    top: [{ kind: "close_to_top", query: "tender atlas", src: "google", pos: 7, impr: 900, gain: 12, url: "https://tenderatlas.shop/a/" },
+      { kind: "low_ctr", query: "atlas tenders", src: "bing", pos: 3, impr: 400, gain: 4, url: "https://tenderatlas.shop/b/" }] };
+  return summary;
+};
+test("D5: a crawler check 49 h old makes no blocked-bot task; one 47 h old does (the Growth card's 48 h rule)", () => {
+  const at = (h) => {
+    const { summary, state } = nov30();
+    summary.sites.find((s) => s.site === "openclaw-skillshub.com").ai_access =
+      { search_blocked: ["Googlebot", "PerplexityBot"], checked_at: new Date(NOW30 - h * 3600000).toISOString() };
+    return G.priorities(summary, state, NOW30).filter((p) => p.site === "openclaw-skillshub.com" && ["bots", "ai"].includes(p.kind)).map((p) => p.key);
+  };
+  assert.deepEqual(at(49), []);
+  assert.deepEqual(at(47), ["site:bots:openclaw-skillshub.com", "site:ai:openclaw-skillshub.com"]);
+  const { summary, state } = nov30();
+  summary.sites.find((s) => s.site === "openclaw-skillshub.com").ai_access = { search_blocked: ["Googlebot"] };
+  assert.ok(!G.priorities(summary, state, NOW30).some((p) => p.kind === "bots"), "no check time: no task");
+});
+
+test("D5: a currency shows only on an item that carries money", () => {
+  const { summary, state } = nov30();
+  withOpps(summary);
+  const text = (list) => list.map((p) => `${p.title} ${p.why || ""}`).join("\n");
+  const before = G.priorities(summary, state, NOW30);
+  assert.doesNotMatch(text(before), /[$€£]|\b(USD|EUR|GBP)\b/, "no money on the 30 Nov data");
+  const opp = before.find((p) => p.kind === "opportunities");
+  const site = summary.sites.find((s) => s.site === opp.site);
+  const top = site.opportunities.top.find((x) => x.kind !== "split");
+  Object.assign(top, { money: null, money_lo: null, money_hi: null, currency: "EUR" });
+  assert.doesNotMatch(G.priorities(summary, state, NOW30).find((p) => p.key === opp.key).why, /EUR/, "money null: no amount");
+  Object.assign(top, { money: 12.4, money_lo: 8.2, money_hi: 20.6 });
+  assert.match(G.priorities(summary, state, NOW30).find((p) => p.key === opp.key).why, /clicks\) \(about EUR 8-21\)\.$/);
+});
+
+test("D5: effort_min is read when the engine sends it; with the same minutes the order is unchanged", () => {
+  const { summary, state } = nov30();
+  withOpps(summary);
+  const keys = (list) => list.map((p) => p.key);
+  const plain = G.priorities(summary, state, NOW30);
+  // The same minutes as the constants: nothing moves.
+  const same = nov30();
+  withOpps(same.summary);
+  for (const s of same.summary.sites) {
+    for (const t of (s.opportunities && s.opportunities.top) || []) t.effort_min = { close_to_top: 30, long_tail: 30, low_ctr: 10, engine_gap: 15 }[t.kind];
+    for (const [action, p] of Object.entries(s.potential || {})) p.effort_min = { add_links: 3, fix_trust: 10, differentiate: 30, expand: 45 }[action];
+  }
+  for (const r of same.summary.requests || []) r.effort_min = 1;
+  const again = G.priorities(same.summary, same.state, NOW30);
+  assert.deepEqual(keys(again), keys(plain));
+  assert.deepEqual(again.map((p) => p.minutes), plain.map((p) => p.minutes));
+  // Different minutes are used as sent.
+  const opp = plain.find((p) => p.kind === "opportunities");
+  const o = summary.sites.find((s) => s.site === opp.site).opportunities;
+  for (const t of o.top) t.effort_min = 5;
+  const kinds = new Set(o.top.map((t) => t.kind));
+  const want = ["close_to_top", "long_tail", "low_ctr"].reduce((m, k) => m + (Number(o[k]) || 0) * (kinds.has(k) ? 5 : { close_to_top: 30, long_tail: 30, low_ctr: 10 }[k]), 0);
+  assert.equal(G.priorities(summary, state, NOW30).find((p) => p.key === opp.key).minutes, want);
+  const content = plain.find((p) => p.kind === "content");
+  if (content) {
+    const [, action] = content.key.split(":");
+    summary.sites.find((s) => s.site === content.site).potential[action].effort_min = 1;
+    assert.ok(G.priorities(summary, state, NOW30).find((p) => p.key === content.key).minutes < content.minutes);
+  }
 });

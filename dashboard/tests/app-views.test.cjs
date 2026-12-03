@@ -1030,3 +1030,18 @@ test("D4: 601 prune rows keep at most about 60 cards in the page; the bulk count
   assert.equal(app().querySelectorAll("article").length, 20);
   assert.ok(button("Show 10 more"));
 });
+
+test("D5: the site table says 'Traffic score' (not money), and the Odds title claims a calibrated chance only when it is", async () => {
+  const th = (label) => app().querySelectorAll("th").find((x) => x.textContent === label);
+  await reload((summary) => { delete summary.model; });
+  await go("#/site/tenderatlas.shop");
+  assert.ok(!th("Value"), "no 'Value' column");
+  assert.equal(th("Traffic score").getAttribute("title"), "5 per click + 0.05 per impression + small bonuses; not money");
+  assert.equal(th("Odds").getAttribute("title"), "Estimated chance Google indexes it (model trained on your sites)");
+  await reload((summary) => { summary.model = { n: 900, live: { calibrated: false } }; });
+  await go("#/site/tenderatlas.shop");
+  assert.equal(th("Odds").getAttribute("title"), "Estimated chance Google indexes it (model trained on your sites)");
+  await reload((summary) => { summary.model = { n: 900, live: { calibrated: true } }; });
+  await go("#/site/tenderatlas.shop");
+  assert.equal(th("Odds").getAttribute("title"), "Chance Google's next look (within about a week) finds it indexed, calibrated on recent verdicts");
+});
