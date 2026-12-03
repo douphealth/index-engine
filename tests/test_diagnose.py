@@ -170,6 +170,26 @@ class Diagnose(unittest.TestCase):
         self.assertEqual(len(owner), 1)
         self.assertIn("gutf_prune_noindex_ids", owner[0]["fact"])
 
+    def test_a_recent_noindex_with_clicks_on_gearuptofit_is_put_to_the_owner(self):
+        """GR8: on gearuptofit every noindex outside the sitemap read as the owner's own prune, before the recent-change
+        rule, so a page noindexed days ago that still earned clicks never got the 'confirm it was on purpose' prompt."""
+        f, s = self.f, "gearuptofit.com"
+        recent_clicks = f.page(s, noindex=1, in_sitemap=0, gsc_clicks=3, gsc_impr=50)
+        recent_none = f.page(s, noindex=1, in_sitemap=0)
+        old_clicks = f.page(s, noindex=1, in_sitemap=0, gsc_clicks=3, gsc_impr=50)
+        for u, days in ((recent_clicks, 5), (recent_none, 5), (old_clicks, 45)):
+            f.db.execute("INSERT INTO alerts(at, site, url, kind, severity, message) VALUES(?,?,?,?,?,?)",
+                         (ago(days), s, u, "became_blocked", "high", "Was indexable, now noindex"))
+        f.run(s)
+        got = f.row(recent_clicks)
+        self.assertEqual((got["cls"], got["cause"]), ("technical", "NOINDEX_RECENT_CHANGE"))
+        self.assertTrue(got["cause_action"].startswith("Confirm the noindex was set on purpose"))
+        self.assertEqual(tuple(f.row(recent_none)[k] for k in ("cls", "cause", "confidence")), ("intentional", "OWNER_NOINDEX", "high"))
+        got = f.row(old_clicks)
+        self.assertEqual((got["cls"], got["cause"], got["confidence"]), ("intentional", "OWNER_NOINDEX", "low"))
+        self.assertEqual(got["cause_action"], "Confirm it should stay out: it still earns 3 clicks.")
+        self.assertEqual(diagnose.decisions(s, f.tallies[s]), [], "one page: a prompt on the page, no decision card")
+
     def test_redirects(self):
         f = self.f
         documented = f.page("gearuptofit.com", hops=1, final_url="https://gearuptofit.com/new/", in_sitemap=0)

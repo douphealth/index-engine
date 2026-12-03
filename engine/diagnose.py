@@ -16,8 +16,9 @@ Rules this module keeps:
     (google.inspection_candidates), never by a submission;
   * a submission never counts as indexed;
   * the engine never guesses intent: a noindex is intentional only with an approved prune, the owner's documented
-    exclusion, or a standing exclusion the sitemap agrees with; a recent unexplained one goes to the owner. An
-    intentional exclusion that still earns clicks is low confidence and asks the owner to confirm it.
+    exclusion, or a standing exclusion the sitemap agrees with; a recent unexplained one goes to the owner, and so does
+    a recent one on a page with clicks on a site with a documented exclusion. An intentional exclusion that still earns
+    clicks is low confidence and asks the owner to confirm it.
 
 Classes: technical | intentional | insufficient | content | indexed_ok. The causes and the thresholds come from the
 indexation audit of 3 Dec 2026 (10,977 URLs)."""
@@ -362,7 +363,9 @@ def decide(r, flags, x, ctx):
             if r["in_sitemap"]:
                 return out("technical", "NOINDEX_IN_SITEMAP", "high", "Noindexed, yet a sitemap lists it: mixed signals.",
                            "Decide: remove the noindex if it should rank, else drop it from the sitemap.", "audit", equity)
-            if ctx["site"] in OWNER_NOINDEX_SITES:
+            # The owner's own prune explains a noindex, except a recent one on a page that still earned clicks: that is
+            # put to the owner like any recent unexplained noindex (a prompt to confirm, never an action) (GR8).
+            if ctx["site"] in OWNER_NOINDEX_SITES and not (recent and clicks):
                 return out("intentional", "OWNER_NOINDEX", "high", f"Noindexed by {OWNER_NOINDEX_SITES[ctx['site']]}; the sitemap leaves it out too.",
                            NONE, "audit", equity,
                            [("owner", r["checked_at"], f"This site's owner keeps pages out of Google on purpose: {OWNER_NOINDEX_SITES[ctx['site']]}")])
