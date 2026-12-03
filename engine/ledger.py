@@ -506,7 +506,9 @@ def _r(v, k=4):
 def summary(db, B=BOOT, now=None):
     """Section 3l ledger: {kinds: {kind: {'7'|'28'|'56': {metric: {n, treated, control, effect, median, ci, sites,
     reconstructed}}}}, counts {kind: {rows, leads, live, undone, withdrawn, actors}}, next_due {kind: {H: {metric: when
-    the earliest pending reading is due}}}, rows (latest lead rows), at}. Cached without rows in site_meta '__ledger__'."""
+    the earliest pending reading is due}}}, submissions {sent, pages, share} (IndexNow/Bing submissions reach almost
+    every page, so they have no untouched comparison group), rows (latest lead rows), at}. Cached without rows in
+    site_meta '__ledger__'."""
     now = _now(now)
     vals = defaultdict(list)
     counts, next_due, rows = {}, {}, []
@@ -559,7 +561,10 @@ def summary(db, B=BOOT, now=None):
         if m in TRAFFIC:
             cell["site_swing"] = sum(1 for x in xs if x[5])
         kinds.setdefault(kind, {}).setdefault(h, {})[m] = cell
-    res = {"kinds": kinds, "counts": counts, "next_due": next_due, "at": _iso(now)}
+    sent = _one(db, "SELECT COUNT(DISTINCT s.url) FROM submissions s JOIN urls u ON u.url=s.url")
+    pages = _one(db, "SELECT COUNT(*) FROM urls")
+    subs = {"sent": sent[0], "pages": pages[0], "share": round(sent[0] / pages[0], 3)} if sent and pages and pages[0] else None
+    res = {"kinds": kinds, "counts": counts, "next_due": next_due, "submissions": subs, "at": _iso(now)}
     store.set_meta(db, LEDGER_META, **res)
     return dict(res, rows=rows)
 

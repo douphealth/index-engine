@@ -326,6 +326,14 @@ class SummaryTests(LedgerCase):
         self.assertNotIn("rows", cached)
         self.assertEqual(cached["kinds"]["link"]["28"]["index"]["n"], 1)
 
+    def test_submissions_are_a_share_of_pages_without_a_comparison(self):
+        for i in range(4):
+            self.db.execute("INSERT OR IGNORE INTO urls(url, site) VALUES(?,?)", (page(i), SITE))
+        for i, channel in ((0, "indexnow"), (0, "bing"), (1, "indexnow"), (9, "indexnow")):   # p9 is not a known page
+            self.db.execute("INSERT INTO submissions(url, channel, submitted_at) VALUES(?,?,?)", (page(i), channel, when(i)))
+        self.assertEqual(ledger.summary(self.db)["submissions"], {"sent": 2, "pages": 4, "share": 0.5})
+        self.assertNotIn("submissions", ledger.summary(self.db)["kinds"])
+
 
 class RecalibrationTests(LedgerCase):
     """The randomized experiment counts only when enough offered pages got the change; measured harm brakes cleanups."""
