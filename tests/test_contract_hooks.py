@@ -1,0 +1,181 @@
+"""v3 shared contracts: the schema every package writes to, and the hooks they fill.
+
+The table, column and index names below are the binding contract (shared_contracts section 1); a package that needs
+another one changes the contract first."""
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from engine import links, store
+
+NEW_TABLES = {
+    "aeo_pages": ["url", "version", "digest", "extracted_at", "changed_at", "data", "terms"],
+    "llms_txt": ["site", "fetched_at", "status", "kind", "sha", "text"],
+    "revenue": ["import_id", "source", "kind", "site", "url", "day_start", "day_end", "amount", "orders", "currency"],
+    "revenue_imports": ["id", "origin", "name", "source", "rows", "rejected", "sites", "day_start", "day_end", "status",
+                        "error", "replaced", "imported_at"],
+    "ga4_pages": ["site", "url", "channel", "start", "end", "sessions", "key_events", "transactions", "purchase_revenue",
+                  "total_revenue", "fetched_at"],
+    "model_eval": ["evaluated_at", "spec", "role", "registered_at", "cut", "n_train", "n_test", "test_indexed", "clusters",
+                   "brier", "ece", "auc", "auc_within", "transition_auc", "diff", "diff_lo", "diff_hi", "decision",
+                   "reason", "calib"],
+    "action_ledger": ["id", "kind", "site", "url", "op_ref", "executed_at", "actor", "backup", "status", "undone_at",
+                      "lead_id", "arm", "baseline", "baseline_src", "outcomes", "next_due", "measured_at"],
+}
+NEW_INDEXES = {"triage_site": ("triage", ["site"]), "snapshots_site": ("snapshots", ["site", "run_at"]),
+               "gsc_history_url": ("gsc_history", ["url", "inspected_at"]),
+               "revenue_site": ("revenue", ["site", "source", "day_start"]),
+               "ledger_kind": ("action_ledger", ["kind", "executed_at"]), "ledger_url": ("action_ledger", ["url"]),
+               "ledger_due": ("action_ledger", ["next_due"])}
+NEW_COLUMNS = {"triage": ["cls", "cause", "confidence", "cause_action", "evidence", "fresh"],
+               "ai_access": ["known_state"], "page_trend": ["b_90"], "link_ops": ["auto"]}
+
+
+def columns(db, table):
+    return [r[1] for r in db.execute(f"PRAGMA table_info({table})")]
+
+
+def schema_dump(db):
+    return sorted(tuple(r) for r in db.execute("SELECT type, name, tbl_name, sql FROM sqlite_master"))
+
+
+def pre_v3(path):
+    """A database as the engine left it before v3: the schema and migrations without anything this contract adds."""
+    db = sqlite3.connect(str(path))
+    script = "\n".join(line for line in store.SCHEMA.splitlines() if not line.lstrip().startswith("--"))
+    new_names = set(NEW_TABLES) | set(NEW_INDEXES)
+    for stmt in script.split(";"):
+        words = set(stmt.replace("(", " ").split())
+        if stmt.strip() and not words & new_names:
+            db.execute(stmt)
+    new_alters = {f"ALTER TABLE {t} ADD COLUMN {c}" for t, cs in NEW_COLUMNS.items() for c in cs}
+    for sql in store.MIGRATIONS:
+        if any(sql.startswith(a + " ") for a in new_alters):
+            continue
+        try:
+            db.execute(sql)
+        except sqlite3.OperationalError:
+            pass
+    db.commit()
+    return db
+
+
+class SchemaContract(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "state.db"
+
+    def test_a_fresh_database_has_every_new_table_column_and_index(self):
+        db = store.connect(self.path)
+        self.addCleanup(db.close)
+        for table, cols in NEW_TABLES.items():
+            self.assertEqual(columns(db, table), cols, table)
+        for table, cols in NEW_COLUMNS.items():
+            self.assertEqual(columns(db, table)[-len(cols):], cols, table)
+        for name, (table, cols) in NEW_INDEXES.items():
+            row = db.execute("SELECT tbl_name FROM sqlite_master WHERE type='index' AND name=?", (name,)).fetchone()
+            self.assertIsNotNone(row, name)
+            self.assertEqual(row[0], table)
+            self.assertEqual([r[2] for r in db.execute(f"PRAGMA index_info({name})")], cols, name)
+        ledger = {r[1]: r for r in db.execute("PRAGMA table_info(action_ledger)")}
+        self.assertEqual((ledger["status"][3], ledger["status"][4]), (1, "'live'"))
+        self.assertEqual(ledger["outcomes"][4], "'{}'")
+
+    def test_a_second_connect_changes_nothing(self):
+        db = store.connect(self.path)
+        before = schema_dump(db)
+        db.close()
+        db = store.connect(self.path)
+        self.addCleanup(db.close)
+        self.assertEqual(schema_dump(db), before)
+
+    def test_an_older_database_upgrades_with_its_rows_unchanged(self):
+        old = pre_v3(self.path)
+        self.assertNotIn("cls", columns(old, "triage"))
+        self.assertIsNone(old.execute("SELECT 1 FROM sqlite_master WHERE name='action_ledger'").fetchone())
+        for i in range(30):
+            url = f"https://a.example/p{i}/"
+            old.execute("INSERT INTO urls(url, site) VALUES(?, 'a.example')", (url,))
+            old.execute("INSERT INTO triage(url, site, bucket, value) VALUES(?, 'a.example', 'INDEXED', ?)", (url, i))
+            old.execute("INSERT INTO link_ops(id, site, source, target, status) VALUES(?, 'a.example', ?, ?, 'applied')",
+                        (f"l{i}", url, url + "x/"))
+            old.execute("INSERT INTO cleanup_ops(id, site, url, status) VALUES(?, 'a.example', ?, 'applied')", (f"c{i}", url))
+            old.execute("INSERT INTO page_trend(url, site, b_now) VALUES(?, 'a.example', ?)", (url, i))
+            old.execute("INSERT INTO gsc_history(url, inspected_at, coverage) VALUES(?, '2026-11-01', 'x')", (url,))
+        old.commit()
+        tables = ("urls", "triage", "link_ops", "cleanup_ops", "page_trend", "gsc_history")
+        counts = {t: old.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in tables}
+        triage = old.execute("SELECT url, site, bucket, value FROM triage ORDER BY url").fetchall()
+        old.close()
+        db = store.connect(self.path)
+        self.addCleanup(db.close)
+        self.assertEqual({t: db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in tables}, counts)
+        self.assertEqual([tuple(r) for r in db.execute("SELECT url, site, bucket, value FROM triage ORDER BY url")],
+                         [tuple(r) for r in triage])
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM triage WHERE cls IS NOT NULL OR evidence IS NOT NULL")
+                         .fetchone()[0], 0)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM link_ops WHERE auto IS NOT NULL").fetchone()[0], 0)
+        for name in NEW_INDEXES:
+            self.assertIsNotNone(db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (name,)).fetchone(), name)
+
+
+class WP:
+    """A WordPress client holding one post in memory."""
+
+    def __init__(self):
+        self.content = "<p>Read the guide on anchor words before you start planting.</p>"
+
+    def find(self, url):
+        return 7, "posts"
+
+    def raw(self, post_id, post_type):
+        return self.content, None
+
+    def update(self, post_id, post_type, new):
+        self.content = new
+
+
+class LinkOpsAuto(unittest.TestCase):
+    """link_ops.auto says whether the autopilot added the link (1) or the owner approved it (0)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.db = store.connect(Path(self.tmp.name) / "state.db")
+        self.addCleanup(self.db.close)
+        self.wp = WP()
+
+        class Page:
+            text = property(lambda _: self.wp.content)
+
+        for target, attr, value in ((links, "_backups", lambda: Path(self.tmp.name) / "backups"),
+                                    (links, "get", lambda *a, **k: Page()), (links, "purge", lambda *a: "purged"),
+                                    (links, "visible_to_visitors", lambda *a: (True, None, None)),
+                                    (links.time, "sleep", lambda s: None), (links, "_log_change", lambda *a: None),
+                                    (links, "_site_guard_check", lambda: "CLEAN")):
+            p = patch.object(target, attr, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def applied(self, status):
+        lk = {"id": f"{status:0>16}", "site": "a.example", "source": "https://a.example/s/",
+              "target": f"https://a.example/{status}/", "anchor": "anchor words", "status": status}
+        reports = []
+        links.apply(self.db, [lk], {}, {"a.example": self.wp}, lambda *a: reports.append(a))
+        self.assertEqual(reports[0][1], "applied", reports)
+        return self.db.execute("SELECT status, auto, result FROM link_ops WHERE id=?", (lk["id"],)).fetchone()
+
+    def test_a_proposed_link_the_autopilot_applies_is_auto(self):
+        row = self.applied("proposed")
+        self.assertEqual((row["status"], row["auto"], row["result"]), ("applied", 1, "applied; visible to visitors"))
+
+    def test_a_link_the_owner_approved_is_not_auto(self):
+        row = self.applied("approved")
+        self.assertEqual((row["status"], row["auto"]), ("applied", 0))
+
+
+if __name__ == "__main__":
+    unittest.main()

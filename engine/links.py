@@ -833,7 +833,7 @@ def apply(db, links, settings, clients, report, undo_only=False):
         if not wpc:
             report(lk["id"], "failed", "no WordPress login for this site", None)
             continue
-        ok, msg = _apply_one(db, lk, wpc)
+        ok, msg = _apply_one(db, lk, wpc, auto=auto)
         report(lk["id"], "applied" if ok else "failed", msg, now_iso() if ok else None)
         if ok:
             done[site] += 1
@@ -849,7 +849,7 @@ def apply(db, links, settings, clients, report, undo_only=False):
     return touched
 
 
-def _apply_one(db, lk, wpc):
+def _apply_one(db, lk, wpc, auto=False):
     try:
         loc = locate(db, wpc, lk["source"])
         if not loc:
@@ -887,9 +887,10 @@ def _apply_one(db, lk, wpc):
             msg = cached_msg(cache, age, purged)
         else:
             msg = "applied in WordPress; the page has not picked it up yet (page cache). Re-checked every tick"
-        db.execute("INSERT OR REPLACE INTO link_ops VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        db.execute("INSERT OR REPLACE INTO link_ops(id, site, source, target, anchor, post_id, post_type, status, "
+                   "applied_at, backup, result, auto) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                    (lk["id"], lk["site"], lk["source"], lk["target"], raw[s:e], loc[0], loc[1], "applied", now_iso(),
-                    str(bk), msg))
+                    str(bk), msg, int(bool(auto))))
         return True, msg
     except Exception as e:
         return False, f"{type(e).__name__}: {str(e)[:160]}"

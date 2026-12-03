@@ -93,7 +93,8 @@ class Base(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def link_op(self, status="applied", lid="x"):
-        self.db.execute("INSERT INTO link_ops VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        self.db.execute("INSERT INTO link_ops(id, site, source, target, anchor, post_id, post_type, status, applied_at, "
+                        "backup, result) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                         (lid, S, SRC, TGT, "anchor words", 7, "posts", status, AT, "bk.json", "applied; visible to visitors"))
 
     def cleanup_op(self, after, status="applied", cid="c" * 16):
