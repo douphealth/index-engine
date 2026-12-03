@@ -9,6 +9,7 @@ Every URL Google has judged (indexed vs crawled / discovered / unknown) is a tra
 It is correlational, not causal, and reports its own held-out quality (AUC). When the data cannot support a model
 (too few examples, or AUC < 0.6) it says so and falls back to conservative fixed estimates.
 """
+import datetime as dt
 import hashlib
 import json
 import math
@@ -17,7 +18,7 @@ from urllib.parse import urlsplit
 
 import numpy as np
 
-from .util import days_since, now_iso, parse_ts
+from .util import days_since, log, now_iso, parse_ts
 
 POS = {"INDEXED"}
 NEG = {"CRAWLED_NOT_INDEXED", "DISCOVERED_NOT_INDEXED", "UNKNOWN_TO_GOOGLE"}
@@ -205,20 +206,23 @@ def _fold(url, k=5):
     return int(hashlib.md5(url.encode()).hexdigest(), 16) % k
 
 
-def cross_validate(X, y, sites, folds):
-    """Out-of-fold predictions; returns (pooled AUC, within-site AUC). Within-site is what matters for choosing
-    which pages of a site to work on: pooled AUC is flattered by big differences between sites.
-    Site rates are rebuilt per fold: leave-one-out for training, training labels only for validation."""
+def cross_validate(X, y, sites, folds, return_oof=False, inter=()):
+    """Out-of-fold predictions; returns (pooled AUC, within-site AUC), plus the out-of-fold odds with return_oof.
+    Within-site is what matters for choosing which pages of a site to work on: pooled AUC is flattered by big
+    differences between sites. Site rates are rebuilt per fold: leave-one-out for training, training labels only for
+    validation (and the products of a spec's interactions with them)."""
     X, y, sites, folds = np.asarray(X), np.asarray(y), np.asarray(sites), np.asarray(folds)
     oof = np.zeros(len(y))
     for f in sorted(set(folds)):
         test = folds == f
         if test.all() or len(set(y[~test])) < 2:
-            return None, None
+            return (None, None, None) if return_oof else (None, None)
         train_X, test_X = X[~test].astype(float, copy=True), X[test].astype(float, copy=True)
         counts = _site_counts(sites[~test], y[~test])
         train_X[:, NAMES.index("site_rate")] = _site_rates(sites[~test], counts, y[~test])
         test_X[:, NAMES.index("site_rate")] = _site_rates(sites[test], counts)
+        refresh_inter(train_X, inter)
+        refresh_inter(test_X, inter)
         oof[test] = predict(fit(train_X, y[~test]), test_X)
     pooled = auc(y, oof)
     per, weight = [], []
@@ -229,26 +233,48 @@ def cross_validate(X, y, sites, folds):
             per.append(auc(y[idx], oof[idx]))
             weight.append(n)
     within = float(np.average(per, weights=weight)) if per else None
-    return pooled, within
+    return (pooled, within, oof) if return_oof else (pooled, within)
 
 
-def train(records):
+def spec_of(spec=None):
+    """{"name", "inter", "calib", "registered_at"} for a SPECS name (default: base-v1) or a dict with a name."""
+    if isinstance(spec, dict):
+        d = dict(spec)
+    else:
+        name = spec or DEFAULT_SPEC
+        d = dict(SPECS[name], name=name)
+    d["inter"] = tuple(tuple(x) for x in d.get("inter") or ())
+    return d
+
+
+def train(records, spec=None):
+    """Fit the spec (a SPECS name or dict; default base-v1) on every Google verdict. m["spec"] = {name, inter};
+    meta.oof = Brier and ECE of the out-of-fold odds of the same 5-fold check that gives the AUC."""
+    spec = spec_of(spec)
+    inter = spec["inter"]
     lab = [r for r in records if r["bucket"] in POS | NEG]
     y = np.array([1.0 if r["bucket"] in POS else 0.0 for r in lab])
-    meta = {"trained_at": now_iso(), "n": len(lab), "indexed": int(y.sum()), "features": NAMES}
+    meta = {"trained_at": now_iso(), "n": len(lab), "indexed": int(y.sum()), "features": NAMES, "spec": spec["name"]}
     if y.sum() < MIN_CLASS or (len(y) - y.sum()) < MIN_CLASS:
         meta.update(quality="insufficient", note=f"needs at least {MIN_CLASS} indexed and {MIN_CLASS} non-indexed pages with Google verdicts")
         return None, meta
-    X = np.array([vector(r["raw"]) for r in lab])
+    X = np.array([vector(r["raw"], inter) for r in lab])
     sites = np.array([r["site"] for r in lab])
-    pooled, within = cross_validate(X, y, sites, np.array([_fold(r["url"]) for r in lab]))
+    cv = cross_validate(X, y, sites, np.array([_fold(r["url"]) for r in lab]), return_oof=True, inter=inter)
+    pooled, within, oof = cv[0], cv[1], (cv[2] if len(cv) > 2 else None)
     X[:, NAMES.index("site_rate")] = _site_rates(sites, _site_counts(sites, y), y)
+    refresh_inter(X, inter)
     m = fit(X, y)
     meta["auc"] = round(pooled, 3) if pooled is not None else None
     meta["auc_within_site"] = round(within, 3) if within is not None else None
+    meta["oof"] = None
+    if oof is not None and pooled is not None:
+        from .modeleval import brier, ece
+        meta["oof"] = {"brier": round(brier(y, oof), 4), "ece": round(ece(y, oof)[0], 4)}
     judge = within if within is not None else pooled
     meta["quality"] = "good" if judge and judge >= 0.75 else "fair" if judge and judge >= MIN_AUC else "weak"
-    m["names"] = NAMES
+    m["names"] = NAMES + ["x".join(p) for p in inter] if inter else NAMES
+    m["spec"] = {"name": spec["name"], "inter": [list(p) for p in inter]}
     # What drives indexing on THESE sites: standardised coefficients, strongest first.
     coef = sorted(zip(NAMES, m["w"][1:]), key=lambda kv: -abs(kv[1]))
     meta["drivers"] = [{"feature": k, "weight": round(v, 3), "direction": "raises" if v > 0 else "lowers"} for k, v in coef[:8]]
@@ -258,9 +284,14 @@ def train(records):
 
 
 def explain(m, x):
-    """The (up to) three features pulling this page's odds down the most, in words."""
-    z = (np.asarray(x) - np.array(m["mu"])) / np.array(m["sd"])
-    contrib = np.array(m["w"][1:]) * z
+    """The (up to) three features pulling this page's odds down the most, in words. An interaction's contribution is
+    split equally between its two features, so only the 14 named features are ever described."""
+    z = (np.asarray(x, float) - np.array(m["mu"])) / np.array(m["sd"])
+    full = np.array(m["w"][1:]) * z
+    contrib = full[:len(NAMES)].copy()
+    for k, (a, b) in enumerate((m.get("spec") or {}).get("inter") or ()):
+        contrib[NAMES.index(a)] += full[len(NAMES) + k] / 2
+        contrib[NAMES.index(b)] += full[len(NAMES) + k] / 2
     out = []
     for i in np.argsort(contrib):
         if contrib[i] > -0.15 or len(out) == 3:
@@ -358,21 +389,108 @@ def mark_anchors(db, actions, proposals, scanned=None):
     return actions
 
 
-def score(db, request_rate=0.1, max_actions=80, per_site=12, skip_urls=(), no_request_sites=()):
+LIVE_META = "__model_live__"         # site_meta row: {spec, since, why, previous, calibrator, calibrated_on, calibrator_spec}
+CAL_MAX_DAYS = 3                    # an older calibrator says too little about Google's current week: raw odds instead
+STANDARD_WHY = "The model the engine has always used; no other model has forecast Google's later verdicts better yet."
+
+
+def forecast_quality(skill):
+    """Plain words for the live model's forecast skill against the site average (1 - Brier / base-rate Brier)."""
+    if skill is None:
+        return "not checked yet"
+    if skill > 0.02:
+        return "better than the site average"
+    if skill <= 0:
+        return "no better than the site average"
+    return "about the site average"
+
+
+def _eval_rows(db, live_name):
+    """(forecast, shadow) for meta from the stored daily evaluations, so both stay visible on days without one."""
+    from .modeleval import _r
+    try:
+        row = db.execute("SELECT * FROM model_eval WHERE role='live' AND spec=? AND brier IS NOT NULL "
+                         "ORDER BY evaluated_at DESC LIMIT 1", (live_name,)).fetchone()
+        last = db.execute("SELECT MAX(evaluated_at) FROM model_eval WHERE role='candidate'").fetchone()[0]
+        cands = db.execute("SELECT * FROM model_eval WHERE role='candidate' AND evaluated_at=? ORDER BY spec",
+                           (last,)).fetchall() if last else []
+    except Exception:                   # an older database without the table
+        return None, []
+    forecast = None
+    if row:
+        base = db.execute("SELECT brier FROM model_eval WHERE evaluated_at=? AND role='baseline' AND cut=?",
+                          (row["evaluated_at"], row["cut"])).fetchone()
+        b = base["brier"] if base else None
+        forecast = {"evaluated_at": row["evaluated_at"], "cut": row["cut"], "n": row["n_test"], "indexed": row["test_indexed"],
+                    "brier": row["brier"], "ece": row["ece"], "auc": row["auc"], "auc_within_site": row["auc_within"],
+                    "transition_auc": row["transition_auc"], "base_rate_brier": b,
+                    "skill": _r(1 - row["brier"] / b) if b else None}
+    shadow = [{"name": c["spec"], "registered_at": c["registered_at"], "cut": c["cut"], "decision": c["decision"],
+               "reason": c["reason"], "brier": c["brier"], "ece": c["ece"], "auc": c["auc"], "auc_within_site": c["auc_within"],
+               "diff": c["diff"], "lo": c["diff_lo"], "hi": c["diff_hi"], "n": c["n_test"], "indexed": c["test_indexed"],
+               "clusters": c["clusters"], "evaluated_at": c["evaluated_at"]} for c in cands]
+    return forecast, shadow
+
+
+def _live_model(db, recs, now):
+    """The live spec after today's shadow test (modeleval.daily, at most once per UTC day) and its calibrator.
+    Returns (spec name, __model_live__ data, calibrator or None)."""
+    from . import modeleval, store
+    live = store.get_meta(db, LIVE_META)
+    name = live.get("spec") if live.get("spec") in SPECS else DEFAULT_SPEC
+    ev = None
+    try:
+        ev = modeleval.daily(db, [r for r in recs if r["bucket"] in POS | NEG], name, SPECS, now)
+    except Exception as e:              # the odds never depend on the shadow test working
+        log(f"[model] shadow test failed: {type(e).__name__}: {str(e)[:200]}")
+    if ev and ev.get("promote"):
+        new = ev["promote"]
+        c = next((x for x in ev.get("candidates") or () if x.get("name") == new), {})
+        why = (f"It forecast Google's verdicts on {c.get('n')} pages judged from {c.get('cut')} on better than the model it "
+               "replaces, by the rule fixed in advance." if c else "It passed the rule fixed in advance.")
+        live = store.set_meta(db, LIVE_META, spec=new, since=ev["evaluated_at"], why=why, detail=ev["promote_reason"],
+                              previous=name, calibrator=None, calibrated_on=None, calibrator_spec=None)
+        log(f"[model] {new} replaces {name}: {ev['promote_reason']}")
+        name = new
+    if ev and ev.get("calibrator"):
+        live = store.set_meta(db, LIVE_META, calibrator=ev["calibrator"], calibrated_on=ev["evaluated_at"],
+                              calibrator_spec=name)
+    cal = None
+    if SPECS[name]["calib"] == "temporal_platt" and live.get("calibrator") and live.get("calibrator_spec") == name:
+        t, at = parse_ts(live.get("calibrated_on")), now.astimezone(dt.timezone.utc)
+        if t and (at - t).total_seconds() < CAL_MAX_DAYS * 86400:
+            cal = live["calibrator"]
+    return name, live, cal
+
+
+def score(db, request_rate=0.1, max_actions=80, per_site=12, skip_urls=(), no_request_sites=(), calibration=None, now=None):
     """Train, write odds/why into triage, and return (model meta, best actions, {action: {url: gain}} for
     "request" and "add_links" on every candidate page,
     potential {site: {action: {"n": pages, "pages": expected extra indexed pages}}} over ALL candidates, not just the best).
     skip_urls: pages that get no action at all (the prune queue wants them noindexed or redirected).
     no_request_sites: sites where a manual request cannot help (Google demoted the site as a whole).
+    calibration: results.calibration() of this run; its 'index' multiplier scales the add_links actions' gains, as
+    links.propose scales its link proposals (the returned add_links map stays unscaled: links.propose applies the same
+    multiplier itself, so a proposal is not scaled twice).
+    The live spec (model.SPECS) and its calibrator come from the daily shadow test (engine/modeleval.py). A calibrated
+    spec's odds, p_now, p_after, gains and potential are all on the calibrated scale.
     add_links actions carry anchor_status (anchor_status()) and sources (filled in by brain.analyze from link_gaps)."""
+    from .modeleval import apply_calibrator
+    now = now or dt.datetime.now(dt.timezone.utc)
     skip_urls, no_request_sites = set(skip_urls), set(no_request_sites)
+    link_scale = float((calibration or {}).get("index", 1.0) or 1.0)
     applied, search, found = _applied_targets(db), _last_search(db), _anchor_found(db)
     recs = frame(db)
-    m, meta = train(recs)
+    live_name, live, cal = _live_model(db, recs, now)
+    inter = spec_of(live_name)["inter"]
+    m, meta = train(recs, live_name)
     usable = m is not None and meta.get("quality") in ("good", "fair")
-    X = np.array([vector(r["raw"]) for r in recs]) if recs else np.zeros((0, len(NAMES)))
+    X = np.array([vector(r["raw"], inter) for r in recs]) if recs else np.zeros((0, len(NAMES) + len(inter)))
+
+    def odds(rows):
+        return apply_calibrator(cal, predict(m, rows))
     if m is not None:
-        P = predict(m, X)
+        P = odds(X)
     else:
         P = np.array([r["raw"]["site_rate"] for r in recs])
     actions, request_gain, link_gain = [], {}, {}
@@ -390,7 +508,7 @@ def score(db, request_rate=0.1, max_actions=80, per_site=12, skip_urls=(), no_re
                 continue
             if a == "fix_trust" and not r["raw"]["trust"]:
                 continue
-            after = float(predict(m, [vector(simulate(r["raw"], a))])[0]) if usable else min(0.99, p + FALLBACK_RISE[a] * (1 - p))
+            after = float(odds([vector(simulate(r["raw"], a), inter)])[0]) if usable else min(0.99, p + FALLBACK_RISE[a] * (1 - p))
             if after - p > 0.01:
                 opts.append((a, after))
                 if a == "add_links":
@@ -403,9 +521,10 @@ def score(db, request_rate=0.1, max_actions=80, per_site=12, skip_urls=(), no_re
             request_gain[r["url"]] = weight * (after - p)
             opts.append(("request", after))
         for a, after in opts:
+            gain = weight * (after - float(p)) * (link_scale if a == "add_links" else 1.0)
             act = {"site": r["site"], "url": r["url"], "title": r["title"], "bucket": r["bucket"], "action": a,
                    "label": ACTIONS[a], "p_now": round(float(p), 3), "p_after": round(after, 3),
-                   "gain": round(weight * (after - float(p)), 4)}
+                   "gain": round(gain, 4)}
             if a == "add_links":
                 act.update(anchor_status=anchor_status(r["url"], r["site"], applied, search, found), sources=[])
             actions.append(act)
@@ -427,6 +546,11 @@ def score(db, request_rate=0.1, max_actions=80, per_site=12, skip_urls=(), no_re
         if len(picked) >= max_actions:
             break
     meta["used_for_actions"] = usable
+    meta["live"] = {"name": live_name, "since": live.get("since"),
+                    "why": live.get("why") or (STANDARD_WHY if live_name == DEFAULT_SPEC else None),
+                    "calibrated": cal is not None, "calibrator": cal}
+    meta["forecast"], meta["shadow"] = _eval_rows(db, live_name)
+    meta["forecast_quality"] = forecast_quality((meta["forecast"] or {}).get("skill"))
     db.execute("DELETE FROM model")
     db.execute("INSERT INTO model VALUES(?,?)", (meta["trained_at"], json.dumps({"meta": meta, "model": m})))
     db.commit()
