@@ -368,7 +368,14 @@ class Upload:
             at = stored_at(key) if callable(stored_at) else None
             return at if isinstance(at, str) else None
         stored = answer.get("generated_at") if isinstance(answer, dict) and answer.get("skipped") else None
-        for name, body in parts(table).items() if self.parts_ok else ():
+        bodies = parts(table)
+        if "diagnosis" not in bodies and self._holds(f"{key}:diagnosis"):
+            # The site had a diagnosis part and has none now (every page confirmed indexed, or no diagnosis this run):
+            # an empty one, so the evidence of an older upload never shows under today's table. Sent like any part,
+            # so it is skipped while unchanged.
+            bodies["diagnosis"] = {"site": table["site"], "generated_at": table["generated_at"],
+                                   "schema_version": table["schema_version"], "part": "diagnosis", "rows": {}}
+        for name, body in bodies.items() if self.parts_ok else ():
             if name in self.refused:
                 continue
             _, answer = self.put(f"{key}:{name}", body, optional=True)
@@ -380,6 +387,11 @@ class Upload:
                 log("[dashboard] the dashboard does not accept site parts yet; the full site tables were uploaded")
                 break
         return stored or table["generated_at"]
+
+    def _holds(self, key):
+        """True when this engine sent the key to this dashboard before (dash.stored_at knows it)."""
+        stored_at = getattr(self.dash, "stored_at", None)
+        return callable(stored_at) and stored_at(key) is not None
 
     def run_log(self, run_id, text):
         """This run's own log (dash.put_log), under log:<run_id>."""

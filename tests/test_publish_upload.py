@@ -249,6 +249,29 @@ class ContentAddressedUploadTests(unittest.TestCase):
         keys = self.dash.s.keys()
         self.assertEqual([keys.count(f"site:{s}:diagnosis") for s in SITES], [1, 2, 1])
 
+    def test_a_site_whose_diagnosis_part_went_away_gets_an_empty_one(self):
+        """WD-P1: a part was only sent when non-empty and never removed, so a site whose pages are now all confirmed
+        indexed (or whose diagnosis failed this run) kept showing the evidence of an older upload."""
+        results = results_for(SITES)
+        publish.push(self.dash, self.db, results, "2026-11-30T12:50:00+00:00", {}, "")
+        self.assertFalse([k for k in self.dash.s.keys() if k.endswith(":diagnosis")], "never sent: nothing to empty")
+        for s in SITES:
+            url = f"https://{s}/two/"
+            self.db.execute("INSERT INTO urls(url,site,kind,in_sitemap) VALUES(?,?,?,?)", (url, s, "post", 1))
+            self.db.execute("INSERT INTO triage(url,site,bucket,value) VALUES(?,?,?,?)", (url, s, "CRAWLED_NOT_INDEXED", 1))
+        diagnose(self.db)
+        publish.push(self.dash, self.db, results, "2026-11-30T13:00:00+00:00", {}, "")
+        self.db.execute("UPDATE triage SET cls='indexed_ok', cause='INDEXED_CONFIRMED' WHERE site='b.com'")
+        publish.push(self.dash, self.db, results, "2026-11-30T13:10:00+00:00", {}, "")
+        sent = [(u.rsplit("/", 1)[-1], json.loads(gzip.decompress(kw["data"]))) for m, u, kw in self.dash.s.calls
+                if u.endswith(":diagnosis")]
+        self.assertEqual([k for k, _ in sent], ["site:a.com:diagnosis", "site:b.com:diagnosis", "site:c.com:diagnosis",
+                                                "site:b.com:diagnosis"])
+        self.assertEqual(sent[-1][1], {"site": "b.com", "generated_at": "2026-11-30T13:10:00+00:00", "schema_version": 2,
+                                       "part": "diagnosis", "rows": {}})
+        publish.push(self.dash, self.db, results, "2026-11-30T13:20:00+00:00", {}, "")
+        self.assertEqual(self.dash.s.keys().count("site:b.com:diagnosis"), 2, "the empty part is not sent again unchanged")
+
     def test_a_changed_site_is_the_only_table_sent_again(self):
         results = results_for(SITES)
         publish.push(self.dash, self.db, results, "2026-11-30T13:00:00+00:00", {}, "")
