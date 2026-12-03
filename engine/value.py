@@ -11,7 +11,9 @@ site_values(db, sites)      {site: V} over the 90 days ending two days ago:
                                   overlapping the window, prorated by overlap days (a monthly total is assumed to be
                                   spread evenly) and apportioned to search by GA4's organic share of sessions (equal
                                   revenue per visit across channels). Imported 'sale' rows are ignored when GA4 already
-                                  records purchases, so a sale is never counted twice.
+                                  records purchases, so a sale is never counted twice; and when 'ad' rows are imported,
+                                  GA4 counts its purchase revenue only (its total includes AdSense when the two are
+                                  linked), so ad money is never counted twice either.
                               state, first match wins: unknown (no source, more than one currency, imports without
                               GA4 visits to apportion them, an imported source covering fewer than 28 days of the
                               window, or GA4 records no revenue and nothing was imported); too_little_traffic (C < 100,
@@ -245,7 +247,14 @@ def _site_value(site, ga4, C, org, alls, rows, start, end, window, daily=None):
             n_known = False
         else:
             n_i += orders * frac
-    currencies = sorted({r[9] for r in used} | ({ga4.get("currency")} if tracked and ga4.get("currency") else set()))
+    ga4_purchases_only = tracked and any(r[2] == "ad" for r in used)
+    if ga4_purchases_only:
+        # GA4's total revenue includes AdSense when the two are linked: with ad revenue imported, GA4 counts its
+        # purchase revenue only, so ad money comes from the import and is never counted twice.
+        r_g = org[4] or 0.0
+        V["_ga4_col"] = "purchase_revenue"
+    V["_used"] = used
+    currencies =sorted({r[9] for r in used} | ({ga4.get("currency")} if tracked and ga4.get("currency") else set()))
     sources = ([{"source": "ga4", "property": ga4.get("property")}] if tracked else []) + \
         [{"source": src, "import_id": iid} for src, iid in sorted({(r[1], r[0]) for r in used})]
     if ignored_sales:
@@ -312,6 +321,9 @@ def _site_value(site, ga4, C, org, alls, rows, start, end, window, daily=None):
             f"imported revenue over the days its files cover ({days})"
     else:
         head = f"From {' and '.join(p for p in parts if p)} over {WINDOW_DAYS} days"
+    if ga4_purchases_only:
+        head += ("; Google Analytics purchase revenue only, since its total can include the ad revenue imported from "
+                 "your files")
     V["why"] = (head
                 + ("" if V["lo"] is not None else "; no order count, so no range")
                 + (f"; organic visits are {V['rho']}x search clicks, so other search engines are in the count and "
@@ -328,16 +340,17 @@ def _page_data(db, sites, out, ga, imports, b90, start, end):
     for url, site, c in db.execute(f"SELECT url, site, COALESCE(gsc_clicks,0) FROM perf WHERE site IN ({marks})", sites):
         gsc[site][url] = c
     rev = defaultdict(lambda: defaultdict(float))
-    for site, url, total in db.execute(f"SELECT site, url, total_revenue FROM ga4_pages WHERE channel='organic' AND url != '' "
-                                       f"AND site IN ({marks})", sites):
+    for site, url, total, purchase in db.execute(
+            f"SELECT site, url, total_revenue, purchase_revenue FROM ga4_pages WHERE channel='organic' AND url != '' "
+            f"AND site IN ({marks})", sites):
         if out[site]["sources"] and out[site]["sources"][0]["source"] == "ga4":
-            rev[site][url] += total or 0.0
+            rev[site][url] += (purchase if out[site].get("_ga4_col") == "purchase_revenue" else total) or 0.0
     for site in sites:
-        share = out[site].get("search_share", 1.0 if imports.get(site) else 0.0)
+        used = out[site].get("_used") or []            # the rows the site's value counts (an ignored sale is not one)
+        share = out[site].get("search_share", 1.0 if used else 0.0)
         scale = out[site].get("_scale") or {}
-        for r in imports.get(site, []):
-            if r[4] and r[1] in {s["source"] for s in out[site]["sources"]} and \
-                    {"source": r[1], "import_id": r[0]} in out[site]["sources"]:
+        for r in used:
+            if r[4]:
                 # Over the clicks of the days the source covers, like the site's value: scaled to the window's clicks.
                 rev[site][r[4]] += r[7] * _overlap(r[5], r[6], start, end) * share * scale.get(r[1], 1.0)
         urls = set(gsc[site]) | set(b90.get(site, {})) | set(rev[site])

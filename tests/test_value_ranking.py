@@ -206,6 +206,32 @@ class SiteValues(unittest.TestCase):
         self.assertEqual((V["state"], V["per_click"], V["currency"]), ("too_little_traffic", None, "USD"))
         self.assertIn("60 search clicks", V["why"])
 
+    def test_imported_ad_revenue_is_never_counted_twice_with_ga4_total_revenue(self):
+        # GA4's total revenue includes AdSense when the two are linked: with ad revenue imported, GA4's purchase revenue
+        # is used instead, so the ad money comes from the import only.
+        self.clicks(G, 900, days=90)
+        rows = [(G, "", "organic", 400, 4, 40.0, 140.0), (G, f"https://{G}/a/", "organic", 100, 1, 10.0, 60.0),
+                (G, "", "all", 1000, 10, 100.0, 400.0)]
+        self.db.executemany('INSERT INTO ga4_pages(site, url, channel, "start", "end", sessions, transactions, '
+                            'purchase_revenue, total_revenue, fetched_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                            [(s, u, ch, START.isoformat(), END.isoformat(), se, t, pr, tr, "2026-12-03")
+                             for s, u, ch, se, t, pr, tr in rows])
+        store.set_meta(self.db, G, ga4={"state": "ok", "property": "properties/1", "currency": "USD",
+                                        "revenue_tracked": True, "why": "", "at": "2026-12-03T00:00:00+00:00"})
+        self.db.commit()
+        self.assertAlmostEqual(self.values(G)[G]["per_click"], round(200 / 900, 4), msg="no ad import: total revenue")
+        self.imp(G, 300.0, kind="ad", start=START.isoformat(), end=END.isoformat(), source="adsense")
+        self.imp(G, 500.0, kind="sale", orders=5, start=START.isoformat(), end=END.isoformat(), source="adsense")
+        self.db.execute("UPDATE revenue SET url=? WHERE kind='sale'", (f"https://{G}/b/",))
+        self.db.commit()
+        V = self.values(G)[G]
+        self.assertEqual((V["state"], V["ignored_sales"]), ("ok", 1))
+        self.assertAlmostEqual(V["per_click"], round((50 + 150) / 900, 4), places=4)
+        self.assertAlmostEqual(V["revenue"], 200.0, places=2)
+        self.assertIn("purchase revenue", V["why"])
+        self.assertAlmostEqual(V["_pages"][f"https://{G}/a/"][0], 10.0, msg="the page's GA4 purchase revenue, not its total")
+        self.assertNotIn(f"https://{G}/b/", V["_pages"], "an ignored sale adds nothing to a page either")
+
     def test_imports_without_ga4_visits_cannot_be_apportioned(self):
         self.clicks(G, 1000)
         self.imp(G, 300.0)
