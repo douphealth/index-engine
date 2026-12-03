@@ -311,6 +311,61 @@ class Pull(Base):
         self.assertIsNone(ga4.client(self.tmp / "missing.txt"))
 
 
+class Budget(Base):
+    """Google Analytics gets a total time per run (resolve and pull together): a slow API never holds the daily run, and
+    what it could not read keeps its last state and data."""
+
+    def slow(self, google, step):
+        clock = [1000.0]
+        real = google.request
+
+        def request(method, url, **kw):
+            clock[0] += step                      # every answer takes `step` seconds
+            return real(method, url, **kw)
+        google.request = request
+        p = patch("engine.ga4.time.monotonic", lambda: clock[0])
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_calls_have_short_timeouts_and_one_retry(self):
+        google = self.standard()
+        seen = []
+        real = google.request
+        google.request = lambda method, url, **kw: (seen.append(kw.get("timeout")), real(method, url, **kw))[1]
+        ga4.resolve(self.db, self.client(google), [G], folder=self.folder)
+        google.reports = {"properties/1": [row("/x/", "Organic Search", 3)]}
+        google.override["properties/1:runReport"] = [ConnectionResetError("reset")] * 3
+        with patch("engine.util.time.sleep"):
+            self.assertEqual(ga4.pull(self.db, self.client(google), [G], today=TODAY), {G: "error"})
+        self.assertTrue(seen)
+        self.assertTrue(all(t == (15, 60) for t in seen), set(seen))
+        self.assertEqual(len(google.override["properties/1:runReport"]), 1, "one retry, not two")
+
+    def test_pull_stops_at_the_budget_and_leaves_the_state_as_it_was(self):
+        google = self.standard(reports={"properties/1": [row("/x/", "Organic Search", 3)],
+                                        "properties/2": [row("/x/", "Organic Search", 4, host="micegoneguide.com")]},
+                               totals={"properties/1": (1.0, 1.0), "properties/2": (0, 0)})
+        ga4.resolve(self.db, self.client(google), [G, M], folder=self.folder)
+        ga4.pull(self.db, self.client(google), [G, M], today=TODAY)
+        before = {s: (self.meta(s), self.pages(s)) for s in (G, M)}
+        self.slow(google, ga4.BUDGET_S + 1)                     # the first answer uses up the whole budget
+        google.reports["properties/1"] = [row("/x/", "Organic Search", 99), row("/y/", "Direct", 1), row("/", "Direct", 1)]
+        out = ga4.pull(self.db, self.client(google), [G, M], today=TODAY)
+        self.assertEqual(out, {})
+        self.assertEqual({s: (self.meta(s), self.pages(s)) for s in (G, M)}, before)
+        lines = [line for line in self.logs if "ran out" in line]
+        self.assertEqual(len(lines), 1, self.logs)
+        self.assertIn("2 sites keep their last", lines[0])
+
+    def test_resolve_stops_at_the_budget_and_leaves_the_mapping_as_it_was(self):
+        google = self.standard()
+        self.slow(google, ga4.BUDGET_S + 1)
+        out = ga4.resolve(self.db, self.client(google), [G, M, P], folder=self.folder)
+        self.assertEqual(out, {})
+        self.assertEqual({s: self.meta(s) for s in (G, M, P)}, {G: {}, M: {}, P: {}}, "nothing saved: looked up next run")
+        self.assertEqual(len([line for line in self.logs if "ran out" in line]), 1, self.logs)
+
+
 class Doctor(Base):
     def test_the_connection_check_has_a_ga4_column_with_a_fix(self):
         self.assertIn("ga4", doctor.SITE_COLUMNS)
