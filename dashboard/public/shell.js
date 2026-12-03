@@ -6,7 +6,8 @@ const ShellModel = {
   /* The five sections, the same on a phone (tab bar) and a desk (side menu): [label, href, data-r, search words]. */
   GROUPS: [
     { key: "today", label: "Today", hub: "#/", items: [["Today", "#/", "", "home needs you status what the engine did overview"]] },
-    { key: "approvals", label: "Approvals", hub: "#/approvals", items: [
+    { key: "actions", label: "Actions", hub: "#/actions", items: [
+      ["Actions", "#/actions", "actions", "decisions recommendations to do approve dismiss snooze evidence impact verified"],
       ["Prune queue", "#/prune", "prune", "noindex redirect 301 approve thin pages"],
       ["Cleanups", "#/cleanups", "cleanups", "cleanup scaffolding template sections boilerplate approve"],
       ["Links", "#/links", "links", "internal links approvals proposals link gaps"],
@@ -33,7 +34,7 @@ const ShellModel = {
   /* Hub pages reached from the tab bar; the side menu lists their sub-pages instead. */
   HUBS: [["Approvals", "#/approvals", "inbox waiting queues"], ["Activity", "#/activity", "what the engine did history"]],
   /* Which tab a route belongs to (anything the router does not know is Today). */
-  TAB_OF: { "": "today", approvals: "approvals", prune: "approvals", cleanups: "approvals", links: "approvals", requests: "approvals", fixes: "approvals",
+  TAB_OF: { "": "today", actions: "actions", approvals: "actions", prune: "actions", cleanups: "actions", links: "actions", requests: "actions", fixes: "actions",
     sites: "sites", site: "sites", pages: "sites", growth: "sites", recovery: "sites", revival: "sites", crawl: "sites", plan: "sites",
     activity: "activity", runs: "activity", alerts: "activity", results: "activity", overview: "activity",
     settings: "settings", connections: "settings", notifications: "settings" },

@@ -301,7 +301,7 @@
         }
       }
     } else if (card.cta && card.cta.label) {
-      out.push({ id: "cta", label: card.cta.label, href: card.cta.href || null, action: card.cta.action || null, cls: card.tier <= 1 ? "primary" : "" });
+      out.push({ id: "cta", label: card.cta.label, href: card.cta.href || null, action: card.cta.action || null, cls: "primary" });
     }
     if (card.href && !(card.cta && card.cta.href === card.href)) out.push({ id: "open", label: card.queue ? "Open the queue" : "Open", href: card.href });
     out.push({ id: "evidence", label: "Evidence" });
@@ -599,7 +599,7 @@
       effort: effortOf({ minutes }, g.kind === "request" ? "you" : decide ? "you, then your PC" : "you"),
       risk: riskOf(g.kind, { redirect, ownerOnly: owner }), evidence: evidence.slice(0, 8), verification,
       queue: g.kind === "request" ? null : { kind: g.kind, ids: g.rows.map((r) => r.id), status: g.status, rows: g.rows, vers: g.vers },
-      requests: g.kind === "request" ? g.rows : null, updatedAt: latest }, ctx);
+      requests: g.kind === "request" ? g.rows : null, verificationRows: g.kind === "request" ? g.vers : null, updatedAt: latest }, ctx);
   }
 
   function decisionCard(d, ctx) {

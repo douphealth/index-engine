@@ -32,6 +32,7 @@
 <script src="/app.js" defer></script>
 <script src="/today.js" defer></script>
 <script src="/actions-model.js" defer></script>
+<script src="/actions.js" defer></script>
 <script src="/notify.js" defer></script>
 <script src="/shell.js" defer></script>
 </head>
@@ -51,9 +52,10 @@
           <a href="#/" data-r=""><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 9.5 10 3l7 6.5V17h-4.5v-4.5h-5V17H3z"/></svg></span><span class="t">Today</span></a>
         </div>
       </section>
-      <section class="nav-group" data-g="approvals">
-        <button class="nav-label" type="button" aria-expanded="true" aria-controls="ng-approvals"><span>Approvals</span><svg class="chev" viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg></button>
-        <div class="nav-items" id="ng-approvals">
+      <section class="nav-group" data-g="actions">
+        <button class="nav-label" type="button" aria-expanded="true" aria-controls="ng-actions"><span>Actions</span><svg class="chev" viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg></button>
+        <div class="nav-items" id="ng-actions">
+          <a href="#/actions" data-r="actions"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 11.5 5.5 4h9l2.5 7.5V16H3z"/><path d="M3 11.5h4l1 2h4l1-2h4"/></svg></span><span class="t">Actions</span></a>
           <a href="#/prune" data-r="prune"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6h12"/><path d="M8 6V4.5h4V6"/><path d="M5.5 6l.8 10h7.4l.8-10"/><path d="M8.5 9v4.5M11.5 9v4.5"/></svg></span><span class="t">Prune queue</span><span class="badge" id="b-prune"></span></a>
           <a href="#/cleanups" data-r="cleanups"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><circle cx="6" cy="6" r="2.2"/><circle cx="6" cy="14" r="2.2"/><path d="M8 7.2 16 13M8 12.8 16 7"/></svg></span><span class="t">Cleanups</span></a>
           <a href="#/links" data-r="links"><span class="ico-tile"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M8.5 11.5a3 3 0 0 0 4.2 0l3-3a3 3 0 0 0-4.2-4.2l-1 1"/><path d="M11.5 8.5a3 3 0 0 0-4.2 0l-3 3a3 3 0 0 0 4.2 4.2l1-1"/></svg></span><span class="t">Links</span><span class="badge" id="b-links"></span></a>
@@ -123,7 +125,7 @@
 
 <nav class="tabbar" id="tabbar" aria-label="Sections">
   <a href="#/" data-tab="today"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 9.5 10 3l7 6.5V17h-4.5v-4.5h-5V17H3z"/></svg><span>Today</span><span class="badge" id="b-today"></span></a>
-  <a href="#/approvals" data-tab="approvals"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 11.5 5.5 4h9l2.5 7.5V16H3z"/><path d="M3 11.5h4l1 2h4l1-2h4"/></svg><span>Approvals</span><span class="badge soft" id="b-approvals"></span></a>
+  <a href="#/actions" data-tab="actions"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 11.5 5.5 4h9l2.5 7.5V16H3z"/><path d="M3 11.5h4l1 2h4l1-2h4"/></svg><span>Actions</span><span class="badge soft" id="b-approvals"></span></a>
   <a href="#/sites" data-tab="sites"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M3 10h14M10 3c2 2.2 2.8 4.6 2.8 7S12 14.8 10 17c-2-2.2-2.8-4.6-2.8-7S8 5.2 10 3z"/></svg><span>Sites</span></a>
   <a href="#/activity" data-tab="activity"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 10.5h3l2-5 4 9 2-4h3"/></svg><span>Activity</span></a>
   <a href="#/settings" data-tab="settings"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6h7M15 6h1M4 14h1M9 14h7"/><circle cx="13" cy="6" r="2"/><circle cx="7" cy="14" r="2"/></svg><span>Settings</span></a>

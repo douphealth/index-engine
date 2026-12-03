@@ -269,7 +269,8 @@ function signature() {
   return JSON.stringify([ids(st.links, (l) => `${l.id}${l.status}${(l.result || "").length}`), ids(st.prunes, (p) => `${p.id}${p.status}`),
     ids(st.cleanups, (c) => `${c.id}${c.status}`), ids(st.commands, (c) => `${c.id}${c.status}`), ids((st.runs || []).slice(0, 5), (r) => `${r.id}${r.status}`),
     ids(st.alerts, (a) => `${a.id}${a.acked}${a.resolved_at ? 1 : 0}`), ids(st.fixes, (f) => `${f.id}${f.status}`), (st.url_state || []).length,
-    settings, S.summary && S.summary.generated_at]);
+    settings, S.summary && S.summary.generated_at, ids(st.action_state, (a) => `${a.key}=${a.status}@${a.until || ""}`),
+    S.summary && S.summary.verification && S.summary.verification.at]);
 }
 
 /** The banner shown while the dashboard cannot be reached: how old the data on the screen is, and a Retry. */
@@ -2721,6 +2722,7 @@ function routeOf(hash) {
 }
 const ROUTES = {
   "": { title: "Today", view: () => (typeof viewToday === "function" ? viewToday() : noData()) },
+  "actions": { title: "Actions", view: (p) => (typeof viewActions === "function" ? viewActions(p) : noData()) },
   "approvals": { title: "Approvals", view: viewApprovals },
   "prune": { title: "Prune queue", view: (p) => viewPrune(p) },
   "cleanups": { title: "Cleanups", view: viewCleanups },

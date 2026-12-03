@@ -592,3 +592,55 @@ dialog.jump-dlg { padding: 0; width: min(600px, calc(100vw - 24px)); margin-top:
 /* The page's own heading: the top bar shows the title under 961px, so there it is kept for screen readers only. */
 .visually-hidden { position: absolute !important; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 @media (max-width: 960px) { .page-h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; } }
+
+/* Actions (#/actions) and the card Today shares with it: chips for impact, effort, risk and evidence freshness; a
+   windowed list (vlist); evidence in a bottom sheet on a phone and a sticky pane from 1100px. */
+.vl-pad { width: 100%; }
+.vl-body { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); }
+.ac-meta { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; }
+.ac-meta .chip { margin: 0; }
+.chip.ac-site { font-weight: 600; color: var(--fg); overflow-wrap: anywhere; }
+.ac-chips { display: flex; flex-wrap: wrap; gap: 4px 6px; margin-top: 2px; }
+.ac-chips .chip { margin: 0; display: inline-flex; align-items: center; gap: 5px; font-size: 12px; padding: 2px 9px; }
+.ac-fresh .dot, .ac-ev .dot { width: 7px; height: 7px; }
+.ac-fresh.fresh .dot, .ac-ev.fresh .dot { background: var(--good); }
+.ac-fresh.aging .dot, .ac-ev.aging .dot { background: var(--warn); }
+.ac-fresh.stale .dot, .ac-ev.stale .dot { background: var(--bad); }
+.chip.ac-fresh.stale { background: color-mix(in srgb, var(--bad) 12%, transparent); color: var(--bad); }
+.chip.ac-fresh.aging { color: var(--warn); }
+.ac-ver { color: var(--fg); }
+.ac-money { font-style: italic; }
+.ac-card.is-open { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent), var(--shadow); }
+.ac-card .qcard-actions .btn.ghost { margin-left: auto; }
+.ac-filters { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.ac-filters select { min-height: 36px; max-width: 100%; border: 1px solid var(--line); border-radius: var(--radius-ctl); background: var(--card); padding: 5px 10px; }
+.ac-filter { min-width: 0; max-width: 100%; }
+.ac-layout { display: grid; gap: var(--space-4); grid-template-columns: minmax(0, 1fr); align-items: start; }
+.ac-layout > * { min-width: 0; }
+.ac-pane { display: none; }
+@media (min-width: 1100px) {
+  .ac-layout { grid-template-columns: minmax(0, 1fr) minmax(320px, 400px); }
+  .ac-pane { display: block; position: sticky; top: 72px; max-height: calc(100vh - 88px); overflow: auto; overscroll-behavior: contain; }
+  .ac-pane .sec-head h2 { margin: 0; font-size: 16px; }
+}
+.ac-kvs { display: grid; gap: 6px; }
+.ac-kv { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 8px; font-size: 13px; }
+.ac-kv.warn > span:last-child { color: var(--warn); }
+.ac-basis { display: block; }
+.ac-fresh-line.stale > span:last-child { color: var(--bad); }
+.ac-evlist, .ac-rows { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.ac-ev { display: flex; gap: 10px; align-items: flex-start; font-size: 13px; }
+.ac-ev > .dot { margin-top: 6px; }
+.ac-rows li { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; justify-content: space-between; padding: 8px 0; border-top: 1px solid var(--line); font-size: 13px; }
+.ac-rows li:first-child { border-top: 0; }
+.ac-row-main { min-width: 0; flex: 1 1 220px; overflow-wrap: anywhere; }
+.ac-row-btns { display: flex; gap: 6px; flex-wrap: wrap; }
+@media (max-width: 640px) {
+  .ac-filters > * { flex: 1 1 140px; }
+  .ac-filters select { width: 100%; min-height: var(--tap); }
+  .ac-status { width: 100%; }
+  .ac-status button { flex: 1 1 auto; min-height: var(--tap); }
+  .ac-card .qcard-actions .btn.ghost { margin-left: 0; }
+  .ac-row-btns .btn { min-height: var(--tap); }
+}
+@media (pointer: coarse) { .ac-filters select, .ac-row-btns .btn { min-height: var(--tap); } }

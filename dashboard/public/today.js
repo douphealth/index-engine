@@ -288,14 +288,17 @@ const TodayUI = (() => {
     } }, "Request");
   }
 
+  /** What a card's one-tap button does: the prune sheet, resume, a retried undo, or closing a fix that looks resolved. */
+  function todayAct(action, item, btn) {
+    if (action === "approve_prunes") openPruneSheet(item.site || "");
+    else if (action === "resume") todaySetPaused(false, btn);
+    else if (action === "retry_undo") todayRetryUndo(item.groups, btn);
+    else if (action === "confirm_fix") todayConfirmFix(item.id, btn);
+  }
+
   /* ------------------------------------------------------------------ the page */
   function todayCard(c) {
-    const act = (btn) => {
-      if (c.cta.action === "approve_prunes") openPruneSheet(c.site);
-      else if (c.cta.action === "resume") todaySetPaused(false, btn);
-      else if (c.cta.action === "retry_undo") todayRetryUndo(c.groups, btn);
-      else if (c.cta.action === "confirm_fix") todayConfirmFix(c.id, btn);
-    };
+    const act = (btn) => todayAct(c.cta.action, c, btn);
     const external = (href) => /^https?:/i.test(href || "");
     const primary = c.cta.href
       ? h("a", { class: "btn primary", href: c.cta.href, ...(external(c.cta.href) ? { target: "_blank", rel: "noopener" } : {}) }, c.cta.label)
@@ -317,6 +320,13 @@ const TodayUI = (() => {
     if (steps) {
       extra = h("ul", { class: "qcard-list" }, ...steps.map((a) => h("li", { "data-action": a.key }, h("span", { title: a.title, text: a.title }),
         a.needed ? null : h("span", { class: "chip s-none", text: a.optional ? "optional" : "in progress" }))));
+    }
+    // The card the Decision Center draws (ActionsUI.card, compact): the same chips and evidence as #/actions. A card that
+    // groups several sites has no single card behind it, so it shows Today's own text and buttons only.
+    if (typeof ActionsUI === "object" && typeof ActionModel === "object") {
+      const m = S.view.__today && S.view.__today.model;
+      const mc = m && !(Array.isArray(c.sites) && c.sites.length > 1) ? ActionModel.cardFor(m, c) : null;
+      return ActionsUI.card(mc, { compact: true, need: c, actions: [primary, secondary], extra, steps: Boolean(steps) });
     }
     return h("article", { class: `qcard s-${c.severity}`, "data-key": c.key },
       h("div", { class: "qcard-top" }, h("span", { class: "qcard-icon", "aria-hidden": "true" }, todayIcon(c.kind)),
@@ -366,7 +376,8 @@ const TodayUI = (() => {
       need.length ? shown.map(todayCard)
         : h("div", { class: "card empty-state" }, h("span", { class: "es-icon", "aria-hidden": "true" }, todayIcon("check")),
           h("div", { class: "es-t", text: "Nothing needs you." }), h("div", { class: "small", text: "The engine keeps going." })),
-      need.length > 5 && !v.all ? h("button", { class: "btn", type: "button", onclick: () => { v.all = true; render(); } }, `Show all ${need.length}`) : null,
+      need.length > 5 && !v.all ? (typeof ActionsUI === "object" ? h("a", { class: "btn", href: "#/actions" }, `Show all ${need.length} in Actions`)
+        : h("button", { class: "btn", type: "button", onclick: () => { v.all = true; render(); } }, `Show all ${need.length}`)) : null,
       todayNudge(),
       optional.length ? [h("div", { class: "sec-head", style: { marginTop: "8px" } }, h("h2", { text: "When you have a minute" })), ...optional.map(todayCard)] : null,
       look.length ? todayLook(look) : null);
@@ -505,6 +516,7 @@ const TodayUI = (() => {
     const hit = v.activity[v.days];
     const cards = IndexGuide.needsYou(S.summary, S.st, hit ? hit.data : null, now);
     const vd = IndexGuide.verdict(S.summary, S.st, now, cards);
+    v.model = typeof ActionsUI === "object" && typeof ActionModel === "object" && S.summary ? ActionsUI.model(cards) : null;
     return h("div", { class: "today" }, todayVerdict(vd, now),
       h("div", { class: "today-col" }, todayNeeds(cards)),
       h("div", { class: "today-col" }, todayDid(), todaySites(cards, now), todayHow()));
@@ -516,7 +528,7 @@ const TodayUI = (() => {
       h("div", { class: "today-col" }, ...[0, 1, 2].map(() => h("span", { class: "skeleton card sk-card" }))));
   }
 
-  return { view, skeleton: todaySkeleton, openSheet, undoToast, openPruneSheet };
+  return { view, skeleton: todaySkeleton, openSheet, undoToast, openPruneSheet, act: todayAct };
 })();
 
 /** The Today screen. The router calls it for "#/". */

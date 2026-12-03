@@ -11,11 +11,12 @@ const html = pub("index.html"), app = pub("app.js");
 const SITES = ["micegoneguide.com", "gearuptofit.com", "gearuptogrow.com", "tenderatlas.shop"];
 const labels = (text, sites = SITES) => M.match(M.entries(sites), text).map((e) => e.label);
 
-test("the phone tab bar has the five sections, with the Today and Approvals badges", () => {
+test("the phone tab bar has the five sections, with the Today and Actions badges", () => {
   const bar = html.match(/<nav class="tabbar" id="tabbar"[^>]*>([\s\S]*?)<\/nav>/);
   assert.ok(bar, "index.html has <nav id='tabbar'>");
   const tabs = [...bar[1].matchAll(/<a href="([^"]+)" data-tab="([a-z]+)">/g)].map((m) => [m[1], m[2]]);
-  assert.deepEqual(tabs, [["#/", "today"], ["#/approvals", "approvals"], ["#/sites", "sites"], ["#/activity", "activity"], ["#/settings", "settings"]]);
+  assert.deepEqual(tabs, [["#/", "today"], ["#/actions", "actions"], ["#/sites", "sites"], ["#/activity", "activity"], ["#/settings", "settings"]]);
+  assert.match(bar[1], /data-tab="actions">[\s\S]*?<span>Actions<\/span><span class="badge soft" id="b-approvals">/, "the waiting count sits on Actions");
   assert.ok(bar[1].includes('id="b-today"') && bar[1].includes('id="b-approvals"'));
   assert.deepEqual(tabs.map(([href]) => href), [M.GROUPS[0].hub, ...M.GROUPS.slice(1).map((g) => g.hub)]);
 });
@@ -40,12 +41,14 @@ test("every old route stays reachable from the menu, and the new ones are there"
     "runs", "connections", "settings", "prune", "crawl"];
   const menu = new Set(M.GROUPS.flatMap((g) => g.items.map(([, , r]) => r)));
   for (const r of old.filter((x) => x !== "site")) assert.ok(menu.has(r), `#/${r} is in the menu`);
-  for (const r of ["approvals", "cleanups", "sites", "activity", "pages"]) assert.ok(html.includes(`href="#/${r}"`), `#/${r} is linked`);
+  for (const r of ["actions", "cleanups", "sites", "activity", "pages"]) assert.ok(html.includes(`href="#/${r}"`), `#/${r} is linked`);
+  assert.ok(menu.has("actions"), "the Decision Center is in the menu");
+  assert.ok(M.PAGES.some(([label, href]) => label === "Approvals" && href === "#/approvals"), "#/approvals stays reachable from Search or jump");
   assert.ok(!html.includes('href="/workspace"'), "Pages replaces the old /workspace link");
 });
 
 test("each route lights up its tab and its menu entry", () => {
-  const cases = { "": "today", prune: "approvals", cleanups: "approvals", links: "approvals", requests: "approvals", fixes: "approvals", approvals: "approvals",
+  const cases = { "": "today", actions: "actions", prune: "actions", cleanups: "actions", links: "actions", requests: "actions", fixes: "actions", approvals: "actions",
     sites: "sites", site: "sites", pages: "sites", growth: "sites", recovery: "sites", revival: "sites", crawl: "sites", plan: "sites",
     activity: "activity", runs: "activity", alerts: "activity", results: "activity", overview: "activity",
     settings: "settings", connections: "settings", "no-such-page": "today" };
@@ -57,6 +60,7 @@ test("each route lights up its tab and its menu entry", () => {
   assert.equal(M.sideFor("settings", new URLSearchParams("section=notifications")), "notifications");
   assert.equal(M.sideFor("settings", new URLSearchParams()), "settings");
   assert.equal(M.sideFor("nonsense", new URLSearchParams()), "");
+  assert.equal(M.sideFor("actions", new URLSearchParams("key=prune:a.com")), "actions");
 });
 
 test("the ids the views look up are all in the page, once", () => {
