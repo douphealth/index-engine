@@ -1,0 +1,165 @@
+"""Action ledger (engine/ledger.py): one row per change, its baseline, and (later) its measured outcomes."""
+import datetime as dt
+import json
+import sqlite3
+import unittest
+from unittest.mock import patch
+
+from engine import crawl, ledger, store
+
+UTC = dt.timezone.utc
+NOW = dt.datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+SITE = "plants.test"
+
+
+def mkdb():
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.executescript(store.SCHEMA)
+    for sql in store.MIGRATIONS:
+        try:
+            db.execute(sql)
+        except sqlite3.OperationalError:
+            pass
+    db.executescript(crawl.SCHEMA)
+    return db
+
+
+def at(days=0, hours=0, base=NOW):
+    return (base - dt.timedelta(days=days, hours=hours)).isoformat(timespec="seconds")
+
+
+def page(n):
+    return f"https://{SITE}/p{n}/"
+
+
+class LedgerCase(unittest.TestCase):
+    def setUp(self):
+        self.db = mkdb()
+        self.addCleanup(self.db.close)
+        patcher = patch.object(ledger, "log")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def link(self, op, url, when, status="applied", auto=None):
+        self.db.execute("INSERT INTO link_ops(id, site, source, target, anchor, status, applied_at, auto) "
+                        "VALUES(?,?,?,?,?,?,?,?)", (op, SITE, page(999), url, "a", status, when, auto))
+
+    def cleanup(self, op, url, when, auto, status="applied"):
+        self.db.execute("INSERT INTO cleanup_ops(id, site, url, status, applied_at, auto) VALUES(?,?,?,?,?,?)",
+                        (op, SITE, url, status, when, auto))
+
+    def inspected(self, url, when, coverage):
+        self.db.execute("INSERT INTO gsc_history VALUES(?,?,?)", (url, when, coverage))
+        self.db.execute("INSERT OR IGNORE INTO urls(url, site) VALUES(?,?)", (url, SITE))
+
+    def rows(self, kind=None):
+        sql = "SELECT * FROM action_ledger" + (" WHERE kind=?" if kind else "") + " ORDER BY executed_at, id"
+        return [dict(r) for r in self.db.execute(sql, (kind,) if kind else ())]
+
+
+class SyncTests(LedgerCase):
+    def test_three_link_ops_on_two_pages_give_three_rows_and_two_leads(self):
+        self.link("a", page(1), at(20))
+        self.link("b", page(1), at(10))
+        self.link("c", page(2), at(5))
+        self.assertEqual(ledger.sync(self.db, NOW)["new"], 3)
+        rows = self.rows("link")
+        self.assertEqual(len(rows), 3)
+        self.assertEqual({r["lead_id"] for r in rows}, {"link:a", "link:c"})
+        self.assertEqual(rows[1]["lead_id"], "link:a")              # the second link to p1 is folded into the first
+        self.assertEqual({r["actor"] for r in rows}, {"unknown"})   # links applied before link_ops.auto existed
+
+    def test_a_link_after_the_lead_window_starts_a_new_lead(self):
+        self.link("a", page(1), at(70))
+        self.link("b", page(1), at(5))
+        ledger.sync(self.db, NOW)
+        self.assertEqual([r["lead_id"] for r in self.rows("link")], ["link:a", "link:b"])
+
+    def test_actors_of_cleanups_and_prunes(self):
+        self.cleanup("x", page(1), at(3), 1)
+        self.cleanup("y", page(2), at(3), 0)
+        self.db.execute("INSERT INTO prune_ops(id, site, url, action, status, applied_at) VALUES('n', ?, ?, 'noindex', "
+                        "'applied', ?)", (SITE, page(3), at(2)))
+        self.db.execute("INSERT INTO prune_ops(id, site, url, action, target, status, applied_at) VALUES('r', ?, ?, "
+                        "'redirect', ?, 'applied', ?)", (SITE, page(4), page(5), at(2)))
+        ledger.sync(self.db, NOW)
+        got = {r["id"]: (r["kind"], r["actor"]) for r in self.rows()}
+        self.assertEqual(got, {"cleanup:x": ("cleanup", "engine-auto"), "cleanup:y": ("cleanup", "owner-approved"),
+                               "prune_noindex:n": ("prune_noindex", "owner-approved"),
+                               "prune_redirect:r": ("prune_redirect", "owner-approved")})
+
+    def test_an_unmarked_request_is_kept_as_withdrawn(self):
+        self.db.execute("INSERT INTO owner_state(url, site, requested_at) VALUES(?,?,?)", (page(1), SITE, "2026-12-02T14:56:44.075Z"))
+        ledger.sync(self.db, NOW)
+        (row,) = self.rows("request")
+        self.assertTrue(row["id"].startswith("request:"))
+        self.assertEqual((row["actor"], row["status"], row["executed_at"]), ("owner", "live", "2026-12-02T14:56:44+00:00"))
+        # the dashboard pull rebuilds owner_state; the owner unmarked the page
+        self.db.execute("DELETE FROM owner_state")
+        self.db.execute("INSERT INTO owner_state(url, site, ignored, requested_at) VALUES(?,?,0,NULL)", (page(1), SITE))
+        self.assertEqual(ledger.sync(self.db, NOW + dt.timedelta(hours=1))["withdrawn"], 1)
+        (row,) = self.rows("request")
+        self.assertEqual(row["status"], "withdrawn")
+        self.assertEqual(row["undone_at"], at(-1 / 24))
+
+    def test_undone_at_is_set_once(self):
+        self.link("a", page(1), at(5))
+        ledger.sync(self.db, NOW)
+        self.db.execute("UPDATE link_ops SET status='undone' WHERE id='a'")
+        self.assertEqual(ledger.sync(self.db, NOW)["undone"], 1)
+        first = self.rows()[0]["undone_at"]
+        self.assertEqual(first, at(0))
+        self.assertEqual(ledger.sync(self.db, NOW + dt.timedelta(days=2))["undone"], 0)
+        self.assertEqual(self.rows()[0]["undone_at"], first)
+        self.assertEqual(self.rows()[0]["status"], "undone")
+
+    def test_a_second_sync_inserts_nothing(self):
+        self.link("a", page(1), at(5))
+        self.cleanup("x", page(2), at(3), 1)
+        self.db.execute("INSERT INTO owner_state(url, site, requested_at) VALUES(?,?,?)", (page(3), SITE, at(1)))
+        self.assertEqual(ledger.sync(self.db, NOW), {"new": 3, "undone": 0, "withdrawn": 0})
+        self.assertEqual(ledger.sync(self.db, NOW), {"new": 0, "undone": 0, "withdrawn": 0})
+        self.assertEqual(len(self.rows()), 3)
+
+    def test_a_fresh_change_is_captured_and_an_old_one_reconstructed(self):
+        fresh, old = page(1), page(2)
+        for u in (fresh, old):
+            self.inspected(u, at(20), "Discovered - currently not indexed")
+        self.inspected(old, at(5), "Submitted and indexed")             # after the change: not its baseline
+        self.db.execute("INSERT INTO gsc(url, inspected_at, coverage, last_crawl) VALUES(?,?,?,?)",
+                        (fresh, at(20), "Discovered - currently not indexed", None))
+        self.db.execute("INSERT INTO triage(url, site, bucket, flags, odds) VALUES(?,?,?,?,?)",
+                        (fresh, SITE, "DISCOVERED_NOT_INDEXED", "", 0.31))
+        self.db.execute("INSERT INTO page_trend(url, site, g_now, g_prev) VALUES(?,?,?,?)", (fresh, SITE, 4, 2))
+        for i in range(10, 50):                                         # comparable pages, nearest odds first
+            u = page(i)
+            self.db.execute("INSERT INTO gsc(url, coverage) VALUES(?,?)", (u, "Discovered - currently not indexed"))
+            self.db.execute("INSERT INTO triage(url, site, bucket, odds) VALUES(?,?,?,?)",
+                            (u, SITE, "DISCOVERED_NOT_INDEXED", 0.31 + (i - 10) * 0.01))
+        self.db.execute("INSERT INTO gsc(url, coverage) VALUES(?,?)", (page(60), "Submitted and indexed"))
+        self.db.execute("INSERT INTO triage(url, site, bucket, odds) VALUES(?,?,?,?)", (page(60), SITE, "INDEXED", 0.31))
+        self.link("new", fresh, at(hours=1))
+        self.link("old", old, at(10))
+        ledger.sync(self.db, NOW)
+        rows = {r["url"]: r for r in self.rows()}
+        new, prev = rows[fresh], rows[old]
+        self.assertEqual(new["baseline_src"], "captured")
+        b = json.loads(new["baseline"])
+        self.assertEqual(b["google"]["state"], "discovered")
+        self.assertEqual(b["triage"]["odds"], 0.31)
+        self.assertEqual((b["trend"]["g_now"], b["trend"]["g_prev"]), (4, 2))
+        self.assertEqual(len(b["controls"]), ledger.MAX_CONTROLS)
+        self.assertEqual(b["controls"][0], [page(10), 0.31])            # nearest by odds
+        self.assertNotIn(page(60), [c[0] for c in b["controls"]])       # another Google state is no control
+        self.assertEqual(b["captured_at"], at(0))
+        self.assertEqual(prev["baseline_src"], "reconstructed")
+        rb = json.loads(prev["baseline"])
+        self.assertEqual(rb["google"]["state"], "discovered")           # the state at t, not today's
+        self.assertNotIn("controls", rb)
+        # a discovered page: index at t+7+9, refetch at t+7, Google traffic at t+31: the refetch reading is due first
+        self.assertEqual(new["next_due"], at(-7, 1))
+
+
+if __name__ == "__main__":
+    unittest.main()

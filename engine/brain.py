@@ -68,7 +68,11 @@ def analyze(db, sites):
                            "WHERE url=?", (url,))
     # hook:diagnose
     pruned, demoted = prune_targets(db, results), demoted_sites(results)
-    # hook:learning
+    try:
+        from . import ledger
+        ledger.sync(db)
+    except Exception as e:                         # never at the cost of the analysis
+        log(f"[ledger] could not update the action ledger: {type(e).__name__}: {str(e)[:160]}")
     meta, actions, gains, potential = model.score(db, request_rate=impact.request_rate(db), skip_urls=pruned,
                                                   no_request_sites=demoted)
     prior = opportunities.portfolio_curves(db)
