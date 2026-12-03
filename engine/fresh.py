@@ -2,7 +2,8 @@
 """Fresh-content autopilot: on every tick, find posts and pages published or updated since the last look, and get them
 to the search engines within minutes: audit -> Google inspection -> site gate -> Bing/IndexNow.
 
-WordPress sites: one small REST call per site per tick when nothing changed.
+WordPress sites: one small REST call per site per tick when nothing changed. Sites are read side by side
+(config.WP_WORKERS at once, one request per site in flight); the database is used on the calling thread only.
 Other sites: at most once per config.FRESH_SITEMAP_MINUTES, one conditional request per sitemap root (ETag /
 Last-Modified, or a hash of the body when the server sends neither). Only a changed sitemap is read, and a sitemap index
 is followed only into the children that changed, so a metered site (tenderatlas.shop) pays for one request an hour.
@@ -17,7 +18,7 @@ import time
 from urllib.parse import urlsplit
 
 from . import alerts, audit, config, discover, sitemaps, store
-from .util import days_since, err_text, get, log, norm, now_iso, parse_ts, same_site
+from .util import days_since, err_text, fetched, get, log, norm, now_iso, parse_ts, same_site
 
 UNREACHABLE_AFTER = 6           # failed ticks in a row (about an hour) before the owner is told
 CHILDREN_PER_TICK = 5           # child sitemaps of an index read in one check
@@ -29,17 +30,84 @@ _sleep, _uniform = time.sleep, random.uniform        # tests replace these
 
 
 def changed(db, sites):
-    """{site: [(url, kind, modified, published)]}: what changed since the last acknowledged look."""
+    """{site: [(url, kind, modified, published)]}: what changed since the last acknowledged look.
+
+    The sites are read side by side and the database is used on this thread only: (a) each site's look is planned
+    here, in the sites' order; (b) the reads run on util.fetched's workers, at most config.WP_WORKERS sites at once and
+    one request per site in flight, without the database; (c) each result is applied here, in the sites' order, right
+    after the log lines its read held."""
+    metas, found, jobs = {}, {}, {}
+    for site in sites:
+        meta = metas[site] = store.get_meta(db, site)
+        job = _wp_plan(db, site, meta) if meta.get("wp") else _sitemap_plan(db, site, meta)
+        if job[0] == "items":
+            found[site] = job[1]
+        else:
+            jobs[site] = job
+    for site, result, error in fetched(list(jobs), lambda s: _read(s, jobs[s]), config.WP_WORKERS):
+        found[site] = _apply(db, site, metas[site], jobs[site], result, error)
     out = {}
     for site in sites:
-        meta = store.get_meta(db, site)
-        items = _wp_changes(db, site, meta) if meta.get("wp") else _sitemap_changes(db, site, meta)
-        due, held = _retries(meta)
+        items = found[site]
+        due, held = _retries(metas[site])
         if due or held:
             items = [x for x in items if x[0] not in held and x[0] not in due] + list(due.values())
         if items:
             out[site] = items          # the watermark moves in acknowledge(), after these are processed
     return out
+
+
+def _read(site, job):
+    """The network part of a planned look, on a worker thread: no database here. A WordPress site's posts then pages,
+    None when a listing failed; a sitemap site's (found, new validators), which raises when a sitemap does not answer."""
+    if job[0] == "wp":
+        _, base, since, wm = job
+        items = []
+        for typ in ("posts", "pages"):
+            got = _wp_listing(site, base, typ, since, wm)
+            if got is None:
+                return None            # never acknowledge a partial scan: the next tick retries every type
+            items += got
+        return items
+    _, roots, old, _ = job
+    return _read_sitemaps(roots, old)
+
+
+def _apply(db, site, meta, job, result, error):
+    """What changed on the site, from its read: on this thread, with the failure count and sitemap state kept."""
+    if job[0] == "wp":
+        if error is not None:
+            raise error
+        if result is None:
+            _note_failure(db, site)
+            return []
+        if not result:
+            _note_ok(db, site)
+        return result
+    waiting = job[3]
+    if error is not None:
+        log(f"[fresh] {site}: sitemap check failed ({err_text(error)}); tried again at the next check")
+        return waiting
+    found, new = result
+    items, capped = _new_items(db, site, meta, found, waiting)
+    validators = None if capped else new          # capped: read it all again next time, so nothing is skipped
+    if items:
+        store.set_meta(db, site, fresh_sitemap_pending={"validators": validators, "items": items})
+        return items
+    store.set_meta(db, site, fresh_sitemap_pending=None, **_validator_meta(validators))
+    _note_ok(db, site)
+    return []
+
+
+def _one(db, site, meta, job):
+    """A planned look read and applied on this thread."""
+    if job[0] == "items":
+        return job[1]
+    try:
+        result, error = _read(site, job), None
+    except Exception as e:
+        result, error = None, e
+    return _apply(db, site, meta, job, result, error)
 
 
 def _retries(meta, now=None):
@@ -80,22 +148,18 @@ def _keep_retries(db, site, done, failed):
 # ---------------------------------------------------------------- WordPress: the REST API, since the watermark
 
 def _wp_changes(db, site, meta):
+    return _one(db, site, meta, _wp_plan(db, site, meta))
+
+
+def _wp_plan(db, site, meta):
+    """('wp', base, since, watermark); ('items', []) for a site without a watermark, which starts from now."""
     base = meta.get("wp_base") or meta.get("base") or config.site_base(site)
     wm = parse_ts(meta.get("fresh_watermark"))
     if wm is None:
         store.set_meta(db, site, fresh_watermark=now_iso())
-        return []
+        return "items", []
     since = (wm - dt.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S")   # WP compares in site time; margin, then exact filter
-    items = []
-    for typ in ("posts", "pages"):
-        got = _wp_listing(site, base, typ, since, wm)
-        if got is None:
-            _note_failure(db, site)
-            return []                  # never acknowledge a partial scan: the next tick retries every type
-        items += got
-    if not items:
-        _note_ok(db, site)
-    return items
+    return "wp", base, since, wm
 
 
 def _wp_listing(site, base, typ, since, wm):
@@ -131,27 +195,21 @@ def _wp_listing(site, base, typ, since, wm):
 def _sitemap_changes(db, site, meta):
     """New or updated pages of a site without WordPress. Pages found earlier but not yet acknowledged (the site did not
     answer, say) are offered again on every tick until they are."""
+    return _one(db, site, meta, _sitemap_plan(db, site, meta))
+
+
+def _sitemap_plan(db, site, meta):
+    """('sitemap', roots, old validators, waiting) when the sitemaps are due a look: stamped now, before the read.
+    Otherwise ('items', the pages still waiting)."""
     pending = meta.get("fresh_sitemap_pending") or {}
     waiting = [tuple(x) for x in pending.get("items") or []]
     roots = meta.get("sitemap_roots") or []
     age = days_since(meta.get("fresh_sitemap_at"))
     if not roots or (age is not None and age * 1440 < config.FRESH_SITEMAP_MINUTES):
-        return waiting
+        return "items", waiting
     store.set_meta(db, site, fresh_sitemap_at=now_iso())
     old = {k: dict(meta.get(f"fresh_sitemap_{k}") or {}) for k in VALIDATORS}
-    try:
-        found, new = _read_sitemaps(roots, old)
-    except Exception as e:
-        log(f"[fresh] {site}: sitemap check failed ({err_text(e)}); tried again at the next check")
-        return waiting
-    items, capped = _new_items(db, site, meta, found, waiting)
-    validators = None if capped else new          # capped: read it all again next time, so nothing is skipped
-    if items:
-        store.set_meta(db, site, fresh_sitemap_pending={"validators": validators, "items": items})
-        return items
-    store.set_meta(db, site, fresh_sitemap_pending=None, **_validator_meta(validators))
-    _note_ok(db, site)
-    return []
+    return "sitemap", roots, old, waiting
 
 
 def _validator_meta(validators):
