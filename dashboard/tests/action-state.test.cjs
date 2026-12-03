@@ -76,6 +76,21 @@ test("/api/state returns the dismissed and still-snoozed rows, not the expired o
   } finally { db.sql.close(); }
 });
 
+test("WD-P2: past 2000 kept rows, a fresh dismissal is in /api/state and in /api/action's answer (newest first)", async () => {
+  const db = database(); try {
+    const add = db.sql.prepare("INSERT INTO action_state (key, site, status, until, updated_at) VALUES (?, ?, 'dismissed', NULL, ?)");
+    for (let i = 0; i < 2000; i++) add.run(`opps:old${i}.com`, `old${i}.com`, iso(30 * DAY - i * 1000));   // a month old
+    const r = await act(db, { key: "conflicts:tenderatlas.shop", site: "tenderatlas.shop", action: "dismiss" });
+    assert.equal(r.status, 200);
+    assert.equal(r.body.action_state.length, 2000);
+    assert.equal(r.body.action_state[0].key, "conflicts:tenderatlas.shop", "the answer carries the dismissal just made");
+    const s = await state(db);
+    assert.equal(s.body.action_state.length, 2000);
+    assert.equal(s.body.action_state[0].key, "conflicts:tenderatlas.shop", "and so does /api/state, so the card stays hidden");
+    assert.ok(!s.body.action_state.some((a) => a.key === "opps:old0.com"), "the oldest row is the one left out");
+  } finally { db.sql.close(); }
+});
+
 test("401 without a session, 403 from another origin: the same wall as every owner write", async () => {
   const { onRequest } = await import("../functions/_middleware.js");
   const env = { DASHBOARD_PASSWORD: "correct horse", SESSION_SECRET: "s".repeat(32), ENGINE_TOKEN: "t".repeat(40) };
