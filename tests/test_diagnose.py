@@ -270,7 +270,10 @@ class Diagnose(unittest.TestCase):
         self.assertNotEqual(f.row(newer)["cause"], "VERDICT_OUTDATED", "the Search data ends before the inspection")
         got = f.row(inside)
         self.assertEqual(got["cause"], "VERDICT_OUTDATED", "impressions up to yesterday's data can be after it")
-        self.assertTrue(any(e["src"] == "google_search" and e["dir"] == "+" and f"up to {day(1)}" in e["fact"]
+        # The fixture's Search data was pulled half a day ago (ago(0.5)), and a pull covers up to the day before it,
+        # so before 12:00 UTC the data ends two days back: expect whichever of the two ends comes first.
+        end = min(day(1), ((NOW - dt.timedelta(days=0.5)).date() - dt.timedelta(days=1)).isoformat())
+        self.assertTrue(any(e["src"] == "google_search" and e["dir"] == "+" and f"up to {end}" in e["fact"]
                             for e in got["evidence"]), got["evidence"])
 
     def test_a_reinspection_that_repeats_the_verdict_ends_the_contradiction(self):
