@@ -42,6 +42,18 @@ FEATURES = [
     ("is_post", "not a blog post", "blog post"),
 ]
 NAMES = [f[0] for f in FEATURES]
+
+# Features a spec may add after the 14 (a spec's "extra"), from the site's internal link graph (engine/graph.py,
+# page_graph). Neither depends on any page's Google verdict, unlike inl_indexed. name -> (transform of raw, phrase when
+# it pulls the odds DOWN because it is low, because it is high).
+PR_FLOOR = 0.05                      # internal PageRank (site mean 1.0) below this reads as this
+UNREACHABLE = 10                     # click depth of a page the home page cannot reach (capped here too)
+NEUTRAL_DEPTH = 3                    # click depth for every page of a site whose home page was not read
+EXTRA = {
+    "log_pagerank": (lambda raw: math.log(max(raw.get("pagerank", 1.0), PR_FLOOR)), "little internal link equity", None),
+    "click_depth": (lambda raw: float(min(raw.get("click_depth", NEUTRAL_DEPTH), UNREACHABLE)), None,
+                    "many clicks from the home page"),
+}
 MIN_CLASS = 20
 MIN_AUC = 0.60
 
@@ -56,6 +68,9 @@ SPECS = {
     "calib-v1": {"inter": (), "calib": "temporal_platt", "registered_at": "2026-12-03"},
     "agepost-v1": {"inter": (("is_post", "log_age"),), "calib": "", "registered_at": "2026-12-03"},
     "agepost-calib-v1": {"inter": (("is_post", "log_age"),), "calib": "temporal_platt", "registered_at": "2026-12-03"},
+    # 7 Dec 2026: agepost-v1 plus where the page sits in the site's link graph (true click depth, internal PageRank).
+    "agepost-graph-v1": {"inter": (("is_post", "log_age"),), "extra": ("log_pagerank", "click_depth"), "calib": "",
+                         "registered_at": "2026-12-07"},
 }
 DEFAULT_SPEC = "base-v1"
 # Calibrated odds mean something new (the chance Google's next look, about a week away, finds the page indexed) and
@@ -112,12 +127,15 @@ def _link_counts(db, sources=None):
 def frame(db, link_sources=None):
     """One record per scored URL: raw inputs plus the feature vector. `link_sources`, a dict, receives the link sources
     read for the counts (see _link_counts)."""
-    rows = db.execute("""
+    graph = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='page_graph'").fetchone()
+    rows = db.execute(f"""
         SELECT t.url, t.site, t.bucket, t.flags, t.value, a.words, a.title, u.in_sitemap, u.kind, u.published, u.first_seen,
                u.lastmod, COALESCE(p.bing_impr,0) AS bing_impr, COALESCE(p.bing_clicks,0) AS bing_clicks,
-               g.last_crawl
+               g.last_crawl, {"pg.pagerank" if graph else "NULL"} AS pagerank, {"pg.depth" if graph else "NULL"} AS click_depth,
+               {"pg.at" if graph else "NULL"} AS graph_at
         FROM triage t JOIN urls u ON u.url=t.url LEFT JOIN audits a ON a.url=t.url LEFT JOIN perf p ON p.url=t.url
-        LEFT JOIN gsc g ON g.url=t.url""").fetchall()
+        LEFT JOIN gsc g ON g.url=t.url {"LEFT JOIN page_graph pg ON pg.url=t.url" if graph else ""}""").fetchall()
+    has_depth = {r["site"] for r in rows if r["click_depth"] is not None}     # sites whose home page was read
     links = _link_counts(db, link_sources)
     labelled = [r for r in rows if r["bucket"] in POS | NEG]
     known = _site_counts([r["site"] for r in labelled], [int(r["bucket"] in POS) for r in labelled])
@@ -136,19 +154,23 @@ def frame(db, link_sources=None):
                "words": r["words"] or 0, "near_dup": int("NEAR_DUPLICATE" in flags), "thin": int("THIN" in flags),
                "trust": int("TRUST_RISK" in flags), "bing_impr": r["bing_impr"], "bing_click": int(r["bing_clicks"] > 0),
                "age": age if age is not None else 365, "depth": len([s for s in urlsplit(r["url"]).path.split("/") if s]),
-               "in_sitemap": int(bool(r["in_sitemap"])), "is_post": int(r["kind"] == "post")}
+               "in_sitemap": int(bool(r["in_sitemap"])), "is_post": int(r["kind"] == "post"),
+               "pagerank": r["pagerank"] if r["pagerank"] is not None else 1.0,
+               "click_depth": (r["click_depth"] if r["click_depth"] is not None
+                               else UNREACHABLE if r["site"] in has_depth and r["graph_at"] else NEUTRAL_DEPTH)}
         out.append({"url": r["url"], "site": r["site"], "bucket": r["bucket"], "flags": flags, "value": r["value"] or 0,
                     "title": r["title"] or "", "lastmod": r["lastmod"], "last_crawl": r["last_crawl"],
                     "ignored": "IGNORED" in flags, "raw": raw})
     return out
 
 
-def vector(raw, inter=()):
-    """The 14 transformed features, then one product per interaction (a, b) of two of them (a spec's 'inter')."""
+def vector(raw, inter=(), extra=()):
+    """The 14 transformed features, then one product per interaction (a, b) of two of them (a spec's 'inter'), then
+    the spec's EXTRA features (its 'extra')."""
     v = [raw["site_rate"], math.log1p(raw["inl_indexed"]), math.log1p(raw["inl_body"]), math.log1p(raw["inl_all"]),
          math.log1p(raw["words"]), raw["near_dup"], raw["thin"], raw["trust"], math.log1p(raw["bing_impr"]),
          raw["bing_click"], math.log1p(max(0, raw["age"])), raw["depth"], raw["in_sitemap"], raw["is_post"]]
-    return v + [v[NAMES.index(a)] * v[NAMES.index(b)] for a, b in inter]
+    return v + [v[NAMES.index(a)] * v[NAMES.index(b)] for a, b in inter] + [EXTRA[e][0](raw) for e in extra]
 
 
 def refresh_inter(X, inter=()):
@@ -249,6 +271,7 @@ def spec_of(spec=None):
         name = spec or DEFAULT_SPEC
         d = dict(SPECS[name], name=name)
     d["inter"] = tuple(tuple(x) for x in d.get("inter") or ())
+    d["extra"] = tuple(d.get("extra") or ())
     return d
 
 
@@ -256,14 +279,14 @@ def train(records, spec=None):
     """Fit the spec (a SPECS name or dict; default base-v1) on every Google verdict. m["spec"] = {name, inter};
     meta.oof = Brier and ECE of the out-of-fold odds of the same 5-fold check that gives the AUC."""
     spec = spec_of(spec)
-    inter = spec["inter"]
+    inter, extra = spec["inter"], spec["extra"]
     lab = [r for r in records if r["bucket"] in POS | NEG]
     y = np.array([1.0 if r["bucket"] in POS else 0.0 for r in lab])
     meta = {"trained_at": now_iso(), "n": len(lab), "indexed": int(y.sum()), "features": NAMES, "spec": spec["name"]}
     if y.sum() < MIN_CLASS or (len(y) - y.sum()) < MIN_CLASS:
         meta.update(quality="insufficient", note=f"needs at least {MIN_CLASS} indexed and {MIN_CLASS} non-indexed pages with Google verdicts")
         return None, meta
-    X = np.array([vector(r["raw"], inter) for r in lab])
+    X = np.array([vector(r["raw"], inter, extra) for r in lab])
     sites = np.array([r["site"] for r in lab])
     cv = cross_validate(X, y, sites, np.array([_fold(r["url"]) for r in lab]), return_oof=True, inter=inter)
     pooled, within, oof = cv[0], cv[1], (cv[2] if len(cv) > 2 else None)
@@ -278,10 +301,13 @@ def train(records, spec=None):
         meta["oof"] = {"brier": round(brier(y, oof), 4), "ece": round(ece(y, oof)[0], 4)}
     judge = within if within is not None else pooled
     meta["quality"] = "good" if judge and judge >= 0.75 else "fair" if judge and judge >= MIN_AUC else "weak"
-    m["names"] = NAMES + ["x".join(p) for p in inter] if inter else NAMES
+    m["names"] = NAMES + ["x".join(p) for p in inter] + list(extra)
     m["spec"] = {"name": spec["name"], "inter": [list(p) for p in inter]}
+    if extra:                                    # stored models of specs without extras stay exactly as before
+        m["spec"]["extra"] = list(extra)
     # What drives indexing on THESE sites: standardised coefficients, strongest first.
-    coef = sorted(zip(NAMES, m["w"][1:]), key=lambda kv: -abs(kv[1]))
+    coef = sorted(zip(NAMES + list(extra), m["w"][1:1 + len(NAMES)] + m["w"][1 + len(NAMES) + len(inter):]),
+                  key=lambda kv: -abs(kv[1]))
     meta["drivers"] = [{"feature": k, "weight": round(v, 3), "direction": "raises" if v > 0 else "lowers"} for k, v in coef[:8]]
     if meta["quality"] == "weak":
         meta["note"] = "held-out AUC below 0.60: odds are shown as rough estimates only"
@@ -290,19 +316,25 @@ def train(records, spec=None):
 
 def explain(m, x):
     """The (up to) three features pulling this page's odds down the most, in words. An interaction's contribution is
-    split equally between its two features, so only the 14 named features are ever described."""
+    split equally between its two features, so only the 14 named features and a spec's EXTRA ones are ever described."""
     z = (np.asarray(x, float) - np.array(m["mu"])) / np.array(m["sd"])
     full = np.array(m["w"][1:]) * z
+    inter = (m.get("spec") or {}).get("inter") or ()
+    extra = (m.get("spec") or {}).get("extra") or ()
     contrib = full[:len(NAMES)].copy()
-    for k, (a, b) in enumerate((m.get("spec") or {}).get("inter") or ()):
+    for k, (a, b) in enumerate(inter):
         contrib[NAMES.index(a)] += full[len(NAMES) + k] / 2
         contrib[NAMES.index(b)] += full[len(NAMES) + k] / 2
+    contrib = np.concatenate([contrib, full[len(NAMES) + len(inter):]])
+    zs = np.concatenate([z[:len(NAMES)], z[len(NAMES) + len(inter):]])
+    described = FEATURES + [(e, EXTRA[e][1], EXTRA[e][2]) for e in extra]
     out = []
     for i in np.argsort(contrib):
         if contrib[i] > -0.15 or len(out) == 3:
             break
-        name, low, present = FEATURES[i]
-        phrase = (present if z[i] > 0 else low) or (low if z[i] <= 0 else present)
+        z_i = zs[i]
+        name, low, present = described[i]
+        phrase = (present if z_i > 0 else low) or (low if z_i <= 0 else present)
         if phrase:
             out.append(phrase)
     return out
@@ -317,12 +349,23 @@ ACTIONS = {
 }
 
 
-def simulate(raw, action):
+DONORS_MAX = 3                       # links.MAX_PER_TARGET: the links one proposal run gives a page at most
+DAMPING = 0.85                       # graph.DAMPING
+
+
+def simulate(raw, action, donors=None):
+    """raw as it would be after the action. add_links: donors (link_donors) is the link equity of the related pages
+    that could link to it, best first; the page gains one link from each (at most DONORS_MAX) and the PageRank they
+    pass on. donors=None (the engine does not keep the site's text) assumes DONORS_MAX ordinary links, as before;
+    donors=[] (no page on the subject could link to it) changes nothing, so the model predicts no rise."""
     r = dict(raw)
     if action == "add_links":
-        r["inl_indexed"] += 3
-        r["inl_body"] += 3
-        r["inl_all"] += 3
+        k = DONORS_MAX if donors is None else min(DONORS_MAX, len(donors))
+        r["inl_indexed"] += k
+        r["inl_body"] += k
+        r["inl_all"] += k
+        if donors:
+            r["pagerank"] = r.get("pagerank", 1.0) + DAMPING * sum(donors[:DONORS_MAX])
     elif action == "differentiate":
         r["near_dup"] = 0
     elif action == "expand":
@@ -334,6 +377,37 @@ def simulate(raw, action):
 
 # Conservative fixed rises when no trustworthy model exists (or for requests, before outcomes are measured).
 FALLBACK_RISE = {"add_links": 0.08, "differentiate": 0.06, "expand": 0.05, "fix_trust": 0.04}
+
+
+def link_donors(db, recs):
+    """{url: [link equity of each page that could link to it, best first, at most DONORS_MAX]} for the pages not
+    indexed yet on sites whose posts the engine keeps (related.site_index). A source must be on the page's subject
+    (text similarity at least related.SAME_SUBJECT) and trusted the way links.propose trusts one (indexed, or earning
+    Bing clicks); its equity is graph.donor_equity. A page left out: its sources are unknown (simulate assumes
+    DONORS_MAX links); an empty list: the site has no page that could link to it."""
+    from . import graph, related                 # imported here: related reads links, which reads triage
+    eq = {u: graph.donor_equity({"pagerank": pr, "out": n or 0})
+          for u, pr, n in db.execute("SELECT url, pagerank, out_links FROM page_graph WHERE pagerank IS NOT NULL")}
+    by_site = defaultdict(list)
+    for r in recs:
+        by_site[r["site"]].append(r)
+    out = {}
+    for site, rs in by_site.items():
+        targets = [r["url"] for r in rs if r["bucket"] not in POS and not r["ignored"]]
+        if not targets:
+            continue
+        try:
+            text = related.site_index(db, site)
+        except Exception:                        # no stored posts (or an older database): sources unknown
+            text = None
+        if text is None:
+            continue
+        trusted = {r["url"] for r in rs if (r["bucket"] in POS or "BING_EARNER" in r["flags"]) and not r["ignored"]}
+        near = text.related_among([t for t in targets if t in text], trusted, related.SAME_SUBJECT)
+        for t in targets:
+            if t in text:
+                out[t] = sorted((eq.get(u, 0.0) for _, u in near.get(t, ())), reverse=True)[:DONORS_MAX]
+    return out
 
 
 ANCHORS = "__link_anchors__"        # site_meta row: the last natural-anchor search ({"at", "sites", "proposed"})
@@ -498,10 +572,17 @@ def score(db, request_rate=0.1, max_actions=80, per_site=12, skip_urls=(), no_re
     recs = frame(db, link_sources=sources)
     live_name, live, cal = _live_model(db, recs, now, sources)
     del sources                                      # the link sets were only for the shadow test
-    inter = spec_of(live_name)["inter"]
+    spec = spec_of(live_name)
+    inter, extra = spec["inter"], spec["extra"]
     m, meta = train(recs, live_name)
     usable = m is not None and meta.get("quality") in ("good", "fair")
-    X = np.array([vector(r["raw"], inter) for r in recs]) if recs else np.zeros((0, len(NAMES) + len(inter)))
+    X = (np.array([vector(r["raw"], inter, extra) for r in recs]) if recs
+         else np.zeros((0, len(NAMES) + len(inter) + len(extra))))
+    try:
+        donors = link_donors(db, recs)
+    except Exception as e:                       # the odds never depend on it: sources unknown, as before
+        log(f"[model] link sources not read: {type(e).__name__}: {str(e)[:160]}")
+        donors = {}
 
     def odds(rows):
         return apply_calibrator(cal, predict(m, rows))
@@ -521,13 +602,16 @@ def score(db, request_rate=0.1, max_actions=80, per_site=12, skip_urls=(), no_re
         for a in ("add_links", "differentiate", "expand", "fix_trust"):
             if cannibal and a in ("add_links", "expand"):
                 continue
+            if a == "add_links" and donors.get(r["url"]) == []:
+                continue                             # no page on its subject could link to it: links cannot help here
             if a == "differentiate" and not r["raw"]["near_dup"]:
                 continue
             if a == "expand" and not (r["raw"]["thin"] or r["raw"]["words"] < 600):
                 continue
             if a == "fix_trust" and not r["raw"]["trust"]:
                 continue
-            after = float(odds([vector(simulate(r["raw"], a), inter)])[0]) if usable else min(0.99, p + FALLBACK_RISE[a] * (1 - p))
+            after = (float(odds([vector(simulate(r["raw"], a, donors.get(r["url"])), inter, extra)])[0]) if usable
+                     else min(0.99, p + FALLBACK_RISE[a] * (1 - p)))
             if after - p > 0.01:
                 opts.append((a, after))
                 if a == "add_links":
