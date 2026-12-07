@@ -13,7 +13,7 @@ blend() of the two 25.9%; the mean average precision rose from 0.151 to 0.200.
 
 The weighting is scikit-learn's TfidfVectorizer(sublinear_tf=True, min_df=2, max_df=0.5): term weight
 (1 + ln count) * (ln((1 + pages) / (1 + pages with the term)) + 1), each page scaled to unit length. It is written out
-here, in about thirty lines, so the engine keeps its three runtime dependencies; tests/test_related.py checks every
+here, in about thirty lines, so it needs no library; tests/test_related.py checks every
 number against scikit-learn itself wherever that is installed (CI installs it).
 """
 import html
