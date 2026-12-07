@@ -94,6 +94,42 @@ class Index:
         found = [(s, u) for u, s in score.items() if among is None or u in among]
         return sorted(found, key=lambda su: (-su[0], su[1]))[:k]
 
+    def related_among(self, targets, among, floor, k=10, chunk=256):
+        """{target: [(cosine, url)]} the k pages of `among` (not the target itself) at least `floor` alike, best first,
+        for every target in the index. One dense float32 product per chunk of targets: thousands of targets in well
+        under a second, where nearest() one at a time would take minutes."""
+        import numpy as np                          # numpy is a runtime dependency; imported here like the rest of it
+        pool = [u for u in sorted(among) if self.vec.get(u)]
+        todo = [t for t in sorted(targets) if self.vec.get(t)]
+        if not pool or not todo:
+            return {}
+        cols = {}
+        for u in pool:
+            for t in self.vec[u]:
+                cols.setdefault(t, len(cols))
+
+        def rows(urls):
+            m = np.zeros((len(urls), len(cols)), np.float32)
+            for i, u in enumerate(urls):
+                for t, x in self.vec[u].items():
+                    j = cols.get(t)
+                    if j is not None:
+                        m[i, j] = x
+            return m
+        P, at = rows(pool), {u: i for i, u in enumerate(pool)}
+        out = {}
+        for c0 in range(0, len(todo), chunk):
+            part = todo[c0:c0 + chunk]
+            S = rows(part) @ P.T
+            for i, t in enumerate(part):
+                if t in at:
+                    S[i, at[t]] = 0.0
+                idx = np.nonzero(S[i] >= floor)[0]
+                if len(idx):
+                    best = sorted(((float(S[i, j]), pool[j]) for j in idx), key=lambda cu: (-cu[0], cu[1]))[:k]
+                    out[t] = best
+        return out
+
     def high(self):
         """The text similarity that only one pair of this site's pages in ten exceeds. How alike two pages read
         depends on how a site writes (lists of prompts overlap less than long reviews), so "close" is judged against

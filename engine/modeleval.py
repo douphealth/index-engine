@@ -325,21 +325,22 @@ class Spec:
     calib: "" (raw odds), "temporal_platt" (Platt fitted on the week of verdicts before the cut: applied by the caller,
     see temporal_platt) or, diagnostics only, "platt" | "isotonic" fitted out of fold. Every spec is scored with links
     counted from pages indexed at the cut (inl): today's labels would leak verdicts given after it."""
-    def __init__(self, name, inter=(), age=False, drop=(), calib="", registered_at=None):
+    def __init__(self, name, inter=(), age=False, drop=(), calib="", registered_at=None, extra=()):
         self.name, self.inter, self.age, self.drop, self.calib = name, tuple(tuple(x) for x in inter), age, tuple(drop), calib
-        self.registered_at = registered_at
+        self.registered_at, self.extra = registered_at, tuple(extra)
 
     @classmethod
     def of(cls, name, d):
         """A Spec from a model.SPECS entry."""
-        return cls(name, d.get("inter") or (), calib=d.get("calib") or "", registered_at=d.get("registered_at"))
+        return cls(name, d.get("inter") or (), calib=d.get("calib") or "", registered_at=d.get("registered_at"),
+                   extra=d.get("extra") or ())
 
     def raw(self):
         """The same model without its calibrator (two specs that differ only in calibration share their fit)."""
-        return Spec(self.name + ":raw", self.inter, self.age, self.drop, "")
+        return Spec(self.name + ":raw", self.inter, self.age, self.drop, "", extra=self.extra)
 
     def key(self):
-        return (self.inter, self.age, self.drop)
+        return (self.inter, self.age, self.drop, self.extra)
 
     def X(self, rows, inl):
         out = []
@@ -350,8 +351,8 @@ class Spec:
                 raw = dict(raw, age=max(0.0, raw["age"] - (days_since(at) or 0.0)))
             if inl is not None:
                 raw = dict(raw, inl_indexed=inl.get(r["url"].rstrip("/"), 0))
-            out.append(model.vector(raw, self.inter))
-        return np.array(out, float).reshape(len(rows), len(model.NAMES) + len(self.inter))
+            out.append(model.vector(raw, self.inter, self.extra))
+        return np.array(out, float).reshape(len(rows), len(model.NAMES) + len(self.inter) + len(self.extra))
 
 
 def _rates(train_sites, train_y, sites, own=None):
