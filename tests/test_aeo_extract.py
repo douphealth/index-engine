@@ -162,7 +162,8 @@ class StoredFeatures(unittest.TestCase):
         self.assertEqual(set(rec) - {"aeo"}, {
             "url", "checked_at", "status", "final_url", "hops", "ctype", "ms", "noindex", "noindex_src", "canonical",
             "canonical_state", "title", "h1", "words", "sketch", "out_links", "error", "trust", "links", "bytes",
-            "inline_b64", "description", "jsonld", "jsonld_errors", "robots_google", "robots_bing", "retried"})
+            "inline_b64", "description", "jsonld", "jsonld_errors", "robots_google", "robots_bing", "retried",
+            "etag", "last_modified", "body_at"})
         feats, terms = rec["aeo"]
         self.assertEqual(feats["lead"]["first_para_words"], 45)
         self.assertIsNone(terms)
