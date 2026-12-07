@@ -11,6 +11,7 @@ It is correlational, not causal, and reports its own held-out quality (AUC). Whe
 """
 import datetime as dt
 import hashlib
+import importlib.util
 import json
 import math
 from collections import defaultdict
@@ -71,7 +72,26 @@ SPECS = {
     # 7 Dec 2026: agepost-v1 plus where the page sits in the site's link graph (true click depth, internal PageRank).
     "agepost-graph-v1": {"inter": (("is_post", "log_age"),), "extra": ("log_pagerank", "click_depth"), "calib": "",
                          "registered_at": "2026-12-07"},
+    # 7 Dec 2026, scikit-learn approved as a runtime dependency: gradient-boosted trees with monotone constraints
+    # (MONOTONE) on the same features plus the link graph. Trees find thresholds a straight line cannot (0 -> 3 body
+    # links matters, 20 -> 23 does not); the constraints keep every learned effect in the direction it must have.
+    "gbdt-v1": {"kind": "gbdt", "inter": (), "extra": ("log_pagerank", "click_depth"), "calib": "",
+                "registered_at": "2026-12-07"},
+    "gbdt-calib-v1": {"kind": "gbdt", "inter": (), "extra": ("log_pagerank", "click_depth"), "calib": "temporal_platt",
+                      "registered_at": "2026-12-07"},
 }
+# A PC that has not installed requirements.txt yet runs without the tree specs (engine/update.py holds the update for
+# the owner, but a hand-copied engine must not fail): they are simply not registered there.
+HAVE_SKLEARN = importlib.util.find_spec("sklearn") is not None
+if not HAVE_SKLEARN:
+    SPECS = {k: v for k, v in SPECS.items() if v.get("kind", "logistic") != "gbdt"}
+
+# The direction each feature's effect must have in a tree model (1 raises the odds, -1 lowers them, 0 free).
+MONOTONE = {"site_rate": 1, "inl_indexed": 1, "inl_body": 1, "inl_all": 1, "log_words": 1, "near_dup": -1, "thin": -1,
+            "trust": -1, "log_bing_impr": 1, "bing_click": 1, "in_sitemap": 1, "log_pagerank": 1, "click_depth": -1}
+# Fixed in advance (a spec is never edited): shallow trees, many samples per leaf, a slow learning rate; deterministic.
+GBDT_PARAMS = {"max_iter": 200, "learning_rate": 0.05, "max_leaf_nodes": 15, "min_samples_leaf": 40,
+               "l2_regularization": 1.0, "early_stopping": False, "random_state": 0}
 DEFAULT_SPEC = "base-v1"
 # Calibrated odds mean something new (the chance Google's next look, about a week away, finds the page indexed) and
 # are lower: a calibrated spec that passes the rule waits for the owner's approval ('passed_needs_owner') until this
@@ -204,8 +224,32 @@ def fit(X, y, l2=1.0, iters=25):
     return {"w": w.tolist(), "mu": mu.tolist(), "sd": sd.tolist()}
 
 
+def names_of(inter=(), extra=()):
+    """Column names of vector(raw, inter, extra)."""
+    return NAMES + ["x".join(p) for p in inter] + list(extra)
+
+
+def fit_gbdt(X, y, names):
+    """Gradient-boosted trees (scikit-learn's HistGradientBoostingClassifier) with each named feature's MONOTONE
+    direction enforced, and the column medians kept as the reference explain() compares a page with."""
+    from sklearn.ensemble import HistGradientBoostingClassifier
+    X = np.asarray(X, float)
+    est = HistGradientBoostingClassifier(monotonic_cst=[MONOTONE.get(n, 0) for n in names], **GBDT_PARAMS)
+    est.fit(X, np.asarray(y, float))
+    return {"kind": "gbdt", "est": est, "ref": np.median(X, axis=0).tolist(), "names": list(names)}
+
+
+def fit_spec(X, y, kind="logistic", names=None):
+    """The spec's model kind fitted on X, y: 'logistic' (fit) or 'gbdt' (fit_gbdt; names give its constraints)."""
+    if kind == "gbdt":
+        return fit_gbdt(X, y, names or NAMES[:np.asarray(X).shape[1]])
+    return fit(X, y)
+
+
 def predict(m, X):
     X = np.atleast_2d(np.asarray(X, dtype=float))
+    if m.get("kind") == "gbdt":
+        return m["est"].predict_proba(X)[:, 1]
     Z = np.hstack([np.ones((len(X), 1)), (X - np.array(m["mu"])) / np.array(m["sd"])])
     return _sigmoid(Z @ np.array(m["w"]))
 
@@ -233,7 +277,7 @@ def _fold(url, k=5):
     return int(hashlib.md5(url.encode()).hexdigest(), 16) % k
 
 
-def cross_validate(X, y, sites, folds, return_oof=False, inter=()):
+def cross_validate(X, y, sites, folds, return_oof=False, inter=(), kind="logistic", names=None):
     """Out-of-fold predictions; returns (pooled AUC, within-site AUC), plus the out-of-fold odds with return_oof.
     Within-site is what matters for choosing which pages of a site to work on: pooled AUC is flattered by big
     differences between sites. Site rates are rebuilt per fold: leave-one-out for training, training labels only for
@@ -250,7 +294,7 @@ def cross_validate(X, y, sites, folds, return_oof=False, inter=()):
         test_X[:, NAMES.index("site_rate")] = _site_rates(sites[test], counts)
         refresh_inter(train_X, inter)
         refresh_inter(test_X, inter)
-        oof[test] = predict(fit(train_X, y[~test]), test_X)
+        oof[test] = predict(fit_spec(train_X, y[~test], kind, names), test_X)
     pooled = auc(y, oof)
     per, weight = [], []
     for s in sorted(set(sites)):
@@ -272,6 +316,7 @@ def spec_of(spec=None):
         d = dict(SPECS[name], name=name)
     d["inter"] = tuple(tuple(x) for x in d.get("inter") or ())
     d["extra"] = tuple(d.get("extra") or ())
+    d["kind"] = d.get("kind") or "logistic"
     return d
 
 
@@ -288,11 +333,13 @@ def train(records, spec=None):
         return None, meta
     X = np.array([vector(r["raw"], inter, extra) for r in lab])
     sites = np.array([r["site"] for r in lab])
-    cv = cross_validate(X, y, sites, np.array([_fold(r["url"]) for r in lab]), return_oof=True, inter=inter)
+    names, kind = names_of(inter, extra), spec["kind"]
+    cv = cross_validate(X, y, sites, np.array([_fold(r["url"]) for r in lab]), return_oof=True, inter=inter,
+                        kind=kind, names=names)
     pooled, within, oof = cv[0], cv[1], (cv[2] if len(cv) > 2 else None)
     X[:, NAMES.index("site_rate")] = _site_rates(sites, _site_counts(sites, y), y)
     refresh_inter(X, inter)
-    m = fit(X, y)
+    m = fit_spec(X, y, kind, names)
     meta["auc"] = round(pooled, 3) if pooled is not None else None
     meta["auc_within_site"] = round(within, 3) if within is not None else None
     meta["oof"] = None
@@ -301,22 +348,85 @@ def train(records, spec=None):
         meta["oof"] = {"brier": round(brier(y, oof), 4), "ece": round(ece(y, oof)[0], 4)}
     judge = within if within is not None else pooled
     meta["quality"] = "good" if judge and judge >= 0.75 else "fair" if judge and judge >= MIN_AUC else "weak"
-    m["names"] = NAMES + ["x".join(p) for p in inter] + list(extra)
+    m["names"] = names
     m["spec"] = {"name": spec["name"], "inter": [list(p) for p in inter]}
     if extra:                                    # stored models of specs without extras stay exactly as before
         m["spec"]["extra"] = list(extra)
-    # What drives indexing on THESE sites: standardised coefficients, strongest first.
-    coef = sorted(zip(NAMES + list(extra), m["w"][1:1 + len(NAMES)] + m["w"][1 + len(NAMES) + len(inter):]),
-                  key=lambda kv: -abs(kv[1]))
+    if kind == "gbdt":
+        m["spec"]["kind"] = kind
+        # What drives indexing on THESE sites: each feature's mean pull on a sample of pages (contributions()).
+        sample = X[np.random.default_rng(0).permutation(len(X))[:2000]]
+        C = contributions(m, sample)
+        def sign(n, c):                          # the constraint's direction, else how value and pull move together
+            x = sample[:, names.index(n)]
+            return MONOTONE.get(n, 0) or (1 if np.mean((x - x.mean()) * (c - c.mean())) >= 0 else -1)
+        coef = sorted(((n, float(np.mean(np.abs(C[:, i]))) * sign(n, C[:, i])) for i, n in enumerate(NAMES + list(extra))),
+                      key=lambda kv: -abs(kv[1]))
+    else:
+        # What drives indexing on THESE sites: standardised coefficients, strongest first.
+        coef = sorted(zip(NAMES + list(extra), m["w"][1:1 + len(NAMES)] + m["w"][1 + len(NAMES) + len(inter):]),
+                      key=lambda kv: -abs(kv[1]))
     meta["drivers"] = [{"feature": k, "weight": round(v, 3), "direction": "raises" if v > 0 else "lowers"} for k, v in coef[:8]]
     if meta["quality"] == "weak":
         meta["note"] = "held-out AUC below 0.60: odds are shown as rough estimates only"
     return m, meta
 
 
+def _logit(p):
+    p = np.clip(np.asarray(p, float), 1e-6, 1 - 1e-6)
+    return np.log(p / (1 - p))
+
+
+def contributions(m, X):
+    """Tree model: per page and described feature (the 14, then the spec's extras), how far that feature's value moves
+    the log-odds against the training median (positive raises them). One batched prediction for all pages."""
+    X = np.atleast_2d(np.asarray(X, float))
+    inter = (m.get("spec") or {}).get("inter") or ()
+    cols = list(range(len(NAMES))) + list(range(len(NAMES) + len(inter), X.shape[1]))
+    ref = np.asarray(m["ref"], float)
+    stacked = [X]
+    for j in cols:
+        Xj = X.copy()
+        Xj[:, j] = ref[j]
+        stacked.append(refresh_inter(Xj, inter) if inter else Xj)
+    lo = _logit(predict(m, np.vstack(stacked))).reshape(len(cols) + 1, len(X))
+    return (lo[0] - lo[1:]).T
+
+
+def explain_many(m, X):
+    """explain() for every row of X (a tree model's contributions in one batch)."""
+    if m is None:
+        return [[] for _ in range(len(X))]
+    if m.get("kind") != "gbdt":
+        return [explain(m, x) for x in X]
+    if not len(X):
+        return []
+    C = contributions(m, X)
+    extra = (m.get("spec") or {}).get("extra") or ()
+    described = FEATURES + [(e, EXTRA[e][1], EXTRA[e][2]) for e in extra]
+    inter = (m.get("spec") or {}).get("inter") or ()
+    cols = list(range(len(NAMES))) + list(range(len(NAMES) + len(inter), np.asarray(X).shape[1]))
+    ref = np.asarray(m["ref"], float)
+    out = []
+    for x, c in zip(np.asarray(X, float), C):
+        words = []
+        for i in np.argsort(c):
+            if c[i] > -0.15 or len(words) == 3:
+                break
+            name, low, present = described[i]
+            above = x[cols[i]] > ref[cols[i]]
+            phrase = (present if above else low) or (low if not above else present)
+            if phrase:
+                words.append(phrase)
+        out.append(words)
+    return out
+
+
 def explain(m, x):
     """The (up to) three features pulling this page's odds down the most, in words. An interaction's contribution is
     split equally between its two features, so only the 14 named features and a spec's EXTRA ones are ever described."""
+    if m.get("kind") == "gbdt":
+        return explain_many(m, [x])[0]
     z = (np.asarray(x, float) - np.array(m["mu"])) / np.array(m["sd"])
     full = np.array(m["w"][1:]) * z
     inter = (m.get("spec") or {}).get("inter") or ()
@@ -591,8 +701,8 @@ def score(db, request_rate=0.1, max_actions=80, per_site=12, skip_urls=(), no_re
     else:
         P = np.array([r["raw"]["site_rate"] for r in recs])
     actions, request_gain, link_gain = [], {}, {}
-    for r, x, p in zip(recs, X, P):
-        why = explain(m, x) if m is not None else []
+    whys = explain_many(m, X)
+    for r, x, p, why in zip(recs, X, P, whys):
         db.execute("UPDATE triage SET odds=?, why=? WHERE url=?", (round(float(p), 4), json.dumps(why), r["url"]))
         if r["bucket"] in POS or r["ignored"] or r["url"] in skip_urls:
             continue
@@ -655,6 +765,7 @@ def score(db, request_rate=0.1, max_actions=80, per_site=12, skip_urls=(), no_re
     meta["forecast"], meta["shadow"] = _eval_rows(db, live_name)
     meta["forecast_quality"] = forecast_quality((meta["forecast"] or {}).get("skill"))
     db.execute("DELETE FROM model")
-    db.execute("INSERT INTO model VALUES(?,?)", (meta["trained_at"], json.dumps({"meta": meta, "model": m})))
+    stored = {k: v for k, v in m.items() if k != "est"} if m else m     # a tree model is kept by its spec, not its trees
+    db.execute("INSERT INTO model VALUES(?,?)", (meta["trained_at"], json.dumps({"meta": meta, "model": stored})))
     db.commit()
     return meta, picked, {"request": request_gain, "add_links": link_gain}, {s: dict(v) for s, v in potential.items()}

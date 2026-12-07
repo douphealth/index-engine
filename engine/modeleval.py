@@ -325,22 +325,25 @@ class Spec:
     calib: "" (raw odds), "temporal_platt" (Platt fitted on the week of verdicts before the cut: applied by the caller,
     see temporal_platt) or, diagnostics only, "platt" | "isotonic" fitted out of fold. Every spec is scored with links
     counted from pages indexed at the cut (inl): today's labels would leak verdicts given after it."""
-    def __init__(self, name, inter=(), age=False, drop=(), calib="", registered_at=None, extra=()):
+    def __init__(self, name, inter=(), age=False, drop=(), calib="", registered_at=None, extra=(), kind="logistic"):
         self.name, self.inter, self.age, self.drop, self.calib = name, tuple(tuple(x) for x in inter), age, tuple(drop), calib
-        self.registered_at, self.extra = registered_at, tuple(extra)
+        self.registered_at, self.extra, self.kind = registered_at, tuple(extra), kind or "logistic"
+
+    def names(self):
+        return model.names_of(self.inter, self.extra)
 
     @classmethod
     def of(cls, name, d):
         """A Spec from a model.SPECS entry."""
         return cls(name, d.get("inter") or (), calib=d.get("calib") or "", registered_at=d.get("registered_at"),
-                   extra=d.get("extra") or ())
+                   extra=d.get("extra") or (), kind=d.get("kind") or "logistic")
 
     def raw(self):
         """The same model without its calibrator (two specs that differ only in calibration share their fit)."""
-        return Spec(self.name + ":raw", self.inter, self.age, self.drop, "", extra=self.extra)
+        return Spec(self.name + ":raw", self.inter, self.age, self.drop, "", extra=self.extra, kind=self.kind)
 
     def key(self):
-        return (self.inter, self.age, self.drop, self.extra)
+        return (self.inter, self.age, self.drop, self.extra, self.kind)
 
     def X(self, rows, inl):
         out = []
@@ -375,7 +378,7 @@ def fit_and_score(spec, train, test, inl=None):
     ytr = np.array([y for _, y, _ in train])
     s_tr = np.array([r["site"] for r, _, _ in train])
     Xtr = _prep(spec, spec.X(train, inl), _rates(s_tr, ytr, s_tr, ytr))
-    m = model.fit(Xtr, ytr)
+    m = model.fit_spec(Xtr, ytr, spec.kind, spec.names())
     own = {r["url"]: y for r, y, _ in train}
     counts = model._site_counts(s_tr, ytr)
     rate = []
@@ -403,7 +406,8 @@ def calibrate(spec, train, Xtr, ytr, s_tr, p, k=5):
         b = Xtr[te].copy()
         a[:, 0] = _rates(s_tr[~te], ytr[~te], s_tr[~te], ytr[~te])
         b[:, 0] = _rates(s_tr[~te], ytr[~te], s_tr[te])
-        oof[te] = model.predict(model.fit(model.refresh_inter(a, spec.inter), ytr[~te]), model.refresh_inter(b, spec.inter))
+        oof[te] = model.predict(model.fit_spec(model.refresh_inter(a, spec.inter), ytr[~te], spec.kind, spec.names()),
+                                model.refresh_inter(b, spec.inter))
     if spec.calib == "platt":
         c = platt_fit(oof, ytr)
         return platt_apply(c, p) if c[0] > 0 else p
