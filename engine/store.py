@@ -3,7 +3,9 @@
 
 All URL keys are util.norm() form (no query, no fragment)."""
 import json
+import re
 import sqlite3
+import zlib
 
 from . import config
 
@@ -157,6 +159,12 @@ CREATE TABLE IF NOT EXISTS action_ledger(id TEXT PRIMARY KEY, kind TEXT NOT NULL
 CREATE INDEX IF NOT EXISTS ledger_kind ON action_ledger(kind, executed_at);
 CREATE INDEX IF NOT EXISTS ledger_url ON action_ledger(url);
 CREATE INDEX IF NOT EXISTS ledger_due ON action_ledger(next_due);
+
+-- The internal link graph per page (engine/graph.py), replaced every triage: clicks from the home page (NULL when it
+-- cannot be reached or the home page was not read) and internal PageRank scaled to a site mean of 1.0.
+CREATE TABLE IF NOT EXISTS page_graph(url TEXT PRIMARY KEY, site TEXT, depth INT, pagerank REAL, out_links INT,
+  in_links INT, at TEXT);
+CREATE INDEX IF NOT EXISTS page_graph_site ON page_graph(site);
 """
 
 # Columns added after the first release; ALTER fails harmlessly when the column exists.
@@ -211,23 +219,54 @@ MIGRATIONS = [
     "ALTER TABLE triage ADD COLUMN fresh TEXT",
     # Bing clicks over the 90 days ending at the series end (bing.store_page_trend).
     "ALTER TABLE page_trend ADD COLUMN b_90 INT",
+    # The validators of the page's last full answer (audit.fetch_page): the next audit sends them as If-None-Match /
+    # If-Modified-Since, and a 304 keeps the stored row without downloading or parsing the page again.
+    "ALTER TABLE audits ADD COLUMN etag TEXT",
+    "ALTER TABLE audits ADD COLUMN last_modified TEXT",
+    "ALTER TABLE audits ADD COLUMN body_at TEXT",                   # when the page's body was last read in full
 ]
 
+# connect() used to run SCHEMA and every MIGRATION on each call (41 calls across the engine, each one 36+ ALTERs that
+# fail because the column exists). The schema is now stamped in PRAGMA user_version as a checksum of SCHEMA and
+# MIGRATIONS, and skipped while the stamp matches and every table and index it names still exists (content_memo, for one,
+# is documented as safe to delete). Any change to SCHEMA or MIGRATIONS changes the stamp, so the next connect() applies
+# it; an older engine ignores the stamp and runs its own idempotent schema as before, so a rollback stays safe.
+SCHEMA_STAMP = zlib.crc32((SCHEMA + "\0" + "\0".join(MIGRATIONS)).encode("utf-8")) & 0x7FFFFFFF or 1
+_ALL_SQL = SCHEMA + "\n".join(MIGRATIONS)
+TABLES = frozenset(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", _ALL_SQL))
+INDEXES = frozenset(re.findall(r"CREATE INDEX IF NOT EXISTS (\w+)", _ALL_SQL))
 
-def connect(path=None):
-    path = path or config.DB_PATH
-    path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(str(path), timeout=60)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA journal_mode=WAL")
-    db.execute("PRAGMA synchronous=NORMAL")
+
+def _schema_current(db):
+    if db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_STAMP:
+        return False
+    have = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'index')")}
+    return TABLES <= have and INDEXES <= have
+
+
+def migrate(db):
+    """Create every table and index and add every column (idempotent), then stamp the schema."""
     db.executescript(SCHEMA)
     for sql in MIGRATIONS:
         try:
             db.execute(sql)
         except sqlite3.OperationalError:
             pass
+    db.execute(f"PRAGMA user_version={SCHEMA_STAMP}")
     db.commit()
+
+
+def connect(path=None):
+    path = path or config.DB_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(str(path), timeout=60)        # timeout=60 is SQLite's busy_timeout of 60 s
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA synchronous=NORMAL")
+    db.execute("PRAGMA temp_store=MEMORY")              # sorts and GROUP BYs of the big joins stay off the disk
+    db.execute("PRAGMA cache_size=-64000")              # 64 MB page cache per connection (default 2 MB)
+    if not _schema_current(db):
+        migrate(db)
     return db
 
 
@@ -237,11 +276,23 @@ def get_meta(db, site):
 
 
 def set_meta(db, site, **kw):
-    data = get_meta(db, site)
-    data.update(kw)
-    db.execute("INSERT INTO site_meta(site, data) VALUES(?, ?) ON CONFLICT(site) DO UPDATE SET data=excluded.data",
-               (site, json.dumps(data)))
-    db.commit()
+    """Merge kw into the site's meta. Read and write happen under one write lock (BEGIN IMMEDIATE) so two processes
+    (the tick and a run) cannot each read the old row and drop the other's keys. When the caller already has a
+    transaction open, its write lock (or the one it takes here) covers the read as before, and its work is committed
+    with the meta as it always was."""
+    own = not db.in_transaction
+    if own:
+        db.execute("BEGIN IMMEDIATE")
+    try:
+        data = get_meta(db, site)
+        data.update(kw)
+        db.execute("INSERT INTO site_meta(site, data) VALUES(?, ?) ON CONFLICT(site) DO UPDATE SET data=excluded.data",
+                   (site, json.dumps(data)))
+        db.commit()
+    except BaseException:
+        if own and db.in_transaction:
+            db.rollback()
+        raise
     return data
 
 
@@ -254,3 +305,6 @@ def quota_add(db, day, prop, n=1, exhausted=False):
     db.execute("INSERT INTO quota(day, property, used, exhausted) VALUES(?,?,?,?) "
                "ON CONFLICT(day, property) DO UPDATE SET used=used+excluded.used, "
                "exhausted=MAX(exhausted, excluded.exhausted)", (day, prop, n, int(exhausted)))
+    # Committed at once: a run that dies between google's every-100 commits must not forget quota Google already
+    # counted, or the next run spends it again and meets a quota error instead of planning around it.
+    db.commit()

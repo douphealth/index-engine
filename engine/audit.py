@@ -250,7 +250,7 @@ def asks_to_come_back_later(r, body):
     return int(min(asked, RETRY_AFTER_MAX)) if asked >= RETRY_HOLD else 0
 
 
-def _fetch(url):
+def _fetch(url, headers=None):
     """GET a page, retrying once on an overloaded-server answer (429/5xx) or a dropped connection.
     A single transient 503 must not be recorded as the page's state: regressions() would report an indexable page as
     'now HTTP 503' (seen on a Cloudflare-hosted site on 25 Nov 2026, where the error page even carried noindex).
@@ -261,7 +261,7 @@ def _fetch(url):
     for attempt in (1, 2):
         t0 = time.time()
         try:
-            r = get(url, stream=True, allow_redirects=True)
+            r = get(url, stream=True, allow_redirects=True, **({"headers": headers} if headers else {}))
             body = r.raw.read(MAX_BYTES, decode_content=True)
             r.close()
         except requests.exceptions.ConnectionError:
@@ -296,16 +296,60 @@ def _aeo_failed(url, e):
         "the page is audited as usual; further failures on this site today are not logged")
 
 
-def fetch_page(url, rp, keep_terms=False):
+# Columns of the stored audit row a 304 carries forward unchanged (everything the page's body decided).
+CARRIED = ("final_url", "ctype", "noindex", "noindex_src", "canonical", "canonical_state", "title", "h1", "words",
+           "sketch", "out_links", "trust", "bytes", "inline_b64", "description", "jsonld", "jsonld_errors", "body_at")
+
+
+def conditional_headers(prior):
+    """If-None-Match / If-Modified-Since from the stored row, or None when the page must be read in full: the last
+    answer was not a plain 200 of the page itself, it carried no validator, or its body is older than
+    AUDIT_CONDITIONAL_MAX_DAYS (so a parser or feature change reaches every page within that time)."""
+    if not prior or prior.get("status") != 200 or prior.get("hops") or prior.get("error"):
+        return None
+    age = days_since(prior.get("body_at"))
+    if age is None or age > config.AUDIT_CONDITIONAL_MAX_DAYS:
+        return None
+    h = {}
+    if prior.get("etag"):
+        h["If-None-Match"] = prior["etag"]
+    if prior.get("last_modified"):
+        h["If-Modified-Since"] = prior["last_modified"]
+    return h or None
+
+
+def _not_modified(rec, r, prior):
+    """The audit row of a page that answered 304 to a conditional request: the stored findings stand, with this
+    answer's time and any new validator. links=None tells save() to keep the page's stored links."""
+    for k in CARRIED:
+        rec[k] = prior.get(k)
+    rec["status"], rec["hops"], rec["final_url"] = 200, 0, rec["final_url"] or rec["url"]
+    rec["etag"] = r.headers.get("ETag") or prior.get("etag")
+    rec["last_modified"] = r.headers.get("Last-Modified") or prior.get("last_modified")
+    rec["links"], rec["not_modified"] = None, True
+    return rec
+
+
+def fetch_page(url, rp, keep_terms=False, prior=None):
+    """One crawler-like GET of url and what it says about indexing. prior (optional): the page's stored audit row; when
+    it allows (conditional_headers), the request is conditional and a 304 keeps that row (_not_modified)."""
     rec = {"url": url, "checked_at": now_iso(), "status": None, "final_url": None, "hops": 0, "ctype": "",
            "ms": None, "noindex": 0, "noindex_src": None, "canonical": None, "canonical_state": None,
            "title": "", "h1": "", "words": 0, "sketch": "[]", "out_links": 0, "error": None, "trust": None, "links": [],
-           "bytes": None, "inline_b64": None, "description": None, "jsonld": None, "jsonld_errors": None}
+           "bytes": None, "inline_b64": None, "description": None, "jsonld": None, "jsonld_errors": None,
+           "etag": None, "last_modified": None, "body_at": None}
     rec["robots_google"] = int(rp.can_fetch("Googlebot", url))
     rec["robots_bing"] = int(rp.can_fetch("bingbot", url))
     t0 = time.time()
+    cond = conditional_headers(prior)
     try:
-        r, body, rec["retried"], t0 = _fetch(url)   # "retried" is for the pacing only; save() drops it
+        r, body, rec["retried"], t0 = _fetch(url, cond)   # "retried" is for the pacing only; save() drops it
+        if cond and r.status_code == 304:
+            # A 304 after a redirect, or one that names a robots rule, is not trusted to stand for the stored page.
+            if not r.history and not r.headers.get("X-Robots-Tag"):
+                rec["ms"] = int((time.time() - t0) * 1000)
+                return _not_modified(rec, r, prior)
+            r, body, rec["retried"], t0 = _fetch(url)
     except Exception as e:
         rec["ms"] = int((time.time() - t0) * 1000)
         rec["error"] = type(e).__name__ + ": " + str(e)[:200]
@@ -314,6 +358,9 @@ def fetch_page(url, rp, keep_terms=False):
     rec["bytes"] = len(body)
     rec["status"], rec["final_url"], rec["hops"] = r.status_code, norm(r.url), len(r.history)
     rec["ctype"] = r.headers.get("Content-Type", "").split(";")[0].strip()
+    if r.status_code == 200 and not r.history:
+        rec["etag"], rec["last_modified"] = r.headers.get("ETag"), r.headers.get("Last-Modified")
+        rec["body_at"] = rec["checked_at"]
     x_robots = r.headers.get("X-Robots-Tag", "")
     link_hdr = r.headers.get("Link", "")
     if _is_challenge(r, body):
@@ -620,6 +667,7 @@ def save(db, rec, lastmod):
     regressions(db, rec)
     links = rec.pop("links", [])
     rec.pop("retried", None)
+    rec.pop("not_modified", None)
     feats = rec.pop("aeo", None)                # not an audits column: kept in aeo_pages
     rec["lastmod_at_check"] = lastmod
     since = _failed_since(db, rec)
@@ -627,9 +675,10 @@ def save(db, rec, lastmod):
         rec["failed_since"] = since
     cols = list(rec)
     db.execute(f"INSERT OR REPLACE INTO audits({','.join(cols)}) VALUES({','.join('?' * len(cols))})", [rec[c] for c in cols])
-    db.execute("DELETE FROM links WHERE src=?", (rec["url"],))
-    db.executemany("INSERT OR IGNORE INTO links(src, dst, in_content) VALUES(?,?,?)",
-                   [(rec["url"], d, int(c)) for d, c in links])
+    if links is not None:                       # None: a 304 (_not_modified), the stored links stand
+        db.execute("DELETE FROM links WHERE src=?", (rec["url"],))
+        db.executemany("INSERT OR IGNORE INTO links(src, dst, in_content) VALUES(?,?,?)",
+                       [(rec["url"], d, int(c)) for d, c in links])
     if feats:
         try:
             aeo.save(db, rec["url"], *feats)
@@ -702,6 +751,30 @@ class Breaker:
         return False
 
 
+def _priors(db, work, qurls):
+    """{url: stored audit row} for the due pages whose re-read can be conditional (conditional_headers). Left out:
+    pages whose answer-readiness features were computed by another aeo.VERSION or, for pages with search queries
+    (qurls), without the words aeo keeps for them: those need the body read again."""
+    urls = [u for items in work.values() for _, u, _, _ in items]
+    out = {}
+    for i in range(0, len(urls), 500):
+        chunk = urls[i:i + 500]
+        rows = db.execute(f"""SELECT a.*, ap.version AS aeo_version, ap.terms IS NOT NULL AS has_terms
+                              FROM audits a LEFT JOIN aeo_pages ap ON ap.url=a.url
+                              WHERE a.url IN ({','.join('?' * len(chunk))}) AND a.status=200 AND a.hops=0
+                                AND a.error IS NULL AND a.body_at IS NOT NULL
+                                AND (a.etag IS NOT NULL OR a.last_modified IS NOT NULL)""", chunk).fetchall()
+        for r in rows:
+            r = dict(r)
+            if r.pop("aeo_version") != aeo.VERSION:
+                continue
+            if r.pop("has_terms") == 0 and r["url"] in qurls:
+                continue
+            if conditional_headers(r):
+                out[r["url"]] = r
+    return out
+
+
 def run(db, sites, force=False, max_per_site=None):
     """Audits the pages that are due. Returns {site: seconds} for the sites that answered "come back later" (see
     asks_to_come_back_later): their audit ended there, nothing was recorded against their pages, and the caller
@@ -719,6 +792,8 @@ def run(db, sites, force=False, max_per_site=None):
             f"{len(work[site])} per run from this site)")
     breaker = {s: Breaker() for s in work}
     qurls = {r[0] for r in db.execute("SELECT DISTINCT url FROM page_queries")}   # pages whose words aeo keeps
+    priors = {} if force else _priors(db, work, qurls)     # a forced audit reads every body in full
+    unchanged = 0
     parsers = {s: robots_parser(store.get_meta(db, s).get("robots", "")) for s in work}
     queues = {s: deque(items) for s, items in work.items()}
     pace = {s: Pace(s) for s in work}
@@ -734,6 +809,8 @@ def run(db, sites, force=False, max_per_site=None):
                     _, url, site, lastmod = q.popleft()
                     # keep_terms only when needed, so a stand-in fetch_page(url, rp) keeps working
                     kw = {"keep_terms": True} if url in qurls else {}
+                    if url in priors:                   # likewise prior: a conditional request (a 304 skips the body)
+                        kw["prior"] = priors[url]
                     inflight[ex.submit(fetch_page, url, parsers[site], **kw)] = (site, lastmod)
                     active[s] += 1
                 if not q:
@@ -766,6 +843,7 @@ def run(db, sites, force=False, max_per_site=None):
                                    "inviting a search engine to a page that answers 503 teaches it the page is unreliable. "
                                    "Search engines that crawl the site meanwhile get the same 503.")
                     continue
+                unchanged += bool(rec.get("not_modified"))
                 pace[site].saw(rec)
                 fetched[site] += 1
                 failed[site] += rec["status"] is None
@@ -791,6 +869,8 @@ def run(db, sites, force=False, max_per_site=None):
                     db.commit()
                     rate = done_n / max(1e-6, time.time() - t0)
                     log(f"  audited {done_n}/{total}  ({rate:.1f}/s, ~{(total - done_n) / max(rate, 1e-6) / 60:.0f} min left)")
+    if unchanged:
+        log(f"  {unchanged} pages answered 304 Not Modified: their stored audit stands, nothing was downloaded or parsed")
     raised = [f"{s} {p.peak}" for s, p in pace.items() if p.peak > config.PER_HOST_CONCURRENCY]
     if raised:
         log(f"  fast sites were read with more requests in flight (up to): {', '.join(raised)}")

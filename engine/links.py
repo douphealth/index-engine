@@ -583,7 +583,8 @@ def growth_targets(db, site, opportunities, buckets, names, owners, taken, scale
     for item in (opportunities or {}).get("items") or []:
         t = item.get("url")
         kind = item.get("kind")
-        if kind not in ("close_to_top", "long_tail", "engine_gap") or t not in buckets or "IGNORED" in buckets[t][1]:
+        if (kind not in ("close_to_top", "long_tail", "engine_gap") or t not in buckets or "IGNORED" in buckets[t][1]
+                or "CANNIBAL" in buckets[t][1]):        # a merge decision first: links would feed its indexed competitor
             continue
         # A Google ranking needs a page Google has indexed (anything else is a stale ranking). A Bing ranking stands on
         # its own: a page Google has not indexed yet but Bing already ranks only has to serve its own content.
@@ -609,6 +610,26 @@ def growth_targets(db, site, opportunities, buckets, names, owners, taken, scale
                     worth = item.get("gain") or 0
                 gains[t] = max(gains.get(t, 0.0), GROWTH_GAIN_SCALE * scale * math.log1p(worth))
     return keys, gains
+
+
+# Donor authority (engine/graph.py): what one more link from a source passes on is its internal PageRank split over its
+# links. Relative to the site's median source it adds DONOR_WEIGHT * ln(ratio), held within DONOR_RANGE, to the source's
+# strength: a hub with ten times the median equity gains about +1.15 (as much as ~2 extra clicks' worth of log1p), a
+# link-stuffed page with a tenth of it loses about the same. Sites without a graph keep the old ranking (0 for all).
+DONOR_WEIGHT = 0.5
+DONOR_RANGE = (-1.0, 1.5)
+
+
+def donor_equities(graph, buckets, texts):
+    """{source url: strength bonus} from graph.donor_equity, relative to the median of the site's possible sources."""
+    from . import graph as site_graph               # imported here: graph is a leaf, kept out of the import cycle
+    eq = {u: site_graph.donor_equity(graph.get(u)) for u in buckets if u in texts and graph.get(u)}
+    pos = sorted(v for v in eq.values() if v > 0)
+    if not pos:
+        return {}
+    med = pos[len(pos) // 2]
+    lo, hi = DONOR_RANGE
+    return {u: max(lo, min(hi, DONOR_WEIGHT * math.log(v / med))) if v > 0 else lo for u, v in eq.items()}
 
 
 def propose(db, results, link_gain, clients, per_site=MAX_PER_SITE):
@@ -660,7 +681,7 @@ def propose(db, results, link_gain, clients, per_site=MAX_PER_SITE):
                 if len(owners[k]) < 2:
                     owners[k].add(u)
         targets = sorted((u for u, (b, f) in buckets.items() if link_gain.get(u, 0) > 0 and b not in BLOCKERS
-                          and "IGNORED" not in f and (rows[u]["kind"] if u in rows else "") != "taxonomy"
+                          and "IGNORED" not in f and "CANNIBAL" not in f and (rows[u]["kind"] if u in rows else "") != "taxonomy"
                           and not UTILITY.search(([x for x in urlsplit(u).path.split("/") if x] or [""])[-1])),
                          key=lambda u: -link_gain[u])
         keys = {}                                        # phrase -> target
@@ -685,11 +706,13 @@ def propose(db, results, link_gain, clients, per_site=MAX_PER_SITE):
             gains[t] = max(gains.get(t, 0.0), g)
         targets = sorted(set(targets) | set(qgains), key=lambda u: -gains.get(u, 0))
         strength = {}
+        equity = donor_equities(res.get("graph") or {}, buckets, texts)
         for u, (b, f) in buckets.items():
             if b in BLOCKERS or "IGNORED" in f or u not in texts or not (b == "INDEXED" or "BING_EARNER" in f):
                 continue
             r = rows.get(u)
-            strength[u] = (2.0 if b == "INDEXED" else 1.0) + math.log1p((r["gsc_clicks"] + r["bing_clicks"]) if r else 0)
+            strength[u] = ((2.0 if b == "INDEXED" else 1.0) + math.log1p((r["gsc_clicks"] + r["bing_clicks"]) if r else 0)
+                           + equity.get(u, 0.0))
         hits, used = defaultdict(list), defaultdict(int)     # target -> [(rank, source, start, end)]; phrase -> pages
         starts = candidate_starts(keys)
         streams = memo.per_post(db, site, "stem_stream", STEMS_VERSION, stem_stream) if keys else {}

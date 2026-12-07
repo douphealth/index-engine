@@ -15,9 +15,10 @@ import math
 import re
 from collections import Counter, defaultdict
 
-from . import config, store
+from . import cannibal, config, store
+from . import graph as site_graph
 from .google import state_of
-from .util import days_since, now_iso, parse_ts
+from .util import days_since, log, now_iso, parse_ts
 
 STOP = set("""a an the and or but of to in on for with at by from as is are be was were it its this that these those your you
 our we i my me how what why when where which who whom vs versus best top guide complete ultimate tips ways things
@@ -504,6 +505,17 @@ def run(db, sites, with_manual=True):
             db.execute("INSERT INTO triage(url, site, bucket, flags, reason, action, value, google, bing) VALUES(?,?,?,?,?,?,?,?,?)",
                        (r["url"], site, bucket, ",".join(flags), reason, action, value_score(r),
                         r["coverage"] or ("impressions" if r["recent"] else ""), bing_state(r)))
+        graph = site_graph.build([r["url"] for r in rows], inl_src)
+        site_graph.store(db, site, graph, now)
+        try:
+            cannibals = cannibal.find(db, site, rows, buckets)
+        except Exception as e:                  # never at the cost of the triage: the pages are judged as before
+            log(f"[triage] {site}: cannibalization check failed ({type(e).__name__}: {str(e)[:120]})")
+            cannibals = {}
+        for u, c in cannibals.items():
+            buckets[u][1].append("CANNIBAL")
+            actions[u] = (cannibal.action(c) + " " + actions[u]).strip()
+            db.execute("UPDATE triage SET flags=?, action=? WHERE url=?", (",".join(buckets[u][1]), actions[u], u))
         meta = store.get_meta(db, site)
         blocked = [r for r in rows if buckets[r["url"]][0] in BLOCKERS]
         conflicts = sum(1 for r in blocked if r["in_sitemap"])
@@ -525,7 +537,9 @@ def run(db, sites, with_manual=True):
         db.commit()
         results[site] = {"counts": counts, "diagnosis": diag, "plan": plan, "manual": manual, "dups": dups,
                          "snapshot": snap, "meta": meta, "rows": rows, "buckets": buckets, "owner": owner,
-                         "actions": actions}          # {url: the action stored in triage.action} (engine/diagnose.py)
+                         "actions": actions,          # {url: the action stored in triage.action} (engine/diagnose.py)
+                         "graph": graph,              # {url: depth, pagerank, out, in} (engine/graph.py)
+                         "cannibal": cannibals}       # {url: peer, text, query_share, shared} (engine/cannibal.py)
     return results
 
 
