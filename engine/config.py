@@ -73,6 +73,10 @@ AUDIT_SLOW_MS = 5_000           # an answer slower than this means the site is b
 SLOW_HOSTS = {"mysticaldigits.com": 2}   # uncached pages take up to ~60 s (Sep 2026 audit); never raised
 CONNECT_TIMEOUT, READ_TIMEOUT = 15, 90
 AUDIT_MAX_AGE_DAYS = 7          # re-fetch a page after this, or sooner if its sitemap lastmod moves
+# A re-read of a page whose last full answer carried an ETag or Last-Modified asks with If-None-Match /
+# If-Modified-Since; a 304 keeps the stored audit without downloading or parsing the page (audit.fetch_page). The page
+# is downloaded in full again at least this often anyway, so a parser or feature change reaches every page.
+AUDIT_CONDITIONAL_MAX_DAYS = 28
 # Most pages one run fetches from one site (an explicit --audit-max or --force-audit overrides it). On 25 Nov 2026
 # the first audit of tenderatlas.shop fetched 3,313 pages in ten minutes; every page costs that site database reads,
 # its daily allowance ran out part-way, and 2,102 pages then answered 404. A large site is now read over several runs.

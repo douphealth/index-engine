@@ -9,9 +9,7 @@ import hashlib
 import re
 import time
 
-import requests
-
-from . import config, store
+from . import config, store, util
 from .util import days_since, err_text, fetched, log, norm, now_iso, parse_ts, retrying, retrying_write
 
 BASE = "https://ssl.bing.com/webmaster/api.svc/json/"
@@ -22,7 +20,13 @@ B90_DAYS = 90               # page_trend.b_90: a page's Bing clicks over this ma
 
 class BingClient:
     def __init__(self, key, http=None):
-        self.key, self.http = key, http or requests
+        self.key, self._http = key, http
+
+    @property
+    def http(self):
+        """The given session (tests), else this thread's pooled util.http() session: the client is shared by up to 4
+        worker threads (util.fetched), and plain requests.get opened a new TCP+TLS connection to Bing on every call."""
+        return self._http or util.http()
 
     def _get(self, method, **params):
         """A read. A dropped connection, a timeout or a 5xx is tried again (util.retrying); a 4xx never is."""
