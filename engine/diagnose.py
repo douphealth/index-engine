@@ -66,8 +66,10 @@ STALE = {"audit": config.AUDIT_MAX_AGE_DAYS + 1, "google_search": 4, "bing_searc
 # Sites whose owner runs a documented exclusion of their own (prune.EXCLUDED says why the engine's prune is off there).
 OWNER_NOINDEX_SITES = {"gearuptofit.com": "the owner's own prune (child theme gutf_prune_noindex_ids)"}
 
-QUALITY = ("SOFT_404", "THIN", "NEAR_DUPLICATE", "TEMPLATE_ARTIFACT", "TRUST_RISK", "DUPLICATE_TITLE", "HEAVY_PAGE")
-QUALITY_WORDS = {"SOFT_404": "reads like an error page", "THIN": "thin main content", "NEAR_DUPLICATE": "near-copy of another page",
+# CANNIBAL first: a page that competes with an indexed page of the same site (engine/cannibal.py) is a merge decision,
+# and the other remedies (links, more words) would only feed the competition.
+QUALITY = ("CANNIBAL", "SOFT_404", "THIN", "NEAR_DUPLICATE", "TEMPLATE_ARTIFACT", "TRUST_RISK", "DUPLICATE_TITLE", "HEAVY_PAGE")
+QUALITY_WORDS = {"CANNIBAL": "competes with a page Google already indexes", "SOFT_404": "reads like an error page", "THIN": "thin main content", "NEAR_DUPLICATE": "near-copy of another page",
                  "TEMPLATE_ARTIFACT": "templated leftovers", "TRUST_RISK": "unverified first-hand claims",
                  "DUPLICATE_TITLE": "duplicate title", "HEAVY_PAGE": "very heavy HTML"}
 # The fresh-dict source each rule leans on -> the evidence source naming it.
@@ -495,6 +497,9 @@ def decide(r, flags, x, ctx):
     if ctx["sitemap_read"] is None or (age(ctx["sitemap_read"]) if age(ctx["sitemap_read"]) is not None else 99) > 30:
         return out("technical", "SITEMAP_NOT_READ", "medium", "Google has not read the site's sitemap in 30 days.",
                    "Resubmit the sitemap in Search Console.", "inspection")
+    if q and q[0] == "CANNIBAL":                        # links would feed the indexed competitor: the merge comes first
+        return out("content", "LOW_PRIORITY_CANNIBAL", "medium", "Not crawled yet, and it competes with a page of the site "
+                   "Google already indexes" + note + ".", r["action"], "inspection", bing, found)
     if "ORPHAN" in flags or "NO_BODY_LINKS" in flags:
         return out("technical", "WEAK_INTERNAL_LINKS", "medium",
                    "No page on the site links to it." if "ORPHAN" in flags else "Linked only from menus, never from article text.",

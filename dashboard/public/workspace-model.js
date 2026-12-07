@@ -50,13 +50,13 @@
     const out = [];
     if (BROKEN.includes(bucket)) out.push("broken");
     if (BLOCKED.includes(bucket) && listed(inSitemap)) out.push("conflicts");
-    if (!BLOCKED.includes(bucket) && (bucket === "GOOGLE_PICKED_OTHER" || flags.includes("TRUST_RISK") || flags.includes("NEAR_DUPLICATE"))) out.push("decisions");
+    if (!BLOCKED.includes(bucket) && (bucket === "GOOGLE_PICKED_OTHER" || flags.includes("TRUST_RISK") || flags.includes("NEAR_DUPLICATE") || flags.includes("CANNIBAL"))) out.push("decisions");
     if (cause === "VERDICT_OUTDATED") out.push("contradictions");      // Google's verdict is older than what we see now: re-inspect
     return out;
   }
   // The diagnosis (engine/diagnose.py, columns cls, cause, confidence, cause_action; absent from older tables): an
   // exclusion the engine is confident was intentional, or a page with evidence it is indexed, is not work.
-  const QUALITY = ["TRUST_RISK", "NEAR_DUPLICATE", "HEAVY_PAGE", "NOT_IN_SITEMAP", "TEMPLATE_ARTIFACT"];
+  const QUALITY = ["CANNIBAL", "TRUST_RISK", "NEAR_DUPLICATE", "HEAVY_PAGE", "NOT_IN_SITEMAP", "TEMPLATE_ARTIFACT"];
   function review(row, flags) {
     const quiet = row.cls === "indexed_ok" || (row.cls === "intentional" && row.confidence !== "low");
     return (row.bucket !== "INDEXED" && !quiet) || flags.some(f => QUALITY.includes(f));

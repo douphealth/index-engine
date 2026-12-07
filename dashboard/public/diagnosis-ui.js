@@ -53,7 +53,7 @@
     LOW_PRIORITY: "Google has not got round to it",
     GOOGLE_CHOSE_OTHER_COPY: "Google prefers another copy",
   };
-  const FLAG = { SOFT_404: "reads like an error page", THIN: "thin content", NEAR_DUPLICATE: "a near-copy of another page",
+  const FLAG = { CANNIBAL: "it competes with a page Google already indexes", SOFT_404: "reads like an error page", THIN: "thin content", NEAR_DUPLICATE: "a near-copy of another page",
     TEMPLATE_ARTIFACT: "templated leftovers", TRUST_RISK: "claims to verify", DUPLICATE_TITLE: "a duplicate title", HEAVY_PAGE: "a very heavy page" };
   const SOURCE = {
     audit: "Our check", google_inspection: "Google inspection", google_history: "Earlier Google inspections",

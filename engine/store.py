@@ -159,6 +159,12 @@ CREATE TABLE IF NOT EXISTS action_ledger(id TEXT PRIMARY KEY, kind TEXT NOT NULL
 CREATE INDEX IF NOT EXISTS ledger_kind ON action_ledger(kind, executed_at);
 CREATE INDEX IF NOT EXISTS ledger_url ON action_ledger(url);
 CREATE INDEX IF NOT EXISTS ledger_due ON action_ledger(next_due);
+
+-- The internal link graph per page (engine/graph.py), replaced every triage: clicks from the home page (NULL when it
+-- cannot be reached or the home page was not read) and internal PageRank scaled to a site mean of 1.0.
+CREATE TABLE IF NOT EXISTS page_graph(url TEXT PRIMARY KEY, site TEXT, depth INT, pagerank REAL, out_links INT,
+  in_links INT, at TEXT);
+CREATE INDEX IF NOT EXISTS page_graph_site ON page_graph(site);
 """
 
 # Columns added after the first release; ALTER fails harmlessly when the column exists.

@@ -517,7 +517,10 @@ def score(db, request_rate=0.1, max_actions=80, per_site=12, skip_urls=(), no_re
             continue
         weight = 1 + math.log1p(max(0.0, r["value"]))
         opts = []
+        cannibal = "CANNIBAL" in r["flags"]           # engine/cannibal.py: a merge decision, not link or expansion work
         for a in ("add_links", "differentiate", "expand", "fix_trust"):
+            if cannibal and a in ("add_links", "expand"):
+                continue
             if a == "differentiate" and not r["raw"]["near_dup"]:
                 continue
             if a == "expand" and not (r["raw"]["thin"] or r["raw"]["words"] < 600):
@@ -532,7 +535,7 @@ def score(db, request_rate=0.1, max_actions=80, per_site=12, skip_urls=(), no_re
         lm, lc = parse_ts(r["lastmod"]), parse_ts(r["last_crawl"])
         eligible_request = r["bucket"] in ("UNKNOWN_TO_GOOGLE", "DISCOVERED_NOT_INDEXED", "GOOGLE_STALE") or (
             r["bucket"] == "CRAWLED_NOT_INDEXED" and lm and lc and lm > lc)
-        if eligible_request and r["site"] not in no_request_sites and not ({"THIN", "NEAR_DUPLICATE", "SOFT_404"} & r["flags"]):
+        if eligible_request and r["site"] not in no_request_sites and not ({"THIN", "NEAR_DUPLICATE", "SOFT_404", "CANNIBAL"} & r["flags"]):
             after = p + request_rate * (1 - p)
             request_gain[r["url"]] = weight * (after - p)
             opts.append(("request", after))
