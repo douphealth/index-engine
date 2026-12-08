@@ -335,6 +335,34 @@ class ProposeTests(unittest.TestCase):
             self.assertEqual([c["kind"] for c in plain["sections"]], ["boilerplate"])
             self.assertIs(plain["owner_only"], False)
 
+    def test_only_the_posts_the_work_list_reaches_first_join_the_control_group(self):
+        """Enrolling every post with scaffolding let the treat arm outgrow the daily cap, so the experiment could never
+        read an effect. Only ENROL_PER_SITE offered posts per run join it, biggest cut first; the rest are still
+        proposed, outside the experiment, and an earlier run's hold still stands for them."""
+        db = new_db()
+        urls = [f"https://{S}/p{k:02d}/" for k in range(8)]
+        for k, u in enumerate(urls):
+            db.execute("INSERT INTO link_corpus(url, site, post_id, post_type, modified, raw) VALUES(?,?,?,?,?,?)",
+                       (u, S, k, "posts", "x", zlib.compress(post(NUMBERED, f"p{k}").encode())))
+        old = config.HOLDOUT_PCT
+        config.HOLDOUT_PCT = 30
+        try:
+            with patch.object(cl, "ENROL_PER_SITE", 3):
+                out = cl.propose(db, {}, [S])
+                enrolled = {r[0]: r[1] for r in db.execute("SELECT url, arm FROM experiment WHERE kind='cleanup'")}
+                treat = [u for u, a in enrolled.items() if a == "treat"]
+                held = {u for u, a in enrolled.items() if a == "hold"}
+                self.assertEqual(len(treat), 3)                                    # the window, counted in offered posts
+                self.assertEqual({x["url"] for x in out}, set(urls) - held)       # the rest still proposed
+                self.assertEqual(len(enrolled), 3 + len(held))
+                # A later run with a smaller window: an earlier hold still keeps its post out of the proposals.
+                with patch.object(cl, "ENROL_PER_SITE", 0):
+                    again = cl.propose(db, {}, [S])
+                self.assertEqual({x["url"] for x in again}, set(urls) - held)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM experiment").fetchone()[0], len(enrolled))
+        finally:
+            config.HOLDOUT_PCT = old
+
 
 class ExcerptTests(unittest.TestCase):
     LD = ('<script type="application/ld+json">{"@type":"FAQPage","@context":"https://schema.org","mainEntity":'

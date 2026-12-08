@@ -367,6 +367,15 @@ class HoldoutTest(unittest.TestCase):
         self.assertEqual(holdout.assign(db, "link", S, urls, pct=10, now=t0 + dt.timedelta(days=30)), held)
         self.assertEqual(holdout.assign(db, "link", S, urls, pct=10, now=t0 + dt.timedelta(days=31)), set())
 
+    def test_reading_holds_enrols_nothing(self):
+        db = new_db()
+        urls = [f"https://{S}/p{i}/" for i in range(200)]
+        self.assertEqual(holdout.assign(db, "link", S, urls, pct=10, enrol=False), set())
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM experiment").fetchone()[0], 0)
+        held = holdout.assign(db, "link", S, urls[:100], pct=10)
+        self.assertEqual(holdout.assign(db, "link", S, urls, pct=10, enrol=False), held)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM experiment").fetchone()[0], 100)
+
     def test_off_enrols_nothing(self):
         db = new_db()
         self.assertEqual(holdout.assign(db, "link", S, [U], pct=0), set())

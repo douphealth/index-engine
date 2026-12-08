@@ -60,9 +60,10 @@ def arm(kind, site, url, pct):
     return "hold" if h < pct else "treat"
 
 
-def assign(db, kind, site, urls, states=None, pct=None, now=None):
+def assign(db, kind, site, urls, states=None, pct=None, now=None, enrol=True):
     """Enrol pages seen eligible for the first time, and return the ones held back right now.
-    states: {url: Google state when enrolled ('indexed', 'crawled', 'discovered', 'unknown' or None)}."""
+    states: {url: Google state when enrolled ('indexed', 'crawled', 'discovered', 'unknown' or None)}.
+    enrol=False enrols nothing: it only returns which of the pages an earlier run holds back right now."""
     pct = config.HOLDOUT_PCT if pct is None else pct
     now = now or dt.datetime.now(dt.timezone.utc)
     urls = list(dict.fromkeys(urls))
@@ -80,8 +81,8 @@ def assign(db, kind, site, urls, states=None, pct=None, now=None):
         if u in have:
             a, since = have[u]
         else:
-            if pct <= 0:
-                continue                                    # holdout switched off: nothing is enrolled
+            if pct <= 0 or not enrol:
+                continue                                    # holdout switched off, or only reading: nothing is enrolled
             a, since = arm(kind, site, u, pct), stamp
             db.execute("INSERT OR IGNORE INTO experiment(kind, site, url, arm, since, state) VALUES(?,?,?,?,?,?)",
                        (kind, site, u, a, since, (states or {}).get(u)))
