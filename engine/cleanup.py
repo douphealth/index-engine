@@ -41,6 +41,7 @@ from .util import get, log, now_iso
 
 MAX_PER_DAY = 30
 DEFAULT_PER_DAY = 10
+ENROL_PER_SITE = 30            # offered posts per site per run in the control-group experiment (the Autonomous work list's 30)
 BOILER_MIN_POSTS = 5
 BOILER_SIMILAR = 0.8
 OPEN_SECTION_MAX_WORDS = 300       # a last section (no heading after it) is cut only when it is this short
@@ -272,17 +273,27 @@ def propose(db, results, sites):
             continue
         buckets = (results.get(site) or {}).get("buckets") or {}
         titles = {r[0]: r[1] for r in db.execute("SELECT a.url, a.title FROM audits a JOIN urls u ON u.url=a.url WHERE u.site=?", (site,))}
-        offered = [url for url, _c in found if not (buckets.get(url) and "IGNORED" in buckets[url][1])]
-        held = holdout.assign(db, "cleanup", site, offered, holdout.states(buckets, offered))   # the control group
-        n = 0
-        for url, cuts in found:
-            b = buckets.get(url)
-            if (b and "IGNORED" in b[1]) or url in held:
+        # The control group (engine/holdout.py): only the posts the work list reaches first (biggest cut first, as the
+        # dashboard's Autonomous work list takes them) are enrolled, ENROL_PER_SITE offered posts per run. Enrolling
+        # every post with scaffolding let the treat arm outgrow what the daily cap can apply, so too few offered pages
+        # got the change. Posts past the window are still proposed, outside the experiment (holdout.summary leaves a
+        # page out once it got a change before it was enrolled).
+        live = [(url, cuts) for url, cuts in found if not (buckets.get(url) and "IGNORED" in buckets[url][1])]
+        live.sort(key=lambda x: (-sum(c["words"] for c in x[1]), x[0]))
+        urls = [url for url, _c in live]
+        held, n, enrolled = holdout.assign(db, "cleanup", site, urls, enrol=False), 0, 0   # earlier runs' holds stand
+        for url, cuts in live:
+            if url in held:
                 continue
-            n += 1
             item = {"id": cleanup_id(url), "site": site, "url": url, "title": titles.get(url) or "",
                     "sections": cuts, "words": sum(c["words"] for c in cuts)}
             item["owner_only"] = owner_only(item)     # the dashboard keeps these out of the Autonomous mode work list
+            if enrolled < ENROL_PER_SITE and not item["owner_only"]:     # owner-only posts wait for a click: not enrolled
+                if holdout.assign(db, "cleanup", site, [url], holdout.states(buckets, [url])):
+                    held.add(url)
+                    continue
+                enrolled += 1
+            n += 1
             out.append(item)
         if n or held:
             log(f"[cleanup] {site}: {n} posts with automated-content scaffolding to cut ({len(held)} held back as the control group)")

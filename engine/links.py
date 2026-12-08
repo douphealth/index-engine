@@ -729,17 +729,23 @@ def propose(db, results, link_gain, clients, per_site=MAX_PER_SITE):
                         related = subject.blend(related, text.cosine(t, src))
                     hits[t].append((len(key) + strength[src] + RELATED_WEIGHT * related, key, src, s, e))
         stock = {k for k, n in used.items() if n > max(3, STOCK_SHARE * len(texts))}
-        # Randomized holdout: of the pages a link can be proposed for, a fixed hash holds a share back for 31 days, so
-        # engine/holdout.py can measure what links do against a true control group.
-        offered = [t for t in targets if any(h[1] not in stock for h in hits.get(t, []))]
-        held = holdout.assign(db, "link", site, offered, holdout.states(buckets, offered))
+        # Randomized holdout: a fixed hash holds a share of the targets back for 31 days, so engine/holdout.py can measure
+        # what links do against a true control group. Only the targets this run actually reaches (best first, within
+        # per_site) are enrolled: enrolling every page a link could be proposed for put hundreds of pages in the treat
+        # arm while the daily cap linked a few, so too few offered pages got the change for any effect to be read.
+        # Whether a target is reached depends only on the targets before it, never on its own arm, so the arms stay
+        # comparable.
+        held = set()
         per_source, made, paired = defaultdict(int), 0, set()
         applied, profile = anchor_use(db, site) if hits else ({}, {})
         picked_run, worn_out = defaultdict(Counter), 0
         for t in targets:
             if made >= per_site:
                 break
-            if t in held:
+            if not any(h[1] not in stock for h in hits.get(t, [])):
+                continue                                 # nothing to propose: not offered, not enrolled
+            if holdout.assign(db, "link", site, [t], holdout.states(buckets, [t])):
+                held.add(t)
                 continue
             picked = 0
             for rank, key, src, s, e in sorted(hits.get(t, []), key=lambda h: (-h[0], h[2])):
