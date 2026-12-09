@@ -116,7 +116,7 @@ class FakeWP:
     def raw(self, pid, typ):
         return self.posts[(pid, typ)], "2026-11-01T00:00:00"
 
-    def update(self, pid, typ, raw):
+    def update(self, pid, typ, raw, **kw):
         self.saves += 1
         if self.store_ok or self.saves > 1:
             self.posts[(pid, typ)] = raw
@@ -288,7 +288,7 @@ class AutonomousTests(ApplyTests):
 
     def test_two_failures_open_the_circuit_breaker_and_raise_an_alert(self):
         wp = FakeWP(self.raw, store_ok=False)
-        wp.update = lambda pid, typ, raw: None                       # WordPress never stores anything
+        wp.update = lambda pid, typ, raw, **kw: None                       # WordPress never stores anything
         items = [dict(self.item, status="proposed"), self.add_post(wp, "b", 8), self.add_post(wp, "c", 9)]
         with self.live_all(wp):
             cl.apply(self.db, items, {"autonomous": True}, {S: wp}, self.report)

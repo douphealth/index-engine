@@ -54,7 +54,7 @@ class WP:
         self.calls.append(("raw", pid))
         return self.posts[(pid, typ)], "2026-11-01T00:00:00"
 
-    def update(self, pid, typ, raw):
+    def update(self, pid, typ, raw, **kw):
         self.calls.append(("update", pid))
         if self.broken:
             raise RuntimeError("WordPress answered HTTP 500")

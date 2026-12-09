@@ -120,6 +120,10 @@ def _candidates(site):
     return [(u, p) for p in pws[:6] for u in users[:8]]
 
 
+class WriteConflict(RuntimeError):
+    """The post changed between the read a change was made from and the save: nothing was written."""
+
+
 class WPClient:
     def __init__(self, site, base=None, creds=None):
         self.site = site
@@ -254,5 +258,40 @@ class WPClient:
                     yield {"url": norm(it["link"]), "id": it["id"], "type": typ, "modified": it.get("modified_gmt"),
                            "raw": raw}
 
-    def update(self, pid, typ, raw):
-        return self._call("POST", f"{typ}/{pid}", json={"content": raw})
+    def helper_features(self):
+        """What the AEO engine's WordPress helper (douphealth/aeo-optimization, infra/wordpress/aeo-engine-helper.php)
+        offers on this site, e.g. {"keep_modified", ...}; empty when it is not installed, not reachable or the login may
+        not ask. Asked once per client. Without it every save moves the post's modified date, as before."""
+        if getattr(self, "_helper", None) is None:
+            self._helper = frozenset()
+            try:
+                r = self.s.get(f"{self.base}/wp-json/aeo/v1/ping", timeout=20)
+                if r.status_code == 200:
+                    feats = (r.json() or {}).get("features") or []
+                    self._helper = frozenset(str(f) for f in feats if isinstance(f, str))
+            except (requests.RequestException, ValueError, AttributeError):
+                pass
+        return self._helper
+
+    def update(self, pid, typ, raw, expect=None, keep_modified=False):
+        """Save the post's content.
+
+        expect: the raw content this change was made from. The post is read again just before the save and the save
+        is refused (WriteConflict, nothing written) when it no longer holds exactly that: another editor or engine
+        (aeo-optimization, amazon-optimization, a person in wp-admin) saved it in between, and writing would silently
+        undo their change. Content, not modified_gmt, is compared: an engine that keeps the modified date (below)
+        leaves modified_gmt as it was, so the date cannot show its save. The check narrows the window to one round trip;
+        only a check inside WordPress could close it.
+
+        keep_modified: ask WordPress to keep the post's modified date (aeo_keep_modified, honoured only where the AEO
+        engine's helper is installed and says so). For changes that are not content changes (one internal link, its
+        undo): Google asks for a page's date to move only with a substantial change, and SEO plugins copy the modified
+        date into the sitemap lastmod and dateModified."""
+        if expect is not None:
+            now, _ = self.raw(pid, typ)
+            if now != expect:
+                raise WriteConflict(f"{typ}/{pid} changed since it was read; nothing was saved")
+        body = {"content": raw}
+        if keep_modified and "keep_modified" in self.helper_features():
+            body["aeo_keep_modified"] = True
+        return self._call("POST", f"{typ}/{pid}", json=body)
