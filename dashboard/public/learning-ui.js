@@ -145,7 +145,8 @@
         : LABEL[metric] ? `${labelOf(kind, metric, hz)}: not enough data yet (${fmt(num(c.n) ? c.n : 0)} of ${MIN_N})` : null;
       if (!t) return null;
       const rebuilt = enough && num(c.reconstructed) && c.reconstructed > 0 ? `; ${fmt(c.reconstructed)} with a reconstructed baseline` : "";
-      return `${kind === "prune" ? `${k === "prune_noindex" ? "noindex" : "redirect"}: ` : ""}${t}${rebuilt}`;
+      const mixed = num(c.confounded) && c.confounded > 0 ? `; ${fmt(c.confounded)} left out (another change in the same window)` : "";
+      return `${kind === "prune" ? `${k === "prune_noindex" ? "noindex" : "redirect"}: ` : ""}${t}${rebuilt}${mixed}`;
     }).filter(Boolean);
     return h("td", { class: "small" }, ...lines.map((t) => h("div", { text: t })));
   }
