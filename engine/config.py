@@ -162,6 +162,31 @@ MANUAL_QUEUE_PER_SITE = 10       # Search Console's own limit is about 10 manual
 MANUAL_QUEUE_TOTAL = 10          # across all sites: the owner's daily list (dashboard setting manual_queue_total)
 MANUAL_REQUEUE_DAYS = 14
 
+# ---------------------------------------------------------------- growth engine (Dec 2026)
+# Search equity (engine/equity.py): a page that earned this much on Google over ~16 months is worth protecting.
+EQUITY_MIN_IMPR = 100
+EQUITY_MIN_CLICKS = 3
+EQUITY_HIGH_CLICKS = 10         # ... and this much makes losing it urgent
+EQUITY_HIGH_IMPR = 1000
+EQUITY_REFRESH_DAYS = 7         # one Search Analytics call per property per week
+EQUITY_PROBE_PER_SITE = 40      # live reads per run of equity pages the audit does not read
+EQUITY_SOURCE_PER_SITE = 20     # Yoast head reads per run (which layer serves a noindex)
+# Content churn (engine/churn.py): saves by writers other than this engine, per site, over CHURN_DAYS.
+CHURN_DAYS = 7
+CHURN_MIN_POSTS = 20            # fewer posts changed than this is ordinary editing
+CHURN_WARN_SHARE = 0.05         # share of the site's published posts rewritten in CHURN_DAYS
+CHURN_HIGH_SHARE = 0.25
+CHURN_OWN_SAVE_MINUTES = 15     # a save this close after one of the engine's own changes to the post is the engine's
+# Interventions made outside the engine (engine/interventions.py): one JSON record per change, kept on this PC.
+INTERVENTIONS_DIR = Path(os.environ.get("INDEX_ENGINE_INTERVENTIONS_DIR", PORTFOLIO / "Index-Engine-Interventions"))
+# DataforSEO ranking history (engine/dataforseo.py): opt-in. Off unless the credential file (login on the first line,
+# password on the second) or DATAFORSEO_LOGIN and DATAFORSEO_PASSWORD exist. Paid per call: capped per calendar month.
+DATAFORSEO_FILE = Path(os.environ.get("INDEX_ENGINE_DATAFORSEO_FILE", PORTFOLIO / "Index-Engine-DataforSEO.txt"))
+DATAFORSEO_MONTHLY_USD = float(os.environ.get("INDEX_ENGINE_DATAFORSEO_MONTHLY_USD", "1.0"))
+DATAFORSEO_REFRESH_DAYS = 28
+DATAFORSEO_LOCATION = 2840      # United States
+DATAFORSEO_LANGUAGE = "en"
+
 
 DOMAIN_RE = re.compile(r"^(?=.{4,80}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$")
 

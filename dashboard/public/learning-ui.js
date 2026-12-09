@@ -18,6 +18,7 @@
     ["cleanup", "Content cleanups"],
     ["request", "Manual indexing requests"],
     ["prune", "Pages taken out of Google (noindex or redirect)"],
+    ["external", "Changes made outside the engine (recorded interventions)"],
   ];
   const H = ["7", "28", "56"];
   const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];

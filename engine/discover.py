@@ -372,6 +372,11 @@ def run(db, sites, use_wp=True):
                                 lastmod=COALESCE(urls.lastmod, excluded.lastmod), published=excluded.published,
                                 kind=CASE WHEN urls.kind IN ('post','page','product','taxonomy') THEN urls.kind ELSE excluded.kind END""",
                            (url, site, kind, modified, now, now, published))
+            try:                                                   # every save seen, for content churn (engine/churn.py)
+                from . import churn
+                churn.record(db, site, wp)
+            except Exception as e:
+                log(f"  post saves could not be recorded: {type(e).__name__}: {str(e)[:120]}")
         counts = db.execute("SELECT COALESCE(SUM(in_sitemap), 0), COALESCE(SUM(in_wp), 0), "
                             "COALESCE(SUM(CASE WHEN in_wp=1 AND in_sitemap=0 THEN 1 ELSE 0 END), 0) "
                             "FROM urls WHERE site=?", (site,)).fetchone()

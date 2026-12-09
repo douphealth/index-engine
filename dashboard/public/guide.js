@@ -34,7 +34,8 @@
   const EVENT_KINDS = new Set(["became_blocked", "pages_blocked", "pages_dropped", "dropped_from_google", "pages_redirected",
     "site_unavailable", "site_failing", "sitemap_shrank", "sitemap_unstable", "content_shrank", "autonomous_paused",
     "engine_rolled_back", "engine_run_killed", "inspection_errors", "fresh_site_unreachable", "upload_incomplete",
-    "engine_offline", "engine_task_reverted", "engine_update_blocked", "database_damaged", "autonomous_blocked_no_login"]);
+    "engine_offline", "engine_task_reverted", "engine_update_blocked", "database_damaged", "autonomous_blocked_no_login",
+    "equity_at_risk", "content_churn", "rankings_collapsed"]);
   const isEventKind = (k) => EVENT_KINDS.has(k) || /^access_/.test(k || "");
   // Routine changes on pages with little search traffic, which engine/alerts.py and engine/audit.py rate warn (a page
   // that earns clicks is rated high) and group per site and kind: pages that left Google or stopped being indexable.
@@ -381,6 +382,9 @@
     access_google: () => "Google access failed",
     access_bing: () => "Bing access failed",
     access_wordpress: (n, s) => `WordPress login failed for ${s}`,
+    equity_at_risk: (n, s) => `Pages with search history are out of search on ${s}`,
+    content_churn: (n, s) => `Something keeps rewriting posts on ${s}`,
+    rankings_collapsed: (n, s) => `${s} lost most of its rankings (DataforSEO)`,
   };
   const ALERT_GO = {      // kind -> [button, href(site)]
     became_blocked: ["See pages", (s) => `#/site/${encodeURIComponent(s)}?bucket=NOINDEX`],
@@ -400,6 +404,9 @@
     access_google: ["Connections", () => "#/connections"],
     access_bing: ["Connections", () => "#/connections"],
     inspection_errors: ["See runs", () => "#/runs"],
+    equity_at_risk: ["See alerts", (s) => siteHref("alerts", s)],
+    content_churn: ["See alerts", (s) => siteHref("alerts", s)],
+    rankings_collapsed: ["See Recovery", (s) => siteHref("recovery", s)],
   };
   const ALERT_RANK = { became_blocked: 4, pages_blocked: 4, dropped_from_google: 4, pages_dropped: 4, site_unavailable: 2, site_failing: 2,
     engine_rolled_back: 0, engine_run_killed: 0, engine_task_reverted: 0, database_damaged: 0, upload_incomplete: 0,

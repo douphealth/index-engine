@@ -1734,6 +1734,9 @@ const ALERT_ACTION = {
   engine_update_rejected: { label: "See runs", href: () => "#/runs" },
   upload_incomplete: { label: "See runs", href: () => "#/runs" },
   database_damaged: { label: "See runs", href: () => "#/runs" },
+  equity_at_risk: { label: "See the pages", href: (s) => `#/alerts?site=${site_(s)}` },
+  content_churn: { label: "See alerts", href: (s) => `#/alerts?site=${site_(s)}` },
+  rankings_collapsed: { label: "See Recovery", href: (s) => `#/recovery?site=${site_(s)}` },
 };
 const alertAction = (a) => {
   const x = ALERT_ACTION[a.kind] || (/^traffic_|^bing_|^revival_/.test(a.kind) ? ALERT_ACTION.traffic_drop_google : null);
@@ -1758,6 +1761,8 @@ const ALERT_TITLE = {
   engine_task_reverted: () => "The engine's task went back to a console window", engine_offline: () => "Your PC went silent",
   engine_rolled_back: () => "The engine rolled back an update", engine_update_blocked: () => "An engine update is on hold",
   engine_update_rejected: () => "An engine update was rejected", upload_incomplete: () => "An upload was incomplete",
+  equity_at_risk: () => "Pages with search history are out of search", content_churn: () => "Something keeps rewriting posts",
+  rankings_collapsed: () => "Rankings collapsed (DataforSEO estimate)",
   database_damaged: () => "The engine's database needs a look",
 };
 const GOOD_TITLE = { newly_indexed: "pages newly indexed", unblocked: "pages indexable again", pages_unblocked: "pages indexable again",
