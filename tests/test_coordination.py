@@ -8,7 +8,7 @@ from unittest import mock
 
 import indexengine
 from engine import config, coordination, interventions
-from tests.test_equity_v3 import S, U, new_db
+from test_equity_v3 import S, U, new_db
 
 UTC = dt.timezone.utc
 

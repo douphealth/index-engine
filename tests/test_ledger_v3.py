@@ -4,7 +4,7 @@ import json
 import unittest
 
 from engine import ledger
-from tests.test_ledger import CRAWLED, INDEXED, NOW, LedgerCase, at, page, when
+from test_ledger import CRAWLED, INDEXED, NOW, LedgerCase, at, page, when
 
 
 class PreChangeBaselineTests(LedgerCase):

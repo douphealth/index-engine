@@ -8,7 +8,7 @@ from unittest import mock
 import requests
 
 from engine import config, dataforseo, store
-from tests.test_growth_engine import ANSWER, Resp
+from test_growth_engine import ANSWER, Resp
 
 S = "one.example"
 

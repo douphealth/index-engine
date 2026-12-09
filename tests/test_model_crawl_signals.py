@@ -172,7 +172,7 @@ class Spec(unittest.TestCase):
 class ShadowTestEndToEnd(unittest.TestCase):
     """daily() with the crawl spec on a synthetic portfolio: it runs, and fetches on or after the cut change nothing."""
     def build(self, after_cut_noise):
-        from tests.test_model_eval import at, portfolio
+        from test_model_eval import at, portfolio
         db, lab = portfolio(n=3000)
         db.executescript(crawl.SCHEMA)
         cut = "2026-11-15"

@@ -2,7 +2,7 @@
 import unittest
 
 from engine import submit, triage, value
-from tests.test_equity_v3 import S, U, audit, equity_page, new_db
+from test_equity_v3 import S, U, audit, equity_page, new_db
 
 
 class ValueScoreTests(unittest.TestCase):

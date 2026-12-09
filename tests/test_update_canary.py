@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import indexengine
 from engine import canary, store, update
-from tests import test_self_update as su
+import test_self_update as su
 
 git = su.git
 
