@@ -3,6 +3,7 @@
 
 Rules that keep this from being spam:
   * only URLs that are indexable right now (200, no redirect, no noindex, canonical to self, robots allow);
+  * ... on fresh evidence: an audit within SUBMIT_EVIDENCE_DAYS of the version the sitemap lists now;
   * each URL once per channel, then again only if its lastmod moved, or (unchanged) after
     RESUBMIT_UNCHANGED_DAYS when Bing still reports it uncrawled;
   * IndexNow first (one call reaches Bing and the other IndexNow engines), the Bing API when a site
@@ -11,6 +12,7 @@ Rules that keep this from being spam:
 The Bing API gives each site a daily and a monthly allowance (100 a day for a new site). When it runs out
 the rest waits, and the log says how many wait and for how long; IndexNow has no such allowance.
 """
+import datetime as dt
 import os
 import re
 import sqlite3
@@ -27,17 +29,46 @@ from .util import days_since, log, now_iso, parse_ts
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
 
-def indexable_rows(db, site, include_taxonomy=False):
-    rows = db.execute("""
+_INDEXABLE = """
         SELECT u.url, u.kind, u.lastmod, COALESCE(p.gsc_clicks,0) AS gsc_clicks, COALESCE(p.gsc_impr,0) AS gsc_impr,
                COALESCE(p.bing_clicks,0) AS bing_clicks, COALESCE(p.bing_impr,0) AS bing_impr, a.words,
-               b.last_crawled AS bing_crawled
+               b.last_crawled AS bing_crawled, a.checked_at, a.lastmod_at_check
         FROM urls u JOIN audits a ON a.url=u.url LEFT JOIN perf p ON p.url=u.url LEFT JOIN bing_info b ON b.url=u.url
         LEFT JOIN owner_state o ON o.url=u.url
         WHERE u.site=? AND (u.in_sitemap=1 OR u.in_wp=1) AND a.status=200 AND a.hops=0 AND a.noindex=0
               AND COALESCE(o.ignored, 0)=0
-              AND a.robots_bing=1 AND COALESCE(a.canonical_state,'') != 'other'""", (site,)).fetchall()
+              AND a.robots_bing=1 AND COALESCE(a.canonical_state,'') != 'other'"""
+
+
+def fresh_evidence(r, now=None):
+    """True when the audit that calls this page indexable is recent and read the version the sitemap lists now."""
+    checked = parse_ts(r["checked_at"])
+    if not checked:
+        return False
+    now = now or dt.datetime.now(dt.timezone.utc)
+    if now - checked > dt.timedelta(days=config.SUBMIT_EVIDENCE_DAYS):
+        return False
+    if not r["lastmod"]:
+        return True
+    if r["lastmod_at_check"] is not None:
+        return r["lastmod"] == r["lastmod_at_check"]
+    lm = parse_ts(r["lastmod"])                 # an audit row from before lastmod_at_check was stored
+    return not lm or lm <= checked
+
+
+def _candidates(db, site, include_taxonomy):
+    rows = db.execute(_INDEXABLE, (site,)).fetchall()
     return [r for r in rows if include_taxonomy or r["kind"] in config.SUBMIT_KINDS]
+
+
+def indexable_rows(db, site, include_taxonomy=False, now=None):
+    """Pages indexable on fresh evidence: an old or pre-change audit waits for the audit stage to read the page again."""
+    return [r for r in _candidates(db, site, include_taxonomy) if fresh_evidence(r, now)]
+
+
+def stale_evidence(db, site, include_taxonomy=False, now=None):
+    """How many pages looked indexable when last read but wait for a fresh read before they are submitted."""
+    return sum(1 for r in _candidates(db, site, include_taxonomy) if not fresh_evidence(r, now))
 
 
 def _latest_successes(db, rows, channel):
@@ -170,7 +201,11 @@ def run(db, sites, bing_client=None, bing_sites=None, indexnow_client=None, dry_
     cap = max(0, max_per_site) if max_per_site is not None else 10**9
     summary = {}
     for site in sites:
-        rows = indexable_rows(db, site, include_taxonomy)
+        cands = _candidates(db, site, include_taxonomy)
+        rows = [r for r in cands if fresh_evidence(r)]
+        held = len(cands) - len(rows)
+        if held:
+            log(f"[submit] {site}: {held} pages wait for a fresh audit before they are submitted")
         sent = {}
         key = indexnow.detect_key(db, site)
         can_bing = bool(bing_client and site in bing_sites)

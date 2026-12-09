@@ -73,6 +73,9 @@ AUDIT_SLOW_MS = 5_000           # an answer slower than this means the site is b
 SLOW_HOSTS = {"mysticaldigits.com": 2}   # uncached pages take up to ~60 s (Sep 2026 audit); never raised
 CONNECT_TIMEOUT, READ_TIMEOUT = 15, 90
 AUDIT_MAX_AGE_DAYS = 7          # re-fetch a page after this, or sooner if its sitemap lastmod moves
+# A URL goes to IndexNow/Bing only on an audit this recent of the version the sitemap lists now. The audit stage
+# re-reads pages older than AUDIT_MAX_AGE_DAYS; one extra day covers a run that has not reached the page yet.
+SUBMIT_EVIDENCE_DAYS = AUDIT_MAX_AGE_DAYS + 1
 # A re-read of a page whose last full answer carried an ETag or Last-Modified asks with If-None-Match /
 # If-Modified-Since; a 304 keeps the stored audit without downloading or parsing the page (audit.fetch_page). The page
 # is downloaded in full again at least this often anyway, so a parser or feature change reaches every page.
