@@ -39,7 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import requests  # noqa: E402
 
-from engine import (aiaccess, alerts, audit, bing, brain, cleanup, config, discover, fresh, google, links, publish,  # noqa: E402
+from engine import (aiaccess, alerts, audit, bing, brain, cleanup, config, coordination, discover, fresh, google, links, publish,  # noqa: E402
                     queries, report, revival, sitemaps, store, submit, traffic, update, util, wp)
 from engine import results as measured  # noqa: E402
 from engine.dashboard import Dashboard, apply_state, cached_settings, register_sites, safe  # noqa: E402
@@ -1038,14 +1038,25 @@ def _split(items, args, settings):
 
 def _apply(module, db, items, settings, args, report_):
     ok, undo = _split(items, args, settings)
+    # Per-URL writer coordination (engine/coordination.py): a page another writer holds or changed recently waits for a
+    # later run; the pages of this batch are leased while it is applied (autopilot may apply a proposal, so every item
+    # that reaches module.apply is checked).
+    held = {id(it) for it in coordination.gate(db, [it for it in ok if it.get("status") != "undo"])[1]}
+    held |= {id(it) for it in coordination.gate(db, [it for it in ok if it.get("status") == "undo"] + undo,
+                                                new_change=False)[1]}
+    ok = [it for it in ok if id(it) not in held]
+    undo = [it for it in undo if id(it) not in held]
     if not ok and not undo:
         return set()
     clients = wp_clients(sorted({it["site"] for it in ok + undo}), db)
     touched = set()
+    kind = getattr(module, "__name__", "engine").rsplit(".", 1)[-1]
     if ok:
-        touched |= module.apply(db, ok, settings, clients, report_) or set()
+        with coordination.Leases(ok, kind) as leased:
+            touched |= module.apply(db, leased.items, settings, clients, report_) or set()
     if undo:
-        touched |= module.apply(db, undo, settings, clients, report_, undo_only=True) or set()
+        with coordination.Leases(undo, kind) as leased:
+            touched |= module.apply(db, leased.items, settings, clients, report_, undo_only=True) or set()
     return touched
 
 

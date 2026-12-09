@@ -183,6 +183,10 @@ CHURN_HIGH_SHARE = 0.25
 CHURN_OWN_SAVE_MINUTES = 15     # a save this close after one of the engine's own changes to the post is the engine's
 # Interventions made outside the engine (engine/interventions.py): one JSON record per change, kept on this PC.
 INTERVENTIONS_DIR = Path(os.environ.get("INDEX_ENGINE_INTERVENTIONS_DIR", PORTFOLIO / "Index-Engine-Interventions"))
+# Per-URL writer coordination (engine/coordination.py, contracts/): a lease is held this long at most, and a page another
+# writer changed (recorded intervention, or a save discovery saw) is left alone this long.
+COORD_LEASE_MINUTES = 30
+COORD_COOLDOWN_HOURS = 72
 # DataforSEO ranking history (engine/dataforseo.py): opt-in. Off unless the credential file (login on the first line,
 # password on the second) or DATAFORSEO_LOGIN and DATAFORSEO_PASSWORD exist. Paid per call: capped per calendar month.
 DATAFORSEO_FILE = Path(os.environ.get("INDEX_ENGINE_DATAFORSEO_FILE", PORTFOLIO / "Index-Engine-DataforSEO.txt"))

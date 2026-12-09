@@ -18,6 +18,8 @@ A record (one object, or a list of them, per *.json file):
     "hypothesis": "why it should help",
     "expected": "up",                                   # up | down | neutral: the direction expected for the pages
     "actor": "claude-thread",                           # who made it (free text)
+    "writer": "aeo-optimization",                       # optional: the automation, [a-z0-9-] (contracts/, coordination)
+    "kind": "content",                                  # optional: content|links|technical|schema|redirect|noindex|...
     "ref": "https://github.com/...",                    # optional: PR, commit or ticket
     "backup": "where the pre-change copy is",           # optional but expected for a content or code change
     "rollback": "how to undo it",                       # optional but expected
@@ -41,6 +43,8 @@ from .util import bare_host, log, norm, now_iso, parse_ts
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,79}$")
 ZONED = re.compile(r"T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$")
 EXPECTED = ("up", "down", "neutral")
+WRITER_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,39}$")
+KINDS = ("content", "links", "technical", "schema", "redirect", "noindex", "affiliate", "media", "other")
 STATUS = ("live", "rolled_back")
 MAX_URLS = 200
 TEXT_MAX = 2000
@@ -90,13 +94,21 @@ def validate(rec, sites=None):
     status = (_text(rec, "status") or "live").lower()
     if status not in STATUS:
         raise ValueError(f"'status' must be one of {', '.join(STATUS)}")
+    writer = (_text(rec, "writer") or "").lower() or None
+    if writer is not None and not WRITER_RE.match(writer):
+        raise ValueError("'writer' must be 2-40 characters of a-z, 0-9 and '-' (e.g. aeo-optimization)")
+    kind = (_text(rec, "kind") or "").lower() or None
+    if kind is not None and kind not in KINDS:
+        raise ValueError(f"'kind' must be one of {', '.join(KINDS)}")
+    if rec.get("schema") not in (None, "intervention.v1"):
+        raise ValueError("'schema' must be intervention.v1")
     back = parse_ts(_text(rec, "rolled_back_at")) if rec.get("rolled_back_at") else None
     if status == "rolled_back" and back is None:
         raise ValueError("a rolled_back record needs 'rolled_back_at'")
     return {"id": rid, "site": site, "urls": clean, "executed_at": t.astimezone(dt.timezone.utc).isoformat(),
             "change": _text(rec, "change", True), "hypothesis": _text(rec, "hypothesis", True), "expected": expected,
             "actor": _text(rec, "actor") or "owner", "ref": _text(rec, "ref"), "backup": _text(rec, "backup"),
-            "rollback": _text(rec, "rollback"), "status": status,
+            "rollback": _text(rec, "rollback"), "status": status, "writer": writer, "kind": kind,
             "rolled_back_at": back.astimezone(dt.timezone.utc).isoformat() if back else None}
 
 
