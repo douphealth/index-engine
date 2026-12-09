@@ -178,6 +178,16 @@ CREATE TABLE IF NOT EXISTS page_equity(url TEXT PRIMARY KEY, site TEXT, clicks I
 CREATE INDEX IF NOT EXISTS page_equity_site ON page_equity(site);
 CREATE TABLE IF NOT EXISTS equity_probe(url TEXT PRIMARY KEY, site TEXT, status INT, location TEXT, noindex INT,
   at TEXT);
+-- 3.0: the 16-month page history as immutable snapshots (equity_rows is insert-only; a snapshot's status moves from
+-- current to superseded, or is rejected when it looks incomplete), and the resumable queue of live reads.
+CREATE TABLE IF NOT EXISTS equity_snapshots(id INTEGER PRIMARY KEY AUTOINCREMENT, site TEXT NOT NULL, start TEXT,
+  end TEXT, coverage_start TEXT, rows INT, impr INT, clicks INT, method TEXT, status TEXT, reason TEXT, at TEXT);
+CREATE INDEX IF NOT EXISTS equity_snapshots_site ON equity_snapshots(site, status);
+CREATE TABLE IF NOT EXISTS equity_rows(snapshot_id INT NOT NULL, url TEXT NOT NULL, clicks INT, impr INT, pos REAL,
+  PRIMARY KEY(snapshot_id, url));
+CREATE TABLE IF NOT EXISTS equity_queue(url TEXT PRIMARY KEY, site TEXT, priority REAL, next_at TEXT, attempts INT DEFAULT 0,
+  last_status INT, last_error TEXT, at TEXT);
+CREATE INDEX IF NOT EXISTS equity_queue_due ON equity_queue(site, next_at);
 CREATE TABLE IF NOT EXISTS noindex_src(url TEXT PRIMARY KEY, site TEXT, yoast TEXT, verdict TEXT, at TEXT);
 -- Content churn (engine/churn.py): each distinct WordPress save the public REST listing showed (modified_gmt), so
 -- bulk rewrites by other writers (agents, plugins, schedules) are seen within a run.
@@ -250,6 +260,13 @@ MIGRATIONS = [
     "ALTER TABLE audits ADD COLUMN etag TEXT",
     "ALTER TABLE audits ADD COLUMN last_modified TEXT",
     "ALTER TABLE audits ADD COLUMN body_at TEXT",                   # when the page's body was last read in full
+    # 3.0: a live read of an equity page records what the audit records (engine/equity.py).
+    "ALTER TABLE equity_probe ADD COLUMN final_url TEXT",
+    "ALTER TABLE equity_probe ADD COLUMN hops INT",
+    "ALTER TABLE equity_probe ADD COLUMN noindex_src TEXT",
+    "ALTER TABLE equity_probe ADD COLUMN canonical TEXT",
+    "ALTER TABLE equity_probe ADD COLUMN canonical_state TEXT",
+    "ALTER TABLE equity_probe ADD COLUMN error TEXT",
 ]
 
 # connect() used to run SCHEMA and every MIGRATION on each call (41 calls across the engine, each one 36+ ALTERs that

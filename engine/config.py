@@ -171,6 +171,7 @@ EQUITY_HIGH_IMPR = 1000
 EQUITY_REFRESH_DAYS = 7         # one Search Analytics call per property per week
 EQUITY_PROBE_PER_SITE = 40      # live reads per run of equity pages the audit does not read
 EQUITY_SOURCE_PER_SITE = 20     # Yoast head reads per run (which layer serves a noindex)
+EQUITY_EVIDENCE_DAYS = 14       # an answer older than this is read again live before it is trusted
 # Content churn (engine/churn.py): saves by writers other than this engine, per site, over CHURN_DAYS.
 CHURN_DAYS = 7
 CHURN_MIN_POSTS = 20            # fewer posts changed than this is ordinary editing

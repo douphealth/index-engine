@@ -3,6 +3,7 @@ import datetime as dt
 import json
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -30,9 +31,10 @@ def U(p):
 
 
 def audit(db, url, status=200, hops=0, final=None, noindex=0, src=None, canonical_state="self", canonical=None):
-    db.execute("INSERT OR REPLACE INTO audits(url, status, hops, final_url, noindex, noindex_src, canonical, "
-               "canonical_state, robots_google) VALUES(?,?,?,?,?,?,?,?,1)",
-               (url, status, hops, final or url, noindex, src, canonical, canonical_state))
+    db.execute("INSERT OR REPLACE INTO audits(url, checked_at, status, hops, final_url, noindex, noindex_src, canonical, "
+               "canonical_state, robots_google) VALUES(?,?,?,?,?,?,?,?,?,1)",
+               (url, dt.datetime.now(UTC).isoformat(timespec="seconds"), status, hops, final or url, noindex, src,
+                canonical, canonical_state))
 
 
 class FakeGoogle:
@@ -98,19 +100,20 @@ class EquityJudgeTests(unittest.TestCase):
         got = {it["url"]: it["state"] for it in equity.check(self.db, S)}
         self.assertEqual(got, {U("keto"): "noindex", U("gone"): "gone", U("home"): "redirect_home"})
 
-    def test_unaudited_page_is_probed_live_without_following_redirects(self):
+    def test_unaudited_page_is_read_live_like_the_audit_reads_it(self):
         calls = []
 
-        class Sess:
-            def get(self, url, **kw):
-                calls.append((url, kw.get("allow_redirects")))
-                return Resp(200, '<html><head><meta name="robots" content="noindex, follow"></head></html>')
+        def fetch(url, rp):
+            calls.append(url)
+            return {"url": url, "checked_at": dt.datetime.now(UTC).isoformat(timespec="seconds"), "status": 200,
+                    "final_url": url, "hops": 0, "noindex": 1, "noindex_src": "meta", "canonical": None,
+                    "canonical_state": "self", "error": None}
 
-        self.assertEqual(equity.probe(self.db, S, Sess()), 1)
-        self.assertEqual(calls, [(U("unlisted"), False)])
+        self.assertEqual(equity.probe(self.db, S, fetch=fetch), 1)
+        self.assertEqual(calls, [U("unlisted")])
         got = {it["url"]: it for it in equity.check(self.db, S)}
         self.assertEqual(got[U("unlisted")]["state"], "noindex")
-        self.assertEqual(equity.probe(self.db, S, Sess()), 0)              # weekly at most
+        self.assertEqual(equity.probe(self.db, S, fetch=fetch), 0)          # fresh for EQUITY_EVIDENCE_DAYS
 
     def test_noindex_served_outside_yoast_is_named(self):
         items = equity.check(self.db, S)
@@ -149,6 +152,7 @@ class EquityJudgeTests(unittest.TestCase):
         self.assertIn("3 pages that earned Google search traffic in the last 16 months", a["message"])
         self.assertNotIn("/home/ (", a["message"].split("Bring back")[1])
         self.assertEqual(alerts.resolve_cleared(self.db), 0)
+        time.sleep(1.1)                                                     # only an answer newer than the alert clears it
         audit(self.db, U("keto"))
         audit(self.db, U("gone"))
         audit(self.db, U("home"))
