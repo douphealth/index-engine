@@ -6,7 +6,11 @@
 // Each value carries an ETag made from the time the engine uploaded it. The browser keeps its copy (private: never a
 // shared cache) but must ask before every use (no-cache); when nothing was uploaded since, the answer is an empty 304
 // and the page is drawn from the copy it already has, instead of downloading a site's whole URL table again.
+//
+// Site tables and parts are read through the generation manifest (lib/manifest.js) when the engine committed one:
+// ?at=<table_at> pins the read to that version of the site while it is the current or the previous one.
 import { etagMatches, handle, json, SITE_RE } from "../../../lib/http.js";
+import { readManifest, resolve } from "../../../lib/manifest.js";
 
 const PARTS = new Set(["prune", "opportunities", "crawl", "revival", "diagnosis", "aeo"]);
 
@@ -29,10 +33,18 @@ export function etagFor(metadata) {
 }
 
 export const onRequestGet = handle(async ({ params, env, request }) => {
-  const part = request ? new URL(request.url).searchParams.get("part") : null;
+  const query = request ? new URL(request.url).searchParams : new URLSearchParams();
+  const part = query.get("part");
   const key = keyFor([].concat(params.path || []), part);
   if (!key) return json({ error: "not found" }, 404);
-  const { value, metadata } = await env.DATA.getWithMetadata(key, { type: "stream" });
+  let source = key;
+  if (key.startsWith("site:")) {
+    const ref = resolve(await readManifest(env), key, query.get("at"));
+    if (ref === null) return json({ error: "no data yet" }, 404);        // this version of the site has no such part
+    if (ref) source = ref;
+  }
+  let { value, metadata } = await env.DATA.getWithMetadata(source, { type: "stream" });
+  if (value === null && source !== key) ({ value, metadata } = await env.DATA.getWithMetadata(key, { type: "stream" }));
   if (value === null) {
     // No connection check uploaded yet is a normal state, not an error.
     if (key === "health") return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });

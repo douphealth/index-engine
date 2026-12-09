@@ -9,6 +9,7 @@ Keys of a site table that start with '_' travel only in a part, never in the ful
 """
 import json
 import re
+import time
 import sqlite3
 from collections import Counter
 
@@ -338,9 +339,13 @@ class Upload:
     """One publish: every key on its own, failures collected in .failed. After BREAK_AFTER failures in a row the
     dashboard is taken to be down: the rest is listed as failed without trying, except what is put with always=True."""
 
-    def __init__(self, dash):
+    def __init__(self, dash, generation=None):
         self.dash, self.failed, self.in_a_row, self.parts_ok = dash, [], 0, True
         self.refused = set()        # newer parts this dashboard does not accept yet (it still takes the others)
+        # Atomic generations (dashboard lib/manifest.js): only with a dashboard client that can commit.
+        self.generation = generation if callable(getattr(dash, "commit", None)) else None
+        self.groups = {}            # site key -> {at, keys: {key: ref}} of sites whose every value arrived
+        self.versioned = self.generation is not None   # False once the dashboard answers without a ref (older Worker)
 
     def put(self, key, body, always=False, optional=False, send=None):
         """(sent, answer). optional: a key an older dashboard may not accept; its refusal is not a failure.
@@ -350,7 +355,12 @@ class Upload:
                 self.failed.append(key)
             return False, None
         try:
-            answer = send(body) if send else self.dash.put(key, body)
+            if send:
+                answer = send(body)
+            elif self.generation is not None and key.startswith("site:"):
+                answer = self.dash.put(key, body, generation=self.generation)
+            else:
+                answer = self.dash.put(key, body)
         except Exception as e:
             if optional and _rejected(e):
                 return False, "rejected"
@@ -363,12 +373,16 @@ class Upload:
 
     def site(self, key, table):
         """Upload a site table, then its parts; returns the generated_at of the table the dashboard now holds.
-        When the table itself failed its parts are not sent either, so the site stays at one consistent version."""
+        When the table itself failed its parts are not sent either, so the site stays at one consistent version.
+        With generations, a site whose every value arrived is listed in .groups for push() to commit; any other keeps
+        the version committed before (and its values are sent again next time)."""
+        refs = {}
+        stored_at = getattr(self.dash, "stored_at", None)
+        before = stored_at(key) if callable(stored_at) else None     # the version sent before this upload
         sent, answer = self.put(key, full_table(table))
         if not sent:
-            stored_at = getattr(self.dash, "stored_at", None)
-            at = stored_at(key) if callable(stored_at) else None
-            return at if isinstance(at, str) else None
+            return self._previous(key, refs, before)
+        self._ref(refs, key, answer)
         stored = answer.get("generated_at") if isinstance(answer, dict) and answer.get("skipped") else None
         bodies = parts(table)
         if "diagnosis" not in bodies and self._holds(f"{key}:diagnosis"):
@@ -377,10 +391,15 @@ class Upload:
             # so it is skipped while unchanged.
             bodies["diagnosis"] = {"site": table["site"], "generated_at": table["generated_at"],
                                    "schema_version": table["schema_version"], "part": "diagnosis", "rows": {}}
+        complete = True
         for name, body in bodies.items() if self.parts_ok else ():
             if name in self.refused:
                 continue
-            _, answer = self.put(f"{key}:{name}", body, optional=True)
+            part_sent, answer = self.put(f"{key}:{name}", body, optional=True)
+            if part_sent:
+                self._ref(refs, f"{key}:{name}", answer)
+            elif answer != "rejected":
+                complete = False
             if answer == "rejected" and name not in BASE_PARTS:
                 self.refused.add(name)
                 log(f"[dashboard] the dashboard does not accept the {name} part yet; the other parts were uploaded")
@@ -388,7 +407,59 @@ class Upload:
                 self.parts_ok = False
                 log("[dashboard] the dashboard does not accept site parts yet; the full site tables were uploaded")
                 break
-        return stored or table["generated_at"]
+        at = stored or table["generated_at"]
+        if self.generation is None or not self.versioned:
+            return at
+        if not complete:
+            return self._previous(key, refs, before)
+        if not all(refs.values()):
+            # Some values have no versioned copy yet (sent before generations): send them all again next time
+            # and leave this site's committed set as it is.
+            forget = getattr(self.dash, "forget", None)
+            if callable(forget):
+                forget(list(refs))
+            return before if isinstance(before, str) else None
+        self.groups[key] = {"at": at, "keys": refs}
+        return at
+
+    def _ref(self, refs, key, answer):
+        ref = answer.get("ref") if isinstance(answer, dict) else None
+        if ref:
+            refs[key] = ref
+        elif self.generation is not None and not (isinstance(answer, dict) and answer.get("skipped")):
+            self.versioned = False          # an older dashboard stored it under the plain key: nothing to commit
+        else:
+            refs[key] = None                # skipped, but sent under the plain key before: no versioned copy yet
+
+    def _previous(self, key, refs, before):
+        """The version readers keep when this upload of the site is incomplete: what was committed (or, without
+        generations, stored) before it. Values this upload did send are forgotten, so they are sent again."""
+        if self.generation is not None and self.versioned:
+            forget = getattr(self.dash, "forget", None)
+            if callable(forget) and refs:
+                forget([k for k, r in refs.items() if r])
+            committed = getattr(self.dash, "committed_at", None)
+            at = committed(key) if callable(committed) else None
+            at = at if isinstance(at, str) else before
+        else:
+            at = before
+        return at if isinstance(at, str) else None
+
+    def commit(self):
+        """Commit the complete sites of this generation. -> {site key: committed?}"""
+        if self.generation is None or not self.versioned or not self.groups:
+            return {}
+        try:
+            self.dash.commit(self.generation, self.groups)
+            return {k: True for k in self.groups}
+        except Exception as e:
+            log(f"[dashboard] commit of this upload failed, the dashboard keeps the previous version: {str(e)[:160]}")
+            self.failed.append("commit")
+            forget = getattr(self.dash, "forget", None)
+            for key, g in self.groups.items():
+                if callable(forget):
+                    forget(list(g["keys"]))
+            return {k: False for k in self.groups}
 
     def _holds(self, key):
         """True when this engine sent the key to this dashboard before (dash.stored_at knows it)."""
@@ -433,8 +504,15 @@ def push(dash, db, results, generated_at, submitted, log_text, disabled=(), inte
     track = getattr(dash, "track", None)
     if callable(track):
         track(db)
-    up = Upload(dash)
+    up = Upload(dash, generation=int(time.time() * 1000))
     table_at = {site: up.site(site_key(site), table) for site, table in tables.items()}
+    for key, ok in up.commit().items():           # before the summary: it must never name an uncommitted version
+        if not ok:
+            committed = getattr(dash, "committed_at", None)
+            at = committed(key) if callable(committed) else None
+            for site in tables:
+                if site_key(site) == key:
+                    table_at[site] = at if isinstance(at, str) else None
     for s in summary["sites"]:
         s["table_at"] = table_at.get(s["site"])
     up.put("summary", summary, always=True)

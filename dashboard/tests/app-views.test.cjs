@@ -146,7 +146,11 @@ globalThis.fetch = async (url, opts = {}) => {
   const method = opts.method || "GET";
   const body = opts.body ? JSON.parse(opts.body) : undefined;
   const inm = (opts.headers || {})["If-None-Match"] || null;
-  NET.calls.push({ url, method, body, inm });
+  // The version pin (?at=<table_at>) is recorded on its own, so the URLs below read as the page and part asked for.
+  const u = new URL(String(url), "https://dash.test");
+  const at = u.searchParams.get("at");
+  u.searchParams.delete("at");
+  NET.calls.push({ url: u.pathname + u.search, method, body, inm, at });
   const path_ = String(url).split("?")[0];
   if (NET.override[`${method} ${path_}`]) return NET.override[`${method} ${path_}`](body, url);
   if (method === "POST") {
@@ -526,6 +530,8 @@ test("a site table is fetched again only when the summary says it changed", asyn
   await A.loadSite("frenchyfab.com");
   assert.equal(count(), 2, "asked again after a new upload");
   assert.equal(NET.calls.filter((c) => c.url === "/api/data/site/frenchyfab.com").pop().inm, '"t-frenchyfab.com"');
+  assert.ok(NET.calls.filter((c) => c.url === "/api/data/site/frenchyfab.com").every((c) => c.at),
+    "every site read names the version it wants (?at=table_at)");
 });
 
 test("the portfolio numbers agree on Analytics, Runs and Sites with a paused site", async () => {

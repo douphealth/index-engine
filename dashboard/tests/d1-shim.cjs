@@ -77,6 +77,15 @@ function kv(entries = {}) {
       const text = typeof body === "string" ? body : await new Response(body).text();
       entries[key] = { body: text, metadata: options.metadata || null, options };
     },
+    async get(key, type) {
+      const e = entries[key];
+      if (!e) return null;
+      return type === "json" ? JSON.parse(e.body) : e.body;
+    },
+    async delete(key) { delete entries[key]; },
+    async list({ prefix = "", limit = 1000 } = {}) {
+      return { keys: Object.keys(entries).filter((k) => k.startsWith(prefix)).sort().slice(0, limit).map((name) => ({ name })) };
+    },
     async getWithMetadata(key) {
       const e = entries[key];
       if (!e) return { value: null, metadata: null };
