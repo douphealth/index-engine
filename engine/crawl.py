@@ -51,7 +51,15 @@ CREATE TABLE IF NOT EXISTS crawl_hits(site TEXT, day TEXT, bot TEXT, path TEXT, 
 CREATE TABLE IF NOT EXISTS crawl_days(site TEXT, day TEXT, read_at TEXT, rows INT, truncated INT DEFAULT 0,
   verified INT DEFAULT 0, fake_google INT DEFAULT 0, fake_bing INT DEFAULT 0, PRIMARY KEY(site, day));
 CREATE INDEX IF NOT EXISTS crawl_hits_path ON crawl_hits(site, path);
+CREATE TABLE IF NOT EXISTS googlebot_days(site TEXT, path TEXT, day TEXT, hits INT, PRIMARY KEY(site, path, day))
+  WITHOUT ROWID;
 """
+# Verified Googlebot fetches per page and day, kept GOOGLEBOT_KEEP_DAYS (crawl_hits keeps KEEP_DAYS + 5): the model's
+# crawl features (model.signals_asof) are read as of a past day, and the daily shadow test (modeleval.daily) judges a
+# candidate on a cut that stays fixed while its test grows, so its 30-day window must outlive crawl_hits. One row per
+# (site, path, day) with Googlebot hits of any status, plus a row with path '' for every day that was read (hits: the
+# day's total), so a page with no row on a read day is known to have had no fetch.
+GOOGLEBOT_KEEP_DAYS = 120
 
 SPAN_DAYS = 7                   # days read per query (one call reads both crawlers); a full span is split in half
 Q = """query($zone: String!, $since: Time!, $until: Time!, $host: String!) { viewer { zones(filter: {zoneTag: $zone}) {
@@ -81,6 +89,19 @@ def _migrate(db):
                 db.execute(f"ALTER TABLE crawl_days ADD COLUMN {col} INT DEFAULT 0")
         db.execute("DELETE FROM crawl_hits")
         db.execute("DELETE FROM crawl_days")
+    if not db.execute("SELECT 1 FROM googlebot_days LIMIT 1").fetchone():   # added 9 Dec 2026: start from what is kept
+        _keep_googlebot(db, "SELECT site, day FROM crawl_days")
+
+
+def _keep_googlebot(db, days_sql, args=()):
+    """Copy the Googlebot rows of the days that `days_sql` selects (site, day) from crawl_hits into googlebot_days."""
+    for site, day in db.execute(days_sql, args).fetchall():
+        db.execute("DELETE FROM googlebot_days WHERE site=? AND day=?", (site, day))
+        db.execute("""INSERT INTO googlebot_days(site, path, day, hits) SELECT site, path, day, SUM(hits) FROM crawl_hits
+                      WHERE site=? AND day=? AND bot='google' GROUP BY path""", (site, day))
+        db.execute("""INSERT OR REPLACE INTO googlebot_days(site, path, day, hits) VALUES(?, '', ?, (SELECT
+                      COALESCE(SUM(hits), 0) FROM crawl_hits WHERE site=? AND day=? AND bot='google'))""",
+                   (site, day, site, day))
 
 
 def _parse_ranges(data):
@@ -282,9 +303,12 @@ def pull(db, sites, session=None, today=None, max_days=KEEP_DAYS):
             db.execute("INSERT OR REPLACE INTO crawl_days(site, day, read_at, rows, truncated, verified, fake_google, fake_bing) "
                        "VALUES(?,?,?,?,?,1,?,?)", (site, day, now_iso(), len(hits), int(truncated),
                                                    fake.get("google", 0), fake.get("bing", 0)))
+            _keep_googlebot(db, "SELECT ?, ?", (site, day))
         out[site] = len(got)
     db.execute("DELETE FROM crawl_hits WHERE day < ?", ((dt.date.today() - dt.timedelta(days=KEEP_DAYS + 5)).isoformat(),))
     db.execute("DELETE FROM crawl_days WHERE day < ?", ((dt.date.today() - dt.timedelta(days=KEEP_DAYS + 5)).isoformat(),))
+    db.execute("DELETE FROM googlebot_days WHERE day < ?",
+               ((dt.date.today() - dt.timedelta(days=GOOGLEBOT_KEEP_DAYS)).isoformat(),))
     db.commit()
     if out:
         log(f"[crawl] crawler telemetry read for {len(out)} sites ({sum(out.values())} site-days)")

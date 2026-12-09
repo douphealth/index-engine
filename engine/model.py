@@ -55,6 +55,20 @@ EXTRA = {
     "click_depth": (lambda raw: float(min(raw.get("click_depth", NEUTRAL_DEPTH), UNREACHABLE)), None,
                     "many clicks from the home page"),
 }
+# Crawl signals read as of a day (signals_asof): verified Googlebot fetches in the 30 days before it (Cloudflare,
+# engine/crawl.py googlebot_days) and other sites' links to the page (Bing GetLinkCounts, the last weekly read before it).
+# NaN where the engine has no reading: a site without Cloudflare analytics for most of the window, or never read by
+# Bing. Only tree specs use them: scikit-learn's HistGradientBoostingClassifier sends NaN down a branch of its own.
+NAN = float("nan")
+CRAWL_WINDOW = 30                    # days of Googlebot fetches before the day
+CRAWL_COVER_MIN = 21                 # days of the window that must have been read for the site to count as covered
+EXTRA["log_googlebot_30d"] = (lambda raw: NAN if raw.get("g30") is None else math.log1p(raw["g30"]),
+                              "Googlebot rarely fetches it", None)
+EXTRA["days_since_googlebot"] = (lambda raw: NAN if raw.get("g_days") is None else float(raw["g_days"]), None,
+                                 "Googlebot has not fetched it for a long time")
+EXTRA["log_inbound_links"] = (lambda raw: NAN if raw.get("inbound") is None else math.log1p(raw["inbound"]),
+                              "no links from other sites", None)
+ASOF_EXTRAS = frozenset({"log_googlebot_30d", "days_since_googlebot", "log_inbound_links"})
 MIN_CLASS = 20
 MIN_AUC = 0.60
 
@@ -79,6 +93,13 @@ SPECS = {
                 "registered_at": "2026-12-07"},
     "gbdt-calib-v1": {"kind": "gbdt", "inter": (), "extra": ("log_pagerank", "click_depth"), "calib": "temporal_platt",
                       "registered_at": "2026-12-07"},
+    # 9 Dec 2026: gbdt-v1 plus crawl demand and outside authority the engine already collects: verified Googlebot
+    # fetches over 30 days, days since the last one, and Bing's count of links from other sites, each read as of the
+    # cut in the shadow test (modeleval._Data.asof), never as of today.
+    "gbdt-crawl-v1": {"kind": "gbdt", "inter": (),
+                      "extra": ("log_pagerank", "click_depth", "log_googlebot_30d", "days_since_googlebot",
+                                "log_inbound_links"),
+                      "calib": "", "registered_at": "2026-12-09"},
 }
 # A PC that has not installed requirements.txt yet runs without the tree specs (engine/update.py holds the update for
 # the owner, but a hand-copied engine must not fail): they are simply not registered there.
@@ -88,7 +109,8 @@ if not HAVE_SKLEARN:
 
 # The direction each feature's effect must have in a tree model (1 raises the odds, -1 lowers them, 0 free).
 MONOTONE = {"site_rate": 1, "inl_indexed": 1, "inl_body": 1, "inl_all": 1, "log_words": 1, "near_dup": -1, "thin": -1,
-            "trust": -1, "log_bing_impr": 1, "bing_click": 1, "in_sitemap": 1, "log_pagerank": 1, "click_depth": -1}
+            "trust": -1, "log_bing_impr": 1, "bing_click": 1, "in_sitemap": 1, "log_pagerank": 1, "click_depth": -1,
+            "log_googlebot_30d": 1, "days_since_googlebot": -1, "log_inbound_links": 1}
 # Fixed in advance (a spec is never edited): shallow trees, many samples per leaf, a slow learning rate; deterministic.
 GBDT_PARAMS = {"max_iter": 200, "learning_rate": 0.05, "max_leaf_nodes": 15, "min_samples_leaf": 40,
                "l2_regularization": 1.0, "early_stopping": False, "random_state": 0}
@@ -156,6 +178,7 @@ def frame(db, link_sources=None):
         FROM triage t JOIN urls u ON u.url=t.url LEFT JOIN audits a ON a.url=t.url LEFT JOIN perf p ON p.url=t.url
         LEFT JOIN gsc g ON g.url=t.url {"LEFT JOIN page_graph pg ON pg.url=t.url" if graph else ""}""").fetchall()
     has_depth = {r["site"] for r in rows if r["click_depth"] is not None}     # sites whose home page was read
+    sig = signals_asof(db)
     links = _link_counts(db, link_sources)
     labelled = [r for r in rows if r["bucket"] in POS | NEG]
     known = _site_counts([r["site"] for r in labelled], [int(r["bucket"] in POS) for r in labelled])
@@ -177,10 +200,71 @@ def frame(db, link_sources=None):
                "in_sitemap": int(bool(r["in_sitemap"])), "is_post": int(r["kind"] == "post"),
                "pagerank": r["pagerank"] if r["pagerank"] is not None else 1.0,
                "click_depth": (r["click_depth"] if r["click_depth"] is not None
-                               else UNREACHABLE if r["site"] in has_depth and r["graph_at"] else NEUTRAL_DEPTH)}
+                               else UNREACHABLE if r["site"] in has_depth and r["graph_at"] else NEUTRAL_DEPTH),
+               **signals_of(sig, r["site"], r["url"])}
         out.append({"url": r["url"], "site": r["site"], "bucket": r["bucket"], "flags": flags, "value": r["value"] or 0,
                     "title": r["title"] or "", "lastmod": r["lastmod"], "last_crawl": r["last_crawl"],
                     "ignored": "IGNORED" in flags, "raw": raw})
+    return out
+
+
+def _day(cut):
+    """The day a cut stands for ('YYYY-MM-DD'): today (UTC) for None."""
+    if cut is None:
+        return dt.datetime.now(dt.timezone.utc).date().isoformat()
+    return (cut.astimezone(dt.timezone.utc).date().isoformat() if isinstance(cut, dt.datetime) else str(cut)[:10])
+
+
+def signals_asof(db, cut=None):
+    """What the engine knew of each page's crawl signals before the day of `cut` (None: today), for signals_of():
+    {"google": {site: {path: [hits, last day]}}, "covered": {site}, "day": cut day, "inbound": {site: {url: links}}}.
+    Googlebot: fetches on the CRAWL_WINDOW days before the day, from sites with >= CRAWL_COVER_MIN of those days read.
+    Inbound: the site's last Bing read before the day (inbound_links_hist; inbound_links for a read made before that
+    table existed). Nothing on or after the day is read, so an out-of-time test sees only what was known at its cut."""
+    day = _day(cut)
+    start = (dt.date.fromisoformat(day) - dt.timedelta(days=CRAWL_WINDOW)).isoformat()
+    out = {"google": defaultdict(dict), "covered": set(), "day": day, "inbound": defaultdict(dict)}
+    have = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "googlebot_days" in have:
+        read = defaultdict(int)
+        for site, path, d, hits in db.execute("SELECT site, path, day, hits FROM googlebot_days WHERE day>=? AND day<?",
+                                              (start, day)):
+            if path == "":
+                read[site] += 1
+                continue
+            p = path.rstrip("/") or "/"
+            x = out["google"][site].setdefault(p, [0, None])
+            x[0] += hits or 0
+            x[1] = max(x[1] or "", d)
+        out["covered"] = {site for site, n in read.items() if n >= CRAWL_COVER_MIN}
+    if "inbound_links_hist" in have:
+        last = dict(db.execute("SELECT site, MAX(at) FROM inbound_links_hist WHERE at<? GROUP BY site", (day,)).fetchall())
+        for site, at in last.items():
+            out["inbound"][site] = {}
+            for url, n in db.execute("SELECT url, links FROM inbound_links_hist WHERE site=? AND at=?", (site, at)):
+                if url:
+                    out["inbound"][site][url.rstrip("/")] = n or 0
+    if "inbound_links" in have:                    # a read made before inbound_links_hist existed
+        hist = set(out["inbound"])
+        for url, site, n in db.execute("SELECT url, site, links FROM inbound_links WHERE at<?", (day,)):
+            if site not in hist:
+                site_links = out["inbound"][site]
+                if "#none" not in url:
+                    site_links[url.rstrip("/")] = n or 0
+    return out
+
+
+def signals_of(sig, site, url):
+    """{"g30", "g_days", "inbound"} of one page from signals_asof(); None where the engine has no reading."""
+    out = {"g30": None, "g_days": None, "inbound": None}
+    if site in sig["covered"]:
+        p = (urlsplit(url).path or "/").rstrip("/") or "/"
+        hits, last = sig["google"].get(site, {}).get(p, (0, None))
+        out["g30"] = hits
+        out["g_days"] = ((dt.date.fromisoformat(sig["day"]) - dt.date.fromisoformat(last)).days if last
+                         else CRAWL_WINDOW + 1)
+    if site in sig["inbound"]:
+        out["inbound"] = sig["inbound"][site].get(url.rstrip("/"), 0)
     return out
 
 
@@ -233,10 +317,14 @@ def fit_gbdt(X, y, names):
     """Gradient-boosted trees (scikit-learn's HistGradientBoostingClassifier) with each named feature's MONOTONE
     direction enforced, and the column medians kept as the reference explain() compares a page with."""
     from sklearn.ensemble import HistGradientBoostingClassifier
-    X = np.asarray(X, float)
+    X = np.array(X, float)
+    # A feature with no reading on any training page (no Cloudflare analytics anywhere) becomes one constant, which
+    # the trees never split on: scikit-learn cannot bin a column that is all NaN.
+    X[:, np.isnan(X).all(axis=0)] = 0.0
     est = HistGradientBoostingClassifier(monotonic_cst=[MONOTONE.get(n, 0) for n in names], **GBDT_PARAMS)
     est.fit(X, np.asarray(y, float))
-    return {"kind": "gbdt", "est": est, "ref": np.median(X, axis=0).tolist(), "names": list(names)}
+    ref = np.nanmedian(X, axis=0)                  # NaN (no reading) is left out of the reference page
+    return {"kind": "gbdt", "est": est, "ref": ref.tolist(), "names": list(names)}
 
 
 def fit_spec(X, y, kind="logistic", names=None):

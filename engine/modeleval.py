@@ -345,7 +345,12 @@ class Spec:
     def key(self):
         return (self.inter, self.age, self.drop, self.extra, self.kind)
 
-    def X(self, rows, inl):
+    def asof(self):
+        """Does the spec use features that must be read as of the cut (model.ASOF_EXTRAS)?"""
+        return bool(model.ASOF_EXTRAS & set(self.extra))
+
+    def X(self, rows, inl, asof=None):
+        """asof: model.signals_asof() at the cut, for a spec that uses those features (else today's frame values)."""
         out = []
         for row in rows:
             r, at = row[0], row[2]
@@ -354,6 +359,8 @@ class Spec:
                 raw = dict(raw, age=max(0.0, raw["age"] - (days_since(at) or 0.0)))
             if inl is not None:
                 raw = dict(raw, inl_indexed=inl.get(r["url"].rstrip("/"), 0))
+            if asof is not None:
+                raw = dict(raw, **model.signals_of(asof, r["site"], r["url"]))
             out.append(model.vector(raw, self.inter, self.extra))
         return np.array(out, float).reshape(len(rows), len(model.NAMES) + len(self.inter) + len(self.extra))
 
@@ -371,13 +378,13 @@ def _prep(spec, X, rate):
     return model.refresh_inter(X, spec.inter)      # products of site_rate follow the rate actually used
 
 
-def fit_and_score(spec, train, test, inl=None):
+def fit_and_score(spec, train, test, inl=None, asof=None):
     """Fit on the training rows (site_rate leave-one-out) and score the test rows: a test page that is also a training
     page keeps its leave-one-out rate (as model.frame does in production); a new page gets the training counts.
     Returns (raw odds, or out-of-fold calibrated for the diagnostic "platt" | "isotonic" specs; the fitted model)."""
     ytr = np.array([y for _, y, _ in train])
     s_tr = np.array([r["site"] for r, _, _ in train])
-    Xtr = _prep(spec, spec.X(train, inl), _rates(s_tr, ytr, s_tr, ytr))
+    Xtr = _prep(spec, spec.X(train, inl, asof), _rates(s_tr, ytr, s_tr, ytr))
     m = model.fit_spec(Xtr, ytr, spec.kind, spec.names())
     own = {r["url"]: y for r, y, _ in train}
     counts = model._site_counts(s_tr, ytr)
@@ -388,7 +395,7 @@ def fit_and_score(spec, train, test, inl=None):
         if r["url"] in own:
             i, n = i - own[r["url"]], n - 1
         rate.append(model._site_rate(i, n))
-    p = model.predict(m, _prep(spec, spec.X(test, inl), np.array(rate))) if test else np.zeros(0)
+    p = model.predict(m, _prep(spec, spec.X(test, inl, asof), np.array(rate))) if test else np.zeros(0)
     if spec.calib in ("platt", "isotonic"):
         p = calibrate(spec, train, Xtr, ytr, s_tr, p)
     return p, m
@@ -463,7 +470,7 @@ class _Data:
     def __init__(self, db, lab, hist, link_sources=None):
         self.db, self.lab, self.hist, self.sources = db, lab, hist, link_sources
         self.impr = impressions(db)
-        self._pairs, self._inl, self._split, self._raw, self._cal = None, {}, {}, {}, {}
+        self._pairs, self._inl, self._split, self._raw, self._cal, self._asof = None, {}, {}, {}, {}, {}
 
     def inl(self, cut):
         if cut not in self._inl:
@@ -471,6 +478,13 @@ class _Data:
                 self._pairs = _link_pairs(self.db)
             self._inl[cut] = inl_indexed_as_of(self.db, indexed_as_of(self.hist, cut), self._pairs, self.sources)
         return self._inl[cut]
+
+    def asof(self, cut):
+        """model.signals_asof at the cut: crawl signals as they were known before its day."""
+        day = model._day(cut)
+        if day not in self._asof:
+            self._asof[day] = model.signals_asof(self.db, day)
+        return self._asof[day]
 
     def split(self, cut, end=None):
         key = (cut, end)
@@ -483,7 +497,9 @@ class _Data:
         key = (spec.key(), cut, end)
         if key not in self._raw:
             train, test = self.split(cut, end)
-            self._raw[key] = fit_and_score(spec.raw(), train, test, self.inl(cut))[0] if train and test else np.zeros(len(test))
+            asof = self.asof(cut) if spec.asof() else None
+            self._raw[key] = (fit_and_score(spec.raw(), train, test, self.inl(cut), asof)[0] if train and test
+                              else np.zeros(len(test)))
         return self._raw[key]
 
     def calibrator(self, spec, end):
@@ -872,9 +888,57 @@ def study(db, B=2000, out=print, cut=None):
     return res
 
 
+# ---------------------------------------------------------------- one-off out-of-time check (read-only)
+def backtest(db, cut, names=None, base=None, now=None, B=2000, out=print):
+    """Each registered spec in `names` (default: all but `base`) against `base` (default: the live spec) on the verdicts
+    Google gave from `cut` to now, fitted on what was known before the cut, scored by the same rule daily() uses
+    (decide on the cluster bootstrap). Writes nothing: daily() alone decides promotions. Returns {name: result}."""
+    from . import store
+    now = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
+    live = store.get_meta(db, model.LIVE_META)
+    base = base or (live.get("spec") if live.get("spec") in model.SPECS else model.DEFAULT_SPEC)
+    recs = model.frame(db, link_sources=(src := {}))
+    lab = [r for r in recs if r["bucket"] in model.POS | model.NEG]
+    data = _Data(db, lab, history(db), src)
+    end = _ts(now)
+    train, test = data.split(cut, end)
+    y = np.array([r[1] for r in test])
+    sites = np.array([r[0]["site"] for r in test])
+    cl = np.array([f"{r[0]['site']}|{r[2][:10]}" for r in test])
+    res = {"cut": str(cut)[:10], "end": end[:19], "base": base, "n_train": len(train), "n_test": len(test),
+           "indexed": int(y.sum()), "specs": {}}
+    if not len(test) or not train:
+        out(json.dumps(dict(res, error="no training or test rows for this cut"), indent=1))
+        return res
+    p_base, _ = _scored(data, Spec.of(base, model.SPECS[base]), cut, end, live=True)
+    m_base = metrics(y, p_base, sites)
+    res["base_metrics"] = {k: v for k, v in m_base.items() if k != "reliability"}
+    for name in names or [n for n in model.SPECS if n != base]:
+        spec = Spec.of(name, model.SPECS[name])
+        p, _ = _scored(data, spec, cut, end)
+        if p is None:
+            res["specs"][name] = {"error": "calibrated spec without a calibrator for this cut"}
+            continue
+        m = metrics(y, p, sites)
+        boot = cluster_bootstrap(y, p_base, p, cl, B=B)
+        ok, why = decide(m_base, m, boot)
+        res["specs"][name] = {**{k: v for k, v in m.items() if k != "reliability"},
+                              "brier_diff": round(boot["diff"], 5), "lo": round(boot["lo"], 5), "hi": round(boot["hi"], 5),
+                              "passes_rule": ok, "reason": why}
+        if spec.asof():
+            sig = data.asof(cut)
+            res["specs"][name]["crawl_covered_sites"] = sorted(sig["covered"])
+            res["specs"][name]["inbound_sites"] = sorted(sig["inbound"])
+    out(json.dumps(res, indent=1))
+    return res
+
+
 def _main(argv):
     from pathlib import Path
     from . import store
+    if len(argv) > 1 and argv[1] == "backtest":     # python -m engine.modeleval backtest out/ie.db 2026-11-25 [spec ...]
+        backtest(store.connect(Path(argv[2])), argv[3], argv[4:] or None)
+        return
     study(store.connect(Path(argv[1])), B=int(argv[2]) if len(argv) > 2 else 2000, cut=argv[3] if len(argv) > 3 else None)
 
 
