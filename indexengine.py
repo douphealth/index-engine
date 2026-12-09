@@ -1013,6 +1013,8 @@ def changes_allowed(args, settings=None, site=None):
     settings = settings or {}
     if settings.get("submit_paused") or any(getattr(args, flag, False) for flag in WRITE_BLOCKERS):
         return False
+    if update.writes_held():                    # a new engine version runs read-only until its first good run
+        return False
     return site is None or (site not in set(settings.get("sites_disabled") or [])
                             and site not in set(settings.get("writes_paused_sites") or []))
 
@@ -1183,8 +1185,11 @@ def pipeline(db, args, sites):
             google.inspect_due(db, gclient, props, max_per_site=args.inspect_max, include_taxonomy=args.include_taxonomy)
 
     submitted = {}
+    held = update.writes_held()
+    if held and not args.no_submit:
+        log(f"[submit] waiting: {held}")
     with stage("submit"):
-        if not args.no_submit:
+        if not args.no_submit and not held:
             # A site that answered "come back later" during the audit is down right now: nothing of it is submitted, and
             # its sitemaps are not re-announced, until a run finds it answering again.
             up = [s for s in sites if s not in away]
@@ -1557,7 +1562,7 @@ def quick(args, dash, state, settings):
                 gclient, bclient, props, bsites = engines(args, db, list(changes))
                 if props:
                     google.inspect_due(db, gclient, props, only_urls=urls)
-                if not (settings.get("submit_paused") or args.no_submit or args.dry_run):
+                if not (settings.get("submit_paused") or args.no_submit or args.dry_run or update.writes_held()):
                     submitted = submit.run(db, list(changes), bing_client=bclient, bing_sites=bsites)
                     signal_fresh(db, changes, gclient, props, bclient, bsites)
             results, intel = brain.analyze(db, config.SITES)
@@ -1789,7 +1794,7 @@ def onboard_cmd(args):
 def build_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["run", "tick", "publish", "status", "seed", "selftest", "doctor", "update", "onboard",
-                                        "interventions"])
+                                        "interventions", "canary"])
     ap.add_argument("--site", action="append", help="limit to a site (repeatable)")
     ap.add_argument("--dry-run", action="store_true", help="decide everything, submit and change nothing")
     ap.add_argument("--no-submit", action="store_true", help="skip the submission stage")
@@ -1811,6 +1816,7 @@ def build_parser():
     ap.add_argument("--inspect-max", type=int, help="max URL inspections per property this run (0 = none)")
     ap.add_argument("--submit-max", type=int, help="max URLs to submit per site per channel this run")
     ap.add_argument("--bing-check", type=int, default=200, help="GetUrlInfo checks per site this run")
+    ap.add_argument("--db", help="canary: the database COPY to check (never the live one)")
     ap.add_argument("--from", dest="seed_from", default=str(config.PORTFOLIO / "portfolio-audit-2026-09-17" / "data"),
                     help="seed: folder with an export_gsc_bing.py export")
     return ap
@@ -1849,6 +1855,11 @@ def main():
                 interventions.load(db)
                 ledger.sync(db)
             interventions.print_report(db)
+        elif args.command == "canary":                # read-only check of this code against a database copy
+            from engine import canary
+            if not args.db or Path(args.db).resolve() == Path(config.DB_PATH).resolve():
+                sys.exit("canary needs --db pointing at a copy of the database, never the live one")
+            sys.exit(canary.main(args.db))
         elif args.command == "status":
             print_status(store.connect(), args.site or config.SITES)
         elif args.command == "seed":
