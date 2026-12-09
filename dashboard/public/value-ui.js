@@ -15,9 +15,10 @@
     close_to_top: "Close to the top", long_tail: "Many small searches, one topic", low_ctr: "Ranks well, rarely clicked",
     index_request: "Ask Google to index it", index_links: "Link to it from related pages",
     index_fix_trust: "Make it more trustworthy", index_differentiate: "Make it different from a similar page",
-    index_expand: "Expand the page",
+    index_expand: "Expand the page", recover_equity: "Bring back a page that earned clicks before",
   };
-  const IF = { close_to_top: "if it reaches the top 3", long_tail: "if it reaches the top 3", low_ctr: "if it is clicked at the usual rate" };
+  const IF = { close_to_top: "if it reaches the top 3", long_tail: "if it reaches the top 3", low_ctr: "if it is clicked at the usual rate",
+    recover_equity: "if it earns what it did over the last 16 months" };
   const ENGINE = { bing: "Bing", google: "Google" };
   const GA4_STATE = {
     ok: "Connected", no_property: "No property found", ambiguous: "More than one property", no_access: "No access",

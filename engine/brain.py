@@ -118,7 +118,8 @@ def analyze(db, sites):
         vals = value.site_values(db, list(results))
         for _s, _r in results.items():
             value.annotate(db, _s, _r.get("opportunities"), vals.get(_s), _r["buckets"])
-        extra["ranked"] = value.rank(results, actions, vals, skip_urls=pruned)
+        lost = value.equity_items(db, list(results), vals)     # 16-month Google equity out of search now
+        extra["ranked"] = value.rank(results, actions, vals, skip_urls=pruned, equity=lost)
         extra["revenue"] = value.revenue_summary(db, vals)
     except Exception as e:
         log(f"[value] the ranked work could not be built: {str(e)[:160]}")

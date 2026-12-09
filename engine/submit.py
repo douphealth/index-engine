@@ -32,8 +32,9 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32
 _INDEXABLE = """
         SELECT u.url, u.kind, u.lastmod, COALESCE(p.gsc_clicks,0) AS gsc_clicks, COALESCE(p.gsc_impr,0) AS gsc_impr,
                COALESCE(p.bing_clicks,0) AS bing_clicks, COALESCE(p.bing_impr,0) AS bing_impr, a.words,
-               b.last_crawled AS bing_crawled, a.checked_at, a.lastmod_at_check
+               b.last_crawled AS bing_crawled, a.checked_at, a.lastmod_at_check, COALESCE(e.clicks,0) AS eq_clicks, COALESCE(e.impr,0) AS eq_impr, e.start AS eq_start, e.end AS eq_end
         FROM urls u JOIN audits a ON a.url=u.url LEFT JOIN perf p ON p.url=u.url LEFT JOIN bing_info b ON b.url=u.url
+        LEFT JOIN page_equity e ON e.url=u.url
         LEFT JOIN owner_state o ON o.url=u.url
         WHERE u.site=? AND (u.in_sitemap=1 OR u.in_wp=1) AND a.status=200 AND a.hops=0 AND a.noindex=0
               AND COALESCE(o.ignored, 0)=0
