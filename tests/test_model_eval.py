@@ -417,10 +417,10 @@ class DailyTests(unittest.TestCase):
         seen = []
         real = me.fit_and_score
 
-        def spy(spec, train, test, inl=None):
+        def spy(spec, train, test, inl=None, asof=None):
             if test and min(r[2] for r in test)[:10] == "2026-11-15":         # the candidates' stretch from 15 Nov
                 seen.append((spec.inter, tuple(r[0]["url"] for r in test)))
-            return real(spec, train, test, inl)
+            return real(spec, train, test, inl, asof)
         with patch.object(me, "fit_and_score", side_effect=spy):
             ev = me.daily(db, lab, "base-v1", SPECS, now=at(29), B=200)
         by_inter = dict(seen)

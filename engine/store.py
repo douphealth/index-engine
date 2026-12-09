@@ -126,6 +126,10 @@ CREATE TABLE IF NOT EXISTS experiment(kind TEXT, site TEXT, url TEXT, arm TEXT, 
 -- just noindexed, by the prune plan.
 CREATE TABLE IF NOT EXISTS inbound_links(url TEXT PRIMARY KEY, site TEXT, links INT, at TEXT);
 CREATE INDEX IF NOT EXISTS inbound_links_site ON inbound_links(site);
+-- Every weekly read of it kept (inbound_links holds only the latest), so the model can read the counts as they were
+-- on a past day (model.signals_asof). A read with no linked page keeps one row with url '' and links 0.
+CREATE TABLE IF NOT EXISTS inbound_links_hist(site TEXT, at TEXT, url TEXT, links INT, PRIMARY KEY(site, at, url))
+  WITHOUT ROWID;
 
 -- Whether each search and AI crawler may read the site (robots.txt) and what a request in its name gets (the edge).
 CREATE TABLE IF NOT EXISTS ai_access(site TEXT, bot TEXT, role TEXT, robots_ok INT, http INT, state TEXT, checked_at TEXT,

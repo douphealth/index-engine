@@ -34,7 +34,7 @@ class FakeWP:
     def raw(self, pid, typ):
         return self.posts[pid], "2026-10-28T00:00:00"
 
-    def update(self, pid, typ, text):
+    def update(self, pid, typ, text, **kw):
         self.writes.append(pid)
         altered = self.mangle == 2 or (self.mangle == 1 and len(self.writes) == 1)
         self.posts[pid] = text.replace("Avoid", "AVOID") if altered else text

@@ -33,7 +33,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from . import config, memo, store
+from . import config, memo, store, wp
 from .triage import BLOCKERS, STOP as _STOP, clean_title
 from .util import SECRETS, bare_host, days_since, fetched, get, log, norm, now_iso
 
@@ -992,10 +992,14 @@ def _apply_one(db, lk, wpc, auto=False):
         _backups().mkdir(parents=True, exist_ok=True)
         bk = _backups() / f"{lk['id']}-{dt.datetime.now():%Y%m%d-%H%M%S}.json"
         bk.write_text(json.dumps({"link": lk, "post": loc, "raw_before": raw}, ensure_ascii=False), encoding="utf-8")
-        wpc.update(loc[0], loc[1], new)
+        try:
+            wpc.update(loc[0], loc[1], new, expect=raw, keep_modified=True)
+        except wp.WriteConflict:
+            return False, "the post changed while the link was being added (another editor or engine); nothing was saved"
         after, _ = wpc.raw(*loc)
         if f'<a href="{lk["target"]}">{raw[s:e]}</a>' not in after:
             return False, "saved, but the link is not in the stored content (check the post)"
+        _store_saved(db, lk["source"], after)
         fresh = False
         for _ in range(2):                       # the server's own copy (cache bypassed)
             try:
@@ -1024,6 +1028,16 @@ def _apply_one(db, lk, wpc, auto=False):
         return False, f"{type(e).__name__}: {str(e)[:160]}"
 
 
+def _store_saved(db, url, raw):
+    """Keep the stored copy of a post (link_corpus) in step with a save this engine made. The corpus is refreshed by
+    modified date, and a save that keeps the date (keep_modified) would otherwise stay invisible to it until the next
+    full check: proposals would be made from the text as it was before the link."""
+    try:
+        db.execute("UPDATE link_corpus SET raw=? WHERE url=?", (zlib.compress(raw.encode("utf-8")), norm(url)))
+    except Exception as e:                       # a stale corpus copy is re-read by the weekly full check
+        log(f"[links] could not update the stored copy of {url}: {type(e).__name__}")
+
+
 def _undo(db, lk, wpc, report):
     """Remove the link. 'failed' only when this PC has nothing to undo; when the link is recorded but could not be taken
     out, 'undo_failed': it is still live, and link_ops keeps it as 'applied'."""
@@ -1043,7 +1057,9 @@ def _undo(db, lk, wpc, report):
         if added not in raw:
             report(lk["id"], "undone", "the link was already gone", None)
         else:
-            wpc.update(op["post_id"], op["post_type"], raw.replace(added, op["anchor"], 1))
+            new = raw.replace(added, op["anchor"], 1)
+            wpc.update(op["post_id"], op["post_type"], new, expect=raw, keep_modified=True)
+            _store_saved(db, op["source"], new)
             purged = purge(db, lk["site"], [op["source"]])
             report(lk["id"], "undone", f"link removed (cache purge: {purged})", None)
         db.execute("UPDATE link_ops SET status='undone' WHERE id=?", (lk["id"],))

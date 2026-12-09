@@ -152,7 +152,7 @@ class WP:
     def raw(self, post_id, post_type):
         return self.content, None
 
-    def update(self, post_id, post_type, new):
+    def update(self, post_id, post_type, new, **kw):
         self.content = new
 
 

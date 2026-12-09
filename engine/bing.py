@@ -271,6 +271,8 @@ def pull_inbound_links(db, client, bsites, force=False):
         db.execute("DELETE FROM inbound_links WHERE site=?", (site,))
         rows = [(u, site, n, now) for u, n in got.items()] or [(config.site_base(site) + "/#none", site, 0, now)]
         db.executemany("INSERT OR REPLACE INTO inbound_links(url, site, links, at) VALUES(?,?,?,?)", rows)
+        db.executemany("INSERT OR REPLACE INTO inbound_links_hist(site, at, url, links) VALUES(?,?,?,?)",
+                       [(site, now, u, n) for u, n in got.items()] or [(site, now, "", 0)])
         db.commit()
         log(f"[bing] {site}: inbound links read for {len(got)} pages")
 

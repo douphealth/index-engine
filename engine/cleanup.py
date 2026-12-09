@@ -34,7 +34,7 @@ import re
 import time
 from collections import Counter, defaultdict
 
-from . import alerts, config, holdout, memo, store
+from . import alerts, config, holdout, memo, store, wp
 from .links import _log_change, _site_guard_check, locate, purge
 from .recovery import GENERIC, LEFTOVERS, _shape, numbered_templates
 from .util import get, log, now_iso
@@ -495,7 +495,10 @@ def _apply_one(db, it, wpc, auto=False):
         bk = _backups() / f"{it['id']}-{dt.datetime.now():%Y%m%d-%H%M%S}.json"
         bk.write_text(json.dumps({"item": {k: it.get(k) for k in ("id", "site", "url")}, "post": loc, "raw_before": raw},
                                  ensure_ascii=False), encoding="utf-8")
-        wpc.update(loc[0], loc[1], new)
+        try:
+            wpc.update(loc[0], loc[1], new, expect=raw)    # a cut section is a content change: the date moves
+        except wp.WriteConflict:
+            return False, "the post changed while the cleanup was being prepared (another editor or engine); nothing was saved"
         after, _ = wpc.raw(*loc)
         left = Counter(_norm_heading(x["heading"]) for x in sections(after))
         had = Counter(_norm_heading(x["heading"]) for x in sections(raw))
@@ -567,7 +570,7 @@ def _undo(db, it, wpc, report):
                    + op["backup"], None)
             return
         if not restored:
-            wpc.update(op["post_id"], op["post_type"], before)
+            wpc.update(op["post_id"], op["post_type"], before, expect=raw)
         purged = purge(db, it["site"], [op["url"]])
         db.execute("UPDATE cleanup_ops SET status='undone' WHERE id=?", (it["id"],))
         report(it["id"], "undone", f"original content {'was already back' if restored else 'restored'} (cache purge: {purged})",
