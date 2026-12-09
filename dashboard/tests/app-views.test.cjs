@@ -306,7 +306,8 @@ test("every alert kind in the data and the new ones has one next step", () => {
     "engine_rolled_back", "engine_update_blocked", "engine_update_rejected",
     // new with this release
     "inspection_errors", "fresh_site_unreachable", "engine_run_killed", "engine_task_reverted", "access_wordpress", "access_google", "access_bing",
-    "upload_incomplete", "database_damaged", "autonomous_blocked_no_login", "pages_dropped", "pages_redirected", "engine_offline"];
+    "upload_incomplete", "database_damaged", "autonomous_blocked_no_login", "pages_dropped", "pages_redirected", "engine_offline",
+    "equity_at_risk", "content_churn", "rankings_collapsed"];
   for (const k of kinds) {
     const a = A.ALERT_ACTION[k];
     assert.ok(a && a.label && typeof a.href === "function", `${k} has an action`);

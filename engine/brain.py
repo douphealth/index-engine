@@ -76,7 +76,8 @@ def analyze(db, sites):
         log(f'[diagnose] failed: {str(e)[:160]}')
     pruned, demoted = prune_targets(db, results), demoted_sites(results)
     try:
-        from . import ledger
+        from . import interventions, ledger
+        interventions.load(db)                     # changes made outside the engine, measured as kind 'external'
         ledger.sync(db)
         _led = ledger.summary(db)
         learned = measured.summary(db)

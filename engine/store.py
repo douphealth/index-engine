@@ -169,6 +169,28 @@ CREATE INDEX IF NOT EXISTS ledger_due ON action_ledger(next_due);
 CREATE TABLE IF NOT EXISTS page_graph(url TEXT PRIMARY KEY, site TEXT, depth INT, pagerank REAL, out_links INT,
   in_links INT, at TEXT);
 CREATE INDEX IF NOT EXISTS page_graph_site ON page_graph(site);
+
+-- Growth engine (Dec 2026). Search equity: every page's Google clicks, impressions and position over the ~16 months
+-- Search Console keeps (engine/equity.py), replaced per site weekly, and the live answer for equity pages the audit does
+-- not read (unlisted, deleted). Which layer serves a noindex, from Yoast's own head output (noindex_src).
+CREATE TABLE IF NOT EXISTS page_equity(url TEXT PRIMARY KEY, site TEXT, clicks INT, impr INT, pos REAL, start TEXT,
+  end TEXT, at TEXT);
+CREATE INDEX IF NOT EXISTS page_equity_site ON page_equity(site);
+CREATE TABLE IF NOT EXISTS equity_probe(url TEXT PRIMARY KEY, site TEXT, status INT, location TEXT, noindex INT,
+  at TEXT);
+CREATE TABLE IF NOT EXISTS noindex_src(url TEXT PRIMARY KEY, site TEXT, yoast TEXT, verdict TEXT, at TEXT);
+-- Content churn (engine/churn.py): each distinct WordPress save the public REST listing showed (modified_gmt), so
+-- bulk rewrites by other writers (agents, plugins, schedules) are seen within a run.
+CREATE TABLE IF NOT EXISTS post_saves(url TEXT, site TEXT, modified TEXT, published TEXT, seen_at TEXT,
+  PRIMARY KEY(url, modified));
+CREATE INDEX IF NOT EXISTS post_saves_site ON post_saves(site, modified);
+-- Interventions made outside the engine (engine/interventions.py): one row per record file, measured by the ledger.
+CREATE TABLE IF NOT EXISTS interventions(id TEXT PRIMARY KEY, site TEXT, file TEXT, sha TEXT, data TEXT,
+  imported_at TEXT, error TEXT);
+-- Third-party ranking history (engine/dataforseo.py, opt-in): Google organic keywords per month, as DataforSEO
+-- estimates them.
+CREATE TABLE IF NOT EXISTS rank_history(site TEXT, month TEXT, keywords INT, top3 INT, top10 INT, etv REAL, at TEXT,
+  PRIMARY KEY(site, month));
 """
 
 # Columns added after the first release; ALTER fails harmlessly when the column exists.

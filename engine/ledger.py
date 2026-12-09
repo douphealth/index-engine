@@ -57,7 +57,7 @@ TRAFFIC_LAG = 3                 # Google's Search Analytics trails by 2-3 days
 CRAWL_KEEP = 35                 # crawl_hits are kept this many days (engine/crawl.py): an older refetch cannot be read
 MAX_AGE = 400                   # Search Analytics keeps about 16 months
 NOT_INDEXED = ("crawled", "discovered", "unknown")
-INDEX_KINDS = ("link", "cleanup", "request")
+INDEX_KINDS = ("link", "cleanup", "request", "external")   # external: engine/interventions.py
 TRAFFIC = {"google_impr": "impr_lift", "google_clicks": "clicks_lift", "google_pos": "pos_change"}
 # Ratio metrics are averaged as log changes (the outcome cell's log key; older cells only have the lift), and published
 # as the typical page's change, expm1 of the mean log and of its interval's ends.
@@ -132,6 +132,11 @@ def _ops(db):
         out.append({"kind": "request", "ref": None, "site": r["site"], "url": r["url"], "at": r["requested_at"],
                     "actor": "owner", "backup": None, "undone": False,
                     "id": "request:" + hashlib.sha1(f"{r['url']}|{r['requested_at']}".encode()).hexdigest()[:16]})
+    try:                                        # changes made outside the engine, recorded by hand (kind 'external')
+        from . import interventions
+        out += interventions.ops(db)
+    except Exception as e:
+        log(f"[ledger] recorded interventions could not be read: {type(e).__name__}: {str(e)[:120]}")
     for o in out:
         o.setdefault("id", f"{o['kind']}:{o['ref']}")
         o["t"] = parse_ts(o["at"])
@@ -279,6 +284,12 @@ class _History:
 
 # ---------------------------------------------------------------- sync
 
+def _undone_at(o, stamp):
+    """When a change was taken back: the time its record states (a recorded intervention's rolled_back_at), else now."""
+    t = parse_ts(o.get("undone_at")) if o.get("undone_at") else None
+    return _iso(t) if t else stamp
+
+
 def sync(db, now=None):
     """Copy new changes into the ledger, mirror undo and withdrawn requests. -> {new, undone, withdrawn}."""
     now = _now(now)
@@ -297,7 +308,7 @@ def sync(db, now=None):
             if o["undone"] and have[o["id"]] == "live":
                 undone += db.execute("UPDATE action_ledger SET status='undone', undone_at=?, "
                                      "next_due=CASE WHEN lead_id=id THEN ? END WHERE id=? AND undone_at IS NULL",
-                                     (stamp, stamp, o["id"])).rowcount
+                                     (_undone_at(o, stamp), stamp, o["id"])).rowcount
             continue
         t = o["t"]
         lead = next((i for t0, i in sorted(leads[(o["kind"], o["url"])])
@@ -318,7 +329,7 @@ def sync(db, now=None):
                    "undone_at, lead_id, arm, baseline, baseline_src, outcomes, next_due) "
                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                    (o["id"], o["kind"], o["site"], o["url"], o["ref"], _iso(t), o["actor"], o["backup"], status,
-                    stamp if o["undone"] else None, lead_id, base.get("arm"), json.dumps(base), src, "{}", due))
+                    _undone_at(o, stamp) if o["undone"] else None, lead_id, base.get("arm"), json.dumps(base), src, "{}", due))
         have[o["id"]] = status
         new += 1
         undone += 1 if o["undone"] else 0
@@ -428,6 +439,25 @@ def _traffic_cell(data, gclient, prop, row, t, h, cache):
             "site_swing": bool(swing and statistics.median(swing) > math.log(2))}
 
 
+def _note_others(db, row, t, out, cache):
+    """Mark each measured cell with whether someone other than this engine saved the page between the change and the
+    horizon (engine/churn.py): such a result measures two changes at once. The effect itself is left as measured."""
+    site = row["site"]
+    if site not in cache:
+        try:
+            from . import churn
+            cache[site] = churn.by_url(db, site)
+        except Exception:                       # an older database without post_saves
+            cache[site] = {}
+    times = cache[site].get(row["url"], ())
+    for h, cells in out.items():
+        for c in cells.values():
+            if isinstance(c, dict) and "skip" not in c and "others_saved" not in c:
+                hi = t + dt.timedelta(days=int(h))
+                if any(t < x <= hi for x in times):     # set only when true: a cell without it saw no other save
+                    c["others_saved"] = True
+
+
 def measure(db, gclient=None, props=None, cache=None, now=None, max_rows=60):
     """Measure the due outcomes of live lead rows. Returns the number of outcomes measured (skips not counted).
     Local reads (index verdicts, Googlebot visits) for every due row; Google traffic (Search Analytics, shared cache
@@ -441,6 +471,7 @@ def measure(db, gclient=None, props=None, cache=None, now=None, max_rows=60):
         return 0
     data = _Data(db)
     done = api_rows = 0
+    others = {}
     for r in rows:
         t = parse_ts(r["executed_at"])
         base = json.loads(r["baseline"] or "{}")
@@ -487,6 +518,7 @@ def measure(db, gclient=None, props=None, cache=None, now=None, max_rows=60):
                 stamp = now
                 done += 0 if "skip" in res else 1
         if stamp:
+            _note_others(db, r, t, out, others)
             db.execute("UPDATE action_ledger SET outcomes=?, next_due=?, measured_at=? WHERE id=?",
                        (json.dumps(out), _next_due(r["kind"], t, base, out), _iso(stamp), r["id"]))
     db.commit()

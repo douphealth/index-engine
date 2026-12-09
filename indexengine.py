@@ -1099,6 +1099,27 @@ def trickle_active(db):
     return db.execute("SELECT COUNT(*) FROM bing_info WHERE checked_at >= ?", (since.isoformat(),)).fetchone()[0]
 
 
+def growth_checks(db, args, sites):
+    """Search equity at risk (16 months), content churn by other writers and third-party ranking collapse: alerts on
+    Today and out/equity_at_risk.csv. Read-only towards the sites; each check fails alone."""
+    from engine import churn, dataforseo, equity
+    if not args.no_creds:
+        try:
+            found = equity.run(db, sites)
+            equity.raise_alerts(db, found)
+            path = equity.write_csv(found)
+            n = sum(len(v) for v in found.values())
+            if found:
+                log(f"[equity] {n} pages with 16-month search history are out of search now ({path})")
+        except Exception as e:
+            log(f"[equity] check failed: {type(e).__name__}: {str(e)[:160]}")
+    for what, fn in (("churn", churn.raise_alerts), ("dataforseo", dataforseo.raise_alerts)):
+        try:
+            fn(db, sites)
+        except Exception as e:
+            log(f"[{what}] alerts failed: {type(e).__name__}: {str(e)[:160]}")
+
+
 def pipeline(db, args, sites):
     """The full engine. Returns (results, {site: {channel: n}}, intel, proposals or None)."""
     if not args.skip_discover:
@@ -1122,6 +1143,12 @@ def pipeline(db, args, sites):
                 ledger.measure(db, gclient, props, cache=_mcache)
             except Exception as e:
                 log(f"[ledger] measuring earlier changes failed: {type(e).__name__}: {str(e)[:160]}")
+        if props:
+            try:                                                   # weekly: 16 months of page history (search equity)
+                from engine import equity
+                equity.pull(db, gclient, props)
+            except Exception as e:
+                log(f"[equity] the 16-month page history could not be read: {type(e).__name__}: {str(e)[:160]}")
         if bsites:
             bing.pull_performance(db, bclient, bsites)
             bing.pull_inbound_links(db, bclient, bsites)           # weekly: pages other sites link to (prune plan safety)
@@ -1134,6 +1161,11 @@ def pipeline(db, args, sites):
             except Exception as e:
                 log(f"[aeo] llms.txt check failed: {type(e).__name__}: {str(e)[:160]}")
             crawl.pull(db, sites)                                  # which pages Googlebot/Bingbot fetched (Cloudflare analytics)
+            try:                                                   # opt-in, budget-capped: third-party ranking history
+                from engine import dataforseo
+                dataforseo.pull(db, sites)
+            except Exception as e:
+                log(f"[dataforseo] ranking history failed: {type(e).__name__}: {str(e)[:160]}")
             try:                                                   # v3: the owner's revenue files and GA4 (read-only)
                 from engine import revenue, ga4
                 try:
@@ -1183,6 +1215,7 @@ def pipeline(db, args, sites):
             revival.raise_alerts(db, results, set(sites))
         crawl.raise_alerts(db, sites)
         intel["crawl_after"] = crawl.after_changes(db)
+        growth_checks(db, args, sites)
     m = intel["model"]
     log(f"[model] trained on {m.get('n')} Google verdicts ({m.get('indexed')} indexed), held-out AUC {m.get('auc')}, "
         f"quality {m.get('quality')}, forecast {m.get('forecast_quality') or 'not checked yet'}, "
@@ -1755,7 +1788,8 @@ def onboard_cmd(args):
 
 def build_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=["run", "tick", "publish", "status", "seed", "selftest", "doctor", "update", "onboard"])
+    ap.add_argument("command", choices=["run", "tick", "publish", "status", "seed", "selftest", "doctor", "update", "onboard",
+                                        "interventions"])
     ap.add_argument("--site", action="append", help="limit to a site (repeatable)")
     ap.add_argument("--dry-run", action="store_true", help="decide everything, submit and change nothing")
     ap.add_argument("--no-submit", action="store_true", help="skip the submission stage")
@@ -1808,6 +1842,13 @@ def main():
             db.commit()
         elif args.command == "onboard":
             onboard_cmd(args)
+        elif args.command == "interventions":         # read the records, sync the ledger, print what was measured
+            from engine import interventions, ledger
+            db = store.connect()
+            with RunLock():                           # the ledger is written: not while a run or tick holds it
+                interventions.load(db)
+                ledger.sync(db)
+            interventions.print_report(db)
         elif args.command == "status":
             print_status(store.connect(), args.site or config.SITES)
         elif args.command == "seed":

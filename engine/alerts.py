@@ -443,6 +443,21 @@ def _upload_check(db, r, cache):
     return "A later upload reached the dashboard in full." if _after(ok_at, r["at"]) else None
 
 
+def _equity_check(db, r, cache):
+    from . import equity
+    return _every_page(db, r, equity.page_back)
+
+
+def _churn_check(db, r, cache):
+    from . import churn
+    return churn.cleared(db, r["site"])
+
+
+def _rankings_check(db, r, cache):
+    from . import dataforseo
+    return dataforseo.cleared(db, r["site"])
+
+
 # When each kind is over. A kind not listed here (engine_task_reverted, good news, unknown kinds) never closes by itself.
 RESOLVE = {
     "became_blocked": _blocked_check, "pages_blocked": _blocked_check, "pages_redirected": _blocked_check,
@@ -454,6 +469,7 @@ RESOLVE = {
     "access_wordpress": _wp_login_check, "autonomous_blocked_no_login": _wp_login_check,
     "access_google": _auth_check("google_auth", "Google"), "access_bing": _auth_check("bing_auth", "Bing"),
     "fresh_site_unreachable": _fresh_check, "upload_incomplete": _upload_check,
+    "equity_at_risk": _equity_check, "content_churn": _churn_check, "rankings_collapsed": _rankings_check,
 }
 
 
