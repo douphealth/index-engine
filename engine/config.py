@@ -188,6 +188,10 @@ INTERVENTIONS_DIR = Path(os.environ.get("INDEX_ENGINE_INTERVENTIONS_DIR", PORTFO
 DATAFORSEO_FILE = Path(os.environ.get("INDEX_ENGINE_DATAFORSEO_FILE", PORTFOLIO / "Index-Engine-DataforSEO.txt"))
 DATAFORSEO_MONTHLY_USD = float(os.environ.get("INDEX_ENGINE_DATAFORSEO_MONTHLY_USD", "1.0"))
 DATAFORSEO_REFRESH_DAYS = 28
+# Reserved before a call whose cost is not known yet (a fresh install, or above the largest cost seen recently). Set
+# above the ~$0.01 that one historical_rank_overview answer has stated, so a first call never passes the cap.
+DATAFORSEO_EST_COST_USD = float(os.environ.get("INDEX_ENGINE_DATAFORSEO_EST_COST_USD", "0.02"))
+DATAFORSEO_STALE_RESERVATION_MIN = 60   # a reservation still open after this was left by a crashed run
 DATAFORSEO_LOCATION = 2840      # United States
 DATAFORSEO_LANGUAGE = "en"
 

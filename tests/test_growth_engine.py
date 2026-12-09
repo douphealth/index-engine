@@ -316,7 +316,7 @@ class DataforseoTests(unittest.TestCase):
         sess.post.return_value = Resp(200, body=ANSWER)
         with mock.patch.object(dataforseo, "credentials", return_value=("login-x", "secret-pw")), \
                 mock.patch.object(dataforseo, "_month", return_value="2026-12"), \
-                mock.patch.object(config, "DATAFORSEO_MONTHLY_USD", 0.015):
+                mock.patch.object(config, "DATAFORSEO_MONTHLY_USD", 0.025):    # one reservation (0.02) fits, two do not
             self.assertEqual(dataforseo.pull(db, [S, "two.example", "three.example"], session=sess), 1)
             self.assertEqual(sess.post.call_count, 1)                 # the second site would pass the cap: first stops
             self.assertAlmostEqual(dataforseo.spent(db), 0.0102)

@@ -201,6 +201,12 @@ CREATE TABLE IF NOT EXISTS interventions(id TEXT PRIMARY KEY, site TEXT, file TE
 -- estimates them.
 CREATE TABLE IF NOT EXISTS rank_history(site TEXT, month TEXT, keywords INT, top3 INT, top10 INT, etv REAL, at TEXT,
   PRIMARY KEY(site, month));
+-- DataforSEO spend ledger: a row is reserved at the estimated cost before each paid call (under a write lock, so two
+-- processes cannot both take the last of the budget), then settled at the cost the answer states, released when the
+-- request was refused, or kept as 'unknown' at the reservation when the outcome is not known (timeout, crash).
+CREATE TABLE IF NOT EXISTS dataforseo_spend(id INTEGER PRIMARY KEY AUTOINCREMENT, month TEXT, site TEXT,
+  reserved REAL, actual REAL, status TEXT, at TEXT, settled_at TEXT, note TEXT);
+CREATE INDEX IF NOT EXISTS dataforseo_spend_month ON dataforseo_spend(month, status);
 """
 
 # Columns added after the first release; ALTER fails harmlessly when the column exists.
