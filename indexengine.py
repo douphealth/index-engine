@@ -1051,12 +1051,14 @@ def _apply(module, db, items, settings, args, report_):
     clients = wp_clients(sorted({it["site"] for it in ok + undo}), db)
     touched = set()
     kind = getattr(module, "__name__", "engine").rsplit(".", 1)[-1]
+    since = util.now_iso()
     if ok:
         with coordination.Leases(ok, kind) as leased:
             touched |= module.apply(db, leased.items, settings, clients, report_) or set()
     if undo:
         with coordination.Leases(undo, kind) as leased:
             touched |= module.apply(db, leased.items, settings, clients, report_, undo_only=True) or set()
+    coordination.record_changes(db, kind, since)   # durable records the other engines can see
     return touched
 
 

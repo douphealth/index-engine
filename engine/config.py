@@ -185,8 +185,12 @@ CHURN_OWN_SAVE_MINUTES = 15     # a save this close after one of the engine's ow
 INTERVENTIONS_DIR = Path(os.environ.get("INDEX_ENGINE_INTERVENTIONS_DIR", PORTFOLIO / "Index-Engine-Interventions"))
 # Per-URL writer coordination (engine/coordination.py, contracts/): a lease is held this long at most, and a page another
 # writer changed (recorded intervention, or a save discovery saw) is left alone this long.
-COORD_LEASE_MINUTES = 30
+COORD_LEASE_MINUTES = 10      # renewed every third while a batch runs (engine/coordination.py Leases)
 COORD_COOLDOWN_HOURS = 72
+COORD_MAX_HOLD_MINUTES = 30    # contracts/lease.v1: never held longer; renewal stops then, so a hung write lets go
+# 'enforce': no site write unless the shared folder works (engine/coordination.py operational()). 'off' only for tests
+# and read-only tools (INDEX_ENGINE_COORDINATION=off).
+COORD_MODE = "enforce"
 # DataforSEO ranking history (engine/dataforseo.py): opt-in. Off unless the credential file (login on the first line,
 # password on the second) or DATAFORSEO_LOGIN and DATAFORSEO_PASSWORD exist. Paid per call: capped per calendar month.
 DATAFORSEO_FILE = Path(os.environ.get("INDEX_ENGINE_DATAFORSEO_FILE", PORTFOLIO / "Index-Engine-DataforSEO.txt"))

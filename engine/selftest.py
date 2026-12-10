@@ -331,6 +331,9 @@ def main():
     config.OUT, config.DB_PATH, config.LOG_DIR = tmp, tmp / "t.db", tmp / "logs"
     config.INDEXNOW_KEYS_FILE = tmp / "none.json"
     config.CF_TOKEN_FILE = tmp / "no-token.txt"
+    config.INTERVENTIONS_DIR = tmp / "interventions"    # real leases, enforced, in a private folder (never the shared one)
+    config.INTERVENTIONS_DIR.mkdir()
+    os.environ["INDEX_ENGINE_COORDINATION"] = "enforce"
     config.HOLDOUT_PCT = 0                       # the control group is tested in tests/; here every page is offered
     from . import crawl
     crawl.TOKEN_FILES = [tmp / "no-analytics-token.txt"]   # never reads the real Cloudflare analytics

@@ -174,6 +174,39 @@ class CleanupApplyTest(unittest.TestCase):
         self.assertIn("changed while the cleanup was being prepared", msg)
         self.assertEqual((w.saves, w.post), ([], theirs))
 
+    def test_a_failed_store_is_not_restored_over_someone_elses_later_save(self):
+        """Recovery P0: the restore after a save WordPress did not keep is optimistic too."""
+        db = new_db()
+        raw = ("<p>Intro.</p><h2>Visual Examples From the WordPress Media Library</h2><p>x</p>"
+               "<h2>Real section</h2><p>Body.</p>")
+        theirs = raw + "<p>Their edit.</p>"
+
+        item = {"id": "d" * 16, "site": S, "url": SRC, "status": "approved",
+                "sections": '[{"heading": "Visual Examples From the WordPress Media Library", "kind": "leftover"}]'}
+        w2 = FakeWP(raw)
+
+        def late_edit(pid, typ, new, expect=None, keep_modified=False):
+            if expect is not None and w2.post != expect:
+                raise wp.WriteConflict("changed")
+            w2.saves.append((new, keep_modified))
+            w2.post = raw if len(w2.saves) == 1 else new     # store ignored
+        w2.update = late_edit
+        orig_raw = w2.raw
+
+        def raw_then_edit(pid, typ):
+            out = orig_raw(pid, typ)
+            if w2.saves:                                    # someone saves right after our post-save read
+                w2.post = theirs
+            return out
+        w2.raw = raw_then_edit
+        with tempfile.TemporaryDirectory() as tmp, patch.object(config, "OUT", Path(tmp)), \
+                patch.object(cleanup, "locate", lambda db, wpc, url: (7, "posts")), \
+                patch.object(cleanup, "live_counts", lambda url, gone: {}):
+            ok, msg = cleanup._apply_one(db, item, w2)
+        self.assertFalse(ok)
+        self.assertIn("changed again before it could be restored", msg)
+        self.assertEqual(w2.post, theirs)                   # their text survives
+
 
 if __name__ == "__main__":
     unittest.main()
