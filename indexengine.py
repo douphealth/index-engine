@@ -243,9 +243,17 @@ class stage(util.stage):
 
     def __enter__(self):
         rec = RunRecord.current
+        self.row = None
         if rec is not None:
             rec.at_stage(self.name)
+            self.row = rec.stage_row(self.name)
         return super().__enter__()
+
+    def __exit__(self, kind, e, tb):
+        rec = RunRecord.current
+        if rec is not None and self.row is not None:
+            rec.stage_done(self.row, e)
+        return super().__exit__(kind, e, tb)
 
 
 def all_stacks():
@@ -319,6 +327,24 @@ class RunRecord:
             self.db.commit()
         except Exception:
             pass                                    # another thread, or a database busy for a moment: memory still has it
+
+    def stage_row(self, name):
+        """A run_stages row for a stage that starts now (rowid), or None when it cannot be written."""
+        try:
+            cur = self.db.execute("INSERT INTO run_stages(run_id, stage, started_at, status) VALUES(?,?,?,'running')",
+                                  (self.local_id, name, now_iso()))
+            self.db.commit()
+            return cur.lastrowid
+        except Exception:
+            return None
+
+    def stage_done(self, row, e=None):
+        try:
+            self.db.execute("UPDATE run_stages SET finished_at=?, status=?, error_class=? WHERE rowid=?",
+                            (now_iso(), "ok" if e is None else "failed", type(e).__name__ if e is not None else None, row))
+            self.db.commit()
+        except Exception:
+            pass
 
     def close(self, status, error=None, error_class=None, own_connection=False):
         """Write the final status once. False when it was closed already (by the deadline, say)."""
@@ -1193,6 +1219,13 @@ def pipeline(db, args, sites):
                     ga4.pull(db, c, sites)                         # 90 days of landing pages, organic and all
             except Exception as e:
                 log(f"[ga4] Google Analytics could not be read: {str(e)[:160]}")
+    with stage("recovery queue"):                     # local table only: which valuable excluded URLs to check first
+        from engine import recovery_queue
+        for s_ in sites:
+            try:
+                recovery_queue.build(db, s_)
+            except Exception as e:
+                log(f"[recovery] {s_}: queue not rebuilt ({type(e).__name__}: {str(e)[:120]})")
     if props and args.inspect_max != 0:
         with stage("Google inspection"):
             google.inspect_due(db, gclient, props, max_per_site=args.inspect_max, include_taxonomy=args.include_taxonomy)
@@ -1807,7 +1840,7 @@ def onboard_cmd(args):
 def build_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["run", "tick", "publish", "status", "seed", "selftest", "doctor", "update", "onboard",
-                                        "interventions", "canary"])
+                                        "interventions", "canary", "runtime", "recovery", "transitions"])
     ap.add_argument("--site", action="append", help="limit to a site (repeatable)")
     ap.add_argument("--dry-run", action="store_true", help="decide everything, submit and change nothing")
     ap.add_argument("--no-submit", action="store_true", help="skip the submission stage")
@@ -1830,6 +1863,10 @@ def build_parser():
     ap.add_argument("--submit-max", type=int, help="max URLs to submit per site per channel this run")
     ap.add_argument("--bing-check", type=int, default=200, help="GetUrlInfo checks per site this run")
     ap.add_argument("--db", help="canary: the database COPY to check (never the live one)")
+    ap.add_argument("--top", type=int, default=20, help="recovery: rows to print per site")
+    ap.add_argument("--cohort", type=int, default=0, help="recovery: pick this many treated URLs and matched controls")
+    ap.add_argument("--save", action="store_true", help="recovery: record the cohort (local database only)")
+    ap.add_argument("--since", help="transitions: baseline date (ISO; default 28 days ago)")
     ap.add_argument("--from", dest="seed_from", default=str(config.PORTFOLIO / "portfolio-audit-2026-09-17" / "data"),
                     help="seed: folder with an export_gsc_bing.py export")
     return ap
@@ -1868,6 +1905,30 @@ def main():
                 interventions.load(db)
                 ledger.sync(db)
             interventions.print_report(db)
+        elif args.command == "runtime":               # read-only: version, ticks, runs, stages, queues, data age
+            from engine import runtime
+            sys.exit(runtime.run(args.db))
+        elif args.command == "recovery":              # the recovery queue (local table) and, with --cohort, a cohort
+            from engine import recovery_queue
+            db = store.connect()
+            for s_ in args.site or config.SITES:
+                rows = recovery_queue.build(db, s_)
+                print(f"{s_}: {len(rows)} valuable URLs Google does not index")
+                for x in rows[:args.top]:
+                    print(f"  {x['rank']:>3}. {x['score']:>8} {x['confidence']:<6} {x['url']}\n"
+                          f"       {x['reason']} -> {x['action']} [{x['owner']}; next check {x['next_check'][:10]}]")
+                if args.cohort:
+                    c = recovery_queue.cohort(db, s_, n=args.cohort, save=args.save)
+                    print(f"  cohort ({'saved' if args.save else 'not saved; --save records it'}): "
+                          f"{len(c['treated'])} treated, {len(c['control'])} matched controls, {c['unmatched']} unmatched")
+                    for t_, c_ in zip(c["treated"], c["control"]):
+                        print(f"    treat {t_}\n    hold  {c_}")
+        elif args.command == "transitions":           # the primary outcome, measured from Google's verdicts only
+            from engine import transitions
+            db = store.connect()
+            since = args.since or (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=28)).isoformat(timespec="seconds")
+            for s_ in args.site or config.SITES:
+                print(json.dumps(transitions.report(db, s_, since), indent=2))
         elif args.command == "canary":                # read-only check of this code against a database copy
             from engine import canary
             if not args.db or Path(args.db).resolve() == Path(config.DB_PATH).resolve():
