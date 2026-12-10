@@ -341,9 +341,9 @@ def inspection_candidates(db, site, include_taxonomy=False):
                COALESCE(p.gsc_impr,0) AS gsc_impr, COALESCE(p.bing_clicks,0) AS bing_clicks,
                COALESCE(p.bing_impr,0) AS bing_impr, a.words, o.requested_at,
                (SELECT MAX(applied_at) FROM link_ops l WHERE l.target=u.url AND l.status='applied') AS linked_at,
-               t.cause
+               t.cause, COALESCE(e.clicks,0) AS eq_clicks, COALESCE(e.impr,0) AS eq_impr, e.start AS eq_start, e.end AS eq_end
         FROM urls u LEFT JOIN audits a ON a.url=u.url LEFT JOIN gsc g ON g.url=u.url LEFT JOIN perf p ON p.url=u.url
-        LEFT JOIN owner_state o ON o.url=u.url LEFT JOIN triage t ON t.url=u.url
+        LEFT JOIN owner_state o ON o.url=u.url LEFT JOIN triage t ON t.url=u.url LEFT JOIN page_equity e ON e.url=u.url
         WHERE u.site=? AND (u.in_sitemap=1 OR u.in_wp=1)""", (site,)).fetchall()
     out = []
     for r in rows:

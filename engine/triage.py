@@ -48,9 +48,26 @@ def _g(r, k, default=0):
     return default if v is None else v
 
 
+EQUITY_WEIGHT = 0.5             # lost search demand counts half as much as demand the page still earns
+EQUITY_DEFAULT_DAYS = 485       # Search Console's ~16 months, when a row does not say its window
+
+
+def _equity_per_90(r):
+    """(clicks, impressions) per 90 days the page earned over its 16-month Google history (page_equity), or (0, 0)."""
+    c, i = _g(r, "eq_clicks"), _g(r, "eq_impr")
+    if not c and not i:
+        return 0.0, 0.0
+    a, b = parse_ts(_g(r, "eq_start", None)), parse_ts(_g(r, "eq_end", None))
+    days = (b - a).days + 1 if a and b and b > a else EQUITY_DEFAULT_DAYS
+    return c * 90 / days, i * 90 / days
+
+
 def value_score(r):
-    """How much a URL is worth to the owner. Clicks on either engine dominate; recency and depth break ties."""
+    """How much a URL is worth to the owner. Clicks on either engine dominate; recency and depth break ties. Google
+    demand the page earned over the last ~16 months and no longer earns counts at EQUITY_WEIGHT."""
     v = 5 * (_g(r, "bing_clicks") + _g(r, "gsc_clicks")) + 0.05 * (_g(r, "bing_impr") + _g(r, "gsc_impr"))
+    hc, hi = _equity_per_90(r)
+    v += EQUITY_WEIGHT * (5 * max(0.0, hc - _g(r, "gsc_clicks")) + 0.05 * max(0.0, hi - _g(r, "gsc_impr")))
     if _g(r, "kind", "") in ("post", "page", "product"):
         v += 1
     age = days_since(_g(r, "lastmod", None))
@@ -91,9 +108,11 @@ def load_site(db, site):
                COALESCE(p.gsc_recent_impr,0) AS recent, COALESCE(p.bing_clicks,0) AS bing_clicks,
                COALESCE(p.bing_impr,0) AS bing_impr,
                b.checked_at AS bing_checked, b.last_crawled AS bing_crawled, pt.g_end AS impr_end,
+               COALESCE(e.clicks,0) AS eq_clicks, COALESCE(e.impr,0) AS eq_impr, e.start AS eq_start, e.end AS eq_end,
                (SELECT MAX(submitted_at) FROM submissions s WHERE s.url=u.url AND s.http_status BETWEEN 200 AND 299) AS submitted_at
         FROM urls u LEFT JOIN audits a ON a.url=u.url LEFT JOIN gsc g ON g.url=u.url
         LEFT JOIN perf p ON p.url=u.url LEFT JOIN bing_info b ON b.url=u.url LEFT JOIN page_trend pt ON pt.url=u.url
+        LEFT JOIN page_equity e ON e.url=u.url
         WHERE u.site=? AND (u.in_sitemap=1 OR u.in_wp=1)""", (site,)).fetchall()
 
 

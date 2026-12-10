@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/douphealth/index-engine/contracts/lease.v1.schema.json",
+  "title": "Per-URL write lease v1",
+  "description": "Held by a writer while it saves one page. File: <interventions folder>/leases/<sha1 of the normalized URL>.json, created with O_CREAT|O_EXCL (fails when it exists). A writer that finds a lease whose expires_at has passed may move it aside with an atomic rename and create its own. Delete your own lease (matching token) when the save is done. Never hold one longer than 30 minutes. Implemented by engine/coordination.py.",
+  "type": "object",
+  "required": ["schema", "url", "writer", "token", "acquired_at", "expires_at"],
+  "properties": {
+    "schema": {"const": "lease.v1"},
+    "url": {"type": "string", "description": "Normalized URL (engine/util.py norm: lower-case scheme and host, no fragment)."},
+    "writer": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,39}$"},
+    "kind": {"type": ["string", "null"]},
+    "ref": {"type": ["string", "null"]},
+    "token": {"type": "string", "description": "Random; only the holder with this token releases it."},
+    "acquired_at": {"type": "string"},
+    "expires_at": {"type": "string"}
+  }
+}

@@ -195,12 +195,21 @@ def _pick_controls(db, site, url, state, odds, t, busy=()):
 
 def capture(db, kind, site, url, t, now=None, busy=()):
     """The page as it is now (within a day of the change): the 'captured' baseline."""
-    g = _one(db, "SELECT coverage, verdict, inspected_at, last_crawl FROM gsc WHERE url=?", url)
-    state = state_of(g["coverage"], g["verdict"]) if g else None
+    g = _row(_one(db, "SELECT coverage, verdict, inspected_at, last_crawl FROM gsc WHERE url=?", url))
+    if g and _after(g["inspected_at"], t):
+        # Google looked again after the change: that reading is an outcome, not the baseline. Use the last look before.
+        state, seen = _History(db, url).last_before(url, t)
+        g = {"inspected_at": _iso(seen), "last_crawl": None}
+    else:
+        state = state_of(g["coverage"], g["verdict"]) if g else None
+    if g and _after(g["last_crawl"], t):
+        g["last_crawl"] = None
     tri = _one(db, "SELECT bucket, flags, odds FROM triage WHERE url=?", url)
     odds = tri["odds"] if tri else None
     inl = _one(db, "SELECT COUNT(*) FROM links WHERE dst=? AND in_content=1", url)
-    return {"google": {"state": state, "inspected_at": g["inspected_at"] if g else None,
+    audit = _row(_one(db, "SELECT status, noindex, words, canonical_state, checked_at FROM audits WHERE url=?", url))
+    audit_after = bool(audit and _after(audit.pop("checked_at"), t))
+    base = {"google": {"state": state, "inspected_at": g["inspected_at"] if g else None,
                        "last_crawl": g["last_crawl"] if g else None},
             "triage": {"bucket": tri["bucket"], "flags": tri["flags"], "odds": odds} if tri else None,
             "trend": _row(_one(db, "SELECT g_now, g_prev, gi_now, gi_prev, g_end, b_now, b_prev, bi_now, bi_prev, b_end "
@@ -208,12 +217,21 @@ def capture(db, kind, site, url, t, now=None, busy=()):
             "perf": _row(_one(db, "SELECT gsc_clicks, gsc_impr, bing_clicks, bing_impr FROM perf WHERE url=?", url)),
             "bing": _row(_one(db, "SELECT discovered, last_crawled FROM bing_info WHERE url=?", url)),
             "googlebot_last": _googlebot_last(db, site, url),
-            "audit": _row(_one(db, "SELECT status, noindex, words, canonical_state FROM audits WHERE url=?", url)),
+            "audit": None if audit_after else audit,
             "inlinks": inl[0] if inl else None,
             "submitted": _submitted(db, url),
             "arm": _arm(db, kind, url),
             "controls": _pick_controls(db, site, url, state, odds, t, busy),
             "captured_at": _iso(_now(now))}
+    if audit_after:
+        base["audit_after_change"] = True       # the only audit was read after the change: no pre-change audit exists
+    return base
+
+
+def _after(stamp, t):
+    """True when a stored reading was taken after the change at t."""
+    x = parse_ts(stamp) if stamp else None
+    return bool(x and t and x > t)
 
 
 def reconstruct(db, kind, site, url, t, hist=None):
@@ -256,9 +274,13 @@ def _next_due(kind, t, base, outcomes):
 class _History:
     """Google's inspection history per URL, oldest first, for state-at-a-time and first-look-after reads."""
 
-    def __init__(self, db):
+    def __init__(self, db, url=None):
         times, states = defaultdict(list), defaultdict(list)
-        for r in db.execute("SELECT url, inspected_at, coverage FROM gsc_history ORDER BY url, inspected_at"):
+        sql, args = "SELECT url, inspected_at, coverage FROM gsc_history", ()
+        if url is not None:
+            sql, args = sql + " WHERE url=?", (url,)
+        rows = sorted(db.execute(sql, args), key=lambda r: (r["url"], parse_ts(r["inspected_at"]) or dt.datetime.min.replace(tzinfo=dt.timezone.utc)))
+        for r in rows:
             t = parse_ts(r["inspected_at"])
             if t:
                 times[r["url"]].append(t)
@@ -543,6 +565,14 @@ def _r(v, k=4):
     return None if v is None else round(float(v), k)
 
 
+def _other_change(changes, lead, t, h):
+    """True when the page has a recorded change outside this lead's own rows in (t, t+H days]."""
+    if not t:
+        return False
+    hi = t + dt.timedelta(days=int(h))
+    return any(t < x <= hi and other != lead for x, other in changes)
+
+
 def _traffic_value(cell, name, key):
     """One row's value of a Google traffic metric: the log change for impressions and clicks (from the lift for a cell
     measured before the log was stored), the position change as it is."""
@@ -555,13 +585,20 @@ def _traffic_value(cell, name, key):
 
 def summary(db, B=BOOT, now=None):
     """Section 3l ledger: {kinds: {kind: {'7'|'28'|'56': {metric: {n, treated, control, effect, median, ci, sites,
-    reconstructed}}}}, counts {kind: {rows, leads, live, undone, withdrawn, actors}}, next_due {kind: {H: {metric: when
+    reconstructed, confounded}}}}, counts {kind: {rows, leads, live, undone, withdrawn, actors}}, next_due {kind: {H: {metric: when
     the earliest pending reading is due}}}, submissions {sent, pages, share} (IndexNow/Bing submissions reach almost
-    every page, so they have no untouched comparison group), rows (latest lead rows), at}. Cached without rows in
+    every page, so they have no untouched comparison group), rows (latest lead rows), at}. A cell whose page another
+    change touched inside its window (another engine change, or a save by someone else) is left out of n and the
+    effect and counted under confounded. Cached without rows in
     site_meta '__ledger__'."""
     now = _now(now)
-    vals = defaultdict(list)
+    vals, confounded = defaultdict(list), defaultdict(int)
     counts, next_due, rows = {}, {}, []
+    changes = defaultdict(list)                 # url -> [(time, lead)] of every recorded change, any kind or status
+    for r in db.execute("SELECT url, executed_at, lead_id FROM action_ledger"):
+        x = parse_ts(r["executed_at"])
+        if x:
+            changes[r["url"]].append((x, r["lead_id"]))
     for r in db.execute("SELECT id, kind, site, url, executed_at, actor, status, lead_id, baseline, baseline_src, "
                         "outcomes, next_due FROM action_ledger ORDER BY executed_at DESC, id"):
         c = counts.setdefault(r["kind"], {"rows": 0, "leads": 0, "live": 0, "undone": 0, "withdrawn": 0, "actors": {}})
@@ -574,9 +611,17 @@ def summary(db, B=BOOT, now=None):
         base = json.loads(r["baseline"] or "{}")
         out = json.loads(r["outcomes"] or "{}")
         rec = r["baseline_src"] == "reconstructed"
+        t = parse_ts(r["executed_at"])
         for h, cells in out.items():
+            other = _other_change(changes[r["url"]], r["id"], t, h)
             for m, cell in cells.items():
                 if "skip" in cell:
+                    continue
+                if other or cell.get("others_saved"):
+                    # two changes inside one window: the result cannot be credited to this one. Kept on the row,
+                    # left out of the clean estimate, and counted.
+                    for name in (TRAFFIC if m == "google" else (m,)):
+                        confounded[(r["kind"], h, name)] += 1
                     continue
                 if m in ("index", "refetch"):
                     vals[(r["kind"], h, m)].append((cell["y"] - cell["c"], cell["y"], cell["c"], r["site"], rec, False))
@@ -585,7 +630,6 @@ def summary(db, B=BOOT, now=None):
                         v = _traffic_value(cell, name, key)
                         if v is not None:
                             vals[(r["kind"], h, name)].append((v, None, None, r["site"], rec, bool(cell.get("site_swing"))))
-        t = parse_ts(r["executed_at"])
         if r["status"] == "live" and t:
             base.setdefault("google", {}).setdefault("state", None)
             nd = next_due.setdefault(r["kind"], {})
@@ -600,16 +644,20 @@ def summary(db, B=BOOT, now=None):
                          "baseline": {"state": g.get("state"), "odds": tri.get("odds"), "arm": base.get("arm")},
                          "outcomes": out, "next_due": r["next_due"]})
     kinds = {}
-    for (kind, h, m), xs in sorted(vals.items()):
+    for key in sorted(set(vals) | set(confounded)):
+        kind, h, m = key
+        xs = vals.get(key, [])
         eff = [x[0] for x in xs]
         tr = [x[1] for x in xs if x[1] is not None]
         co = [x[2] for x in xs if x[2] is not None]
-        ci = boot_ci(eff, f"{kind}|{h}|{m}", B)
+        ci = boot_ci(eff, f"{kind}|{h}|{m}", B) if eff else None
         back = math.expm1 if m in LOG_KEYS else float        # log changes back to the typical page's change
         cell = {"n": len(xs), "treated": _r(statistics.fmean(tr)) if tr else None,
-                "control": _r(statistics.fmean(co)) if co else None, "effect": _r(back(statistics.fmean(eff))),
-                "median": _r(back(statistics.median(eff))), "ci": [_r(back(v)) for v in ci] if ci else None,
-                "sites": len({x[3] for x in xs}), "reconstructed": sum(1 for x in xs if x[4])}
+                "control": _r(statistics.fmean(co)) if co else None,
+                "effect": _r(back(statistics.fmean(eff))) if eff else None,
+                "median": _r(back(statistics.median(eff))) if eff else None, "ci": [_r(back(v)) for v in ci] if ci else None,
+                "sites": len({x[3] for x in xs}), "reconstructed": sum(1 for x in xs if x[4]),
+                "confounded": confounded.get(key, 0)}
         if m in TRAFFIC:
             cell["site_swing"] = sum(1 for x in xs if x[5])
         kinds.setdefault(kind, {}).setdefault(h, {})[m] = cell

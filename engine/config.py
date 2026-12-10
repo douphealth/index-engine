@@ -73,6 +73,9 @@ AUDIT_SLOW_MS = 5_000           # an answer slower than this means the site is b
 SLOW_HOSTS = {"mysticaldigits.com": 2}   # uncached pages take up to ~60 s (Sep 2026 audit); never raised
 CONNECT_TIMEOUT, READ_TIMEOUT = 15, 90
 AUDIT_MAX_AGE_DAYS = 7          # re-fetch a page after this, or sooner if its sitemap lastmod moves
+# A URL goes to IndexNow/Bing only on an audit this recent of the version the sitemap lists now. The audit stage
+# re-reads pages older than AUDIT_MAX_AGE_DAYS; one extra day covers a run that has not reached the page yet.
+SUBMIT_EVIDENCE_DAYS = AUDIT_MAX_AGE_DAYS + 1
 # A re-read of a page whose last full answer carried an ETag or Last-Modified asks with If-None-Match /
 # If-Modified-Since; a 304 keeps the stored audit without downloading or parsing the page (audit.fetch_page). The page
 # is downloaded in full again at least this often anyway, so a parser or feature change reaches every page.
@@ -171,6 +174,7 @@ EQUITY_HIGH_IMPR = 1000
 EQUITY_REFRESH_DAYS = 7         # one Search Analytics call per property per week
 EQUITY_PROBE_PER_SITE = 40      # live reads per run of equity pages the audit does not read
 EQUITY_SOURCE_PER_SITE = 20     # Yoast head reads per run (which layer serves a noindex)
+EQUITY_EVIDENCE_DAYS = 14       # an answer older than this is read again live before it is trusted
 # Content churn (engine/churn.py): saves by writers other than this engine, per site, over CHURN_DAYS.
 CHURN_DAYS = 7
 CHURN_MIN_POSTS = 20            # fewer posts changed than this is ordinary editing
@@ -179,11 +183,19 @@ CHURN_HIGH_SHARE = 0.25
 CHURN_OWN_SAVE_MINUTES = 15     # a save this close after one of the engine's own changes to the post is the engine's
 # Interventions made outside the engine (engine/interventions.py): one JSON record per change, kept on this PC.
 INTERVENTIONS_DIR = Path(os.environ.get("INDEX_ENGINE_INTERVENTIONS_DIR", PORTFOLIO / "Index-Engine-Interventions"))
+# Per-URL writer coordination (engine/coordination.py, contracts/): a lease is held this long at most, and a page another
+# writer changed (recorded intervention, or a save discovery saw) is left alone this long.
+COORD_LEASE_MINUTES = 30
+COORD_COOLDOWN_HOURS = 72
 # DataforSEO ranking history (engine/dataforseo.py): opt-in. Off unless the credential file (login on the first line,
 # password on the second) or DATAFORSEO_LOGIN and DATAFORSEO_PASSWORD exist. Paid per call: capped per calendar month.
 DATAFORSEO_FILE = Path(os.environ.get("INDEX_ENGINE_DATAFORSEO_FILE", PORTFOLIO / "Index-Engine-DataforSEO.txt"))
 DATAFORSEO_MONTHLY_USD = float(os.environ.get("INDEX_ENGINE_DATAFORSEO_MONTHLY_USD", "1.0"))
 DATAFORSEO_REFRESH_DAYS = 28
+# Reserved before a call whose cost is not known yet (a fresh install, or above the largest cost seen recently). Set
+# above the ~$0.01 that one historical_rank_overview answer has stated, so a first call never passes the cap.
+DATAFORSEO_EST_COST_USD = float(os.environ.get("INDEX_ENGINE_DATAFORSEO_EST_COST_USD", "0.02"))
+DATAFORSEO_STALE_RESERVATION_MIN = 60   # a reservation still open after this was left by a crashed run
 DATAFORSEO_LOCATION = 2840      # United States
 DATAFORSEO_LANGUAGE = "en"
 

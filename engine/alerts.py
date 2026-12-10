@@ -445,7 +445,7 @@ def _upload_check(db, r, cache):
 
 def _equity_check(db, r, cache):
     from . import equity
-    return _every_page(db, r, equity.page_back)
+    return _every_page(db, r, lambda db_, url, item: equity.page_back(db_, url, item, since=r["at"]))
 
 
 def _churn_check(db, r, cache):

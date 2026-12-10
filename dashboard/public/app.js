@@ -319,7 +319,12 @@ async function loadSite(site, part) {
     return have;
   }
   if (inflight[key]) return inflight[key];
-  const path = `/api/data/site/${encodeURIComponent(site)}${part ? `?part=${encodeURIComponent(part)}` : ""}`;
+  // at= pins the read to the version the summary names (the dashboard keeps the previous one readable), so a table
+  // and its parts always come from the same upload.
+  const q = new URLSearchParams();
+  if (part) q.set("part", part);
+  if (want) q.set("at", want);
+  const path = `/api/data/site/${encodeURIComponent(site)}${q.toString() ? `?${q}` : ""}`;
   inflight[key] = (async () => {
     const r = await api.raw(path, { etag: have ? meta.etag : null });
     if (r.status === 304) { S.siteMeta[key] = { ...meta, checkedFor: want }; return have; }

@@ -26,6 +26,7 @@ from .util import SECRETS, days_since, log, now_iso
 HEARTBEAT_TIMEOUT = 20      # seconds; one retry 2 s later at most, so a tick is never held up by the dashboard
 LOG_MAX = 200_000           # characters of a run log that are uploaded (its end)
 HASHES_KEY = "__dashboard_hashes__"
+COMMITS_KEY = "__dashboard_commits__"   # generated_at of each site table the dashboard's manifest points at
 RESEND_HOURS = 24           # an unchanged site table is still sent once a day, in case the dashboard lost it
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
 STATE_FROM = "_dashboard_url"   # added to a pulled state: the dashboard it came from
@@ -171,25 +172,60 @@ class Dashboard:
         return self._call("POST", "/api/engine/prune", json={"id": pid, "status": status, "result": result,
                                                              "applied_at": applied_at})
 
-    def put(self, key, body, timeout=180):
+    def put(self, key, body, timeout=180, generation=None):
         """Upload one value. A 'site:*' table identical to the last one sent here (upload time aside) is skipped,
-        and the answer is then {"ok": True, "skipped": True, "generated_at": <generated_at of the stored table>}."""
+        and the answer is then {"ok": True, "skipped": True, "generated_at": <generated_at of the stored table>, "ref"}.
+        With generation, a site key is stored under its versioned key (the answer's ref), visible once committed."""
         tracked = self.db is not None and key.startswith("site:") and isinstance(body, dict)
         digest = content_hash(body) if tracked else None
         if tracked:
             last = self._hashes().get(key) or {}
             age = days_since(last.get("sent_at"))
-            if last.get("sha") == digest and age is not None and age * 24 < RESEND_HOURS:
-                return {"ok": True, "skipped": True, "generated_at": last.get("at")}
+            if last.get("sha") == digest and age is not None and age * 24 < RESEND_HOURS and \
+                    (generation is None or last.get("ref") or last.get("plain")):
+                answer = {"ok": True, "skipped": True, "generated_at": last.get("at")}
+                if generation is not None and last.get("ref"):
+                    answer["ref"] = last["ref"]
+                return answer
         data = body if isinstance(body, (bytes, bytearray)) else (body if isinstance(body, str) else json.dumps(body, separators=(",", ":")))
         if isinstance(data, str):
             data = data.encode("utf-8")
         # Stored and served gzipped: ~9x smaller uploads and faster dashboard loads.
+        headers = {"Content-Type": "application/octet-stream", "X-Content-Gzip": "1"}
+        if generation is not None and key.startswith("site:"):
+            headers["X-Generation"] = str(generation)
         result = self._call("PUT", f"/api/engine/ingest/{quote(key, safe=':')}", data=gzip.compress(data, 6),
-                            headers={"Content-Type": "application/octet-stream", "X-Content-Gzip": "1"}, timeout=timeout)
+                            headers=headers, timeout=timeout)
         if tracked:
-            self._remember(key, digest, body.get("generated_at"))
+            ref = result.get("ref") if isinstance(result, dict) and generation is not None else None
+            self._remember(key, digest, body.get("generated_at"), ref, plain=generation is not None and not ref)
         return result
+
+    def commit(self, generation, sites):
+        """Switch each complete site to its values of this generation at once (POST /api/engine/commit)."""
+        data = json.dumps({"generation": str(generation), "sites": sites}, separators=(",", ":")).encode("utf-8")
+        result = self._call("POST", "/api/engine/commit", data=data, headers={"Content-Type": "application/json"})
+        if self.db is not None:
+            meta = store.get_meta(self.db, COMMITS_KEY)
+            known = dict(meta.get("sites") or {}) if meta.get("url") == self.url else {}
+            known.update({base: g.get("at") for base, g in sites.items()})
+            store.set_meta(self.db, COMMITS_KEY, url=self.url, sites=known)
+        return result
+
+    def committed_at(self, key):
+        """generated_at of the site table last committed under this key, or None."""
+        if self.db is None:
+            return None
+        meta = store.get_meta(self.db, COMMITS_KEY)
+        return (meta.get("sites") or {}).get(key) if meta.get("url") == self.url else None
+
+    def forget(self, keys):
+        """Forget what was sent under these keys, so they are uploaded again next time (an uncommitted generation)."""
+        if self.db is None:
+            return
+        known = dict(self._hashes())
+        if any(known.pop(k, None) is not None for k in list(keys)):
+            store.set_meta(self.db, HASHES_KEY, url=self.url, keys=known)
 
     def put_log(self, run_id, text):
         """This run's own log, under log:<dashboard run id> (the plain 'log' key holds the last full run's)."""
@@ -205,9 +241,13 @@ class Dashboard:
         meta = store.get_meta(self.db, HASHES_KEY)
         return (meta.get("keys") or {}) if meta.get("url") == self.url else {}
 
-    def _remember(self, key, digest, at):
+    def _remember(self, key, digest, at, ref=None, plain=False):
         keys = dict(self._hashes())
         keys[key] = {"sha": digest, "at": at, "sent_at": now_iso()}
+        if ref:
+            keys[key]["ref"] = ref
+        elif plain:
+            keys[key]["plain"] = True       # a dashboard without generations stored it under the plain key
         store.set_meta(self.db, HASHES_KEY, url=self.url, keys=keys)
 
 

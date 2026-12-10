@@ -7,7 +7,11 @@ Every gate must hold, or nothing changes:
   * origin/main is a fast-forward of the commit running now (never a merge, rebase or force);
   * any new requirement in requirements.txt is already installed (a new dependency needs the owner);
   * the candidate passes `python -m unittest discover -s tests` and `python indexengine.py selftest`, run from a
-    separate git worktree so the running copy is untouched while it is tested.
+    separate git worktree so the running copy is untouched while it is tested;
+  * the candidate passes its read-only canary (engine/canary.py) on a copy of this PC's database: its migrations and
+    analysis paths run on real data, with no network and nothing written outside the copy.
+Release phases (state 'phase'): candidate -> verified -> promoted -> confirmed (or rolled_back). While promoted and not
+yet confirmed, WordPress changes and submissions wait (writes_held) until a run of the new code succeeds.
 A commit that fails verification is remembered and never tried again. After an update, if the new code fails twice
 before any run succeeds, the previous commit is restored and the new one rejected. Only the engine's own failures count:
 a run that failed with error_class 'engine' (a deadline timeout included) and a tick that stopped on a programming
@@ -50,8 +54,10 @@ def git_exe():
 
 
 class Updater:
-    def __init__(self, repo=None, state_file=None, verify=None, branch="main", remote="origin"):
+    def __init__(self, repo=None, state_file=None, verify=None, branch="main", remote="origin", db_path=None):
         self.repo = Path(repo or config.APP_DIR)
+        self.db_path = Path(db_path or config.DB_PATH)
+        self.canary_result = None
         self.state_file = Path(state_file or (config.OUT / "update_state.json"))
         self.verify = verify or self.run_tests
         self.branch, self.remote = branch, remote
@@ -130,10 +136,47 @@ class Updater:
                 out.append((r.stdout + r.stderr)[-600:])
                 if r.returncode != 0:
                     return False, f"{' '.join(cmd[1:])} failed (exit {r.returncode}): " + out[-1][-400:]
+            ok, detail = self.run_canary(sha, work, env)
+            if not ok:
+                return False, detail
             return True, out[-1][-200:]
         finally:
             self.git("worktree", "remove", "--force", str(work), check=False)
             shutil.rmtree(work, ignore_errors=True)
+
+    def run_canary(self, sha, work, env):
+        """The candidate's read-only canary on a copy of this PC's database (engine/canary.py). Skipped, and said so,
+        when there is no database yet or the candidate predates the canary command."""
+        from . import canary
+        if not self.db_path.exists():
+            self.canary_result = "skipped: no database yet"
+            return True, self.canary_result
+        if '"canary"' not in self.git("show", f"{sha}:indexengine.py", check=False).stdout:
+            self.canary_result = "skipped: the candidate has no canary command"
+            return True, self.canary_result
+        copy = work / "canary" / "index_engine.db"
+        try:
+            canary.snapshot(self.db_path, copy)
+            r = subprocess.run([sys.executable, "indexengine.py", "canary", "--db", str(copy)], cwd=str(work), env=env,
+                               capture_output=True, text=True, encoding="utf-8", errors="replace",
+                               timeout=VERIFY_TIMEOUT_S, creationflags=NO_WINDOW)
+        except subprocess.TimeoutExpired:
+            self.canary_result = f"failed: timed out after {VERIFY_TIMEOUT_S} s"
+            return False, f"canary on a copy of the database timed out after {VERIFY_TIMEOUT_S} s"
+        except (OSError, sqlite3.Error) as e:
+            self.canary_result = f"failed: could not copy the database ({type(e).__name__})"
+            return False, f"canary could not copy the database: {type(e).__name__}: {str(e)[:200]}"
+        finally:
+            for f in copy.parent.glob("index_engine.db*") if copy.parent.exists() else ():
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+        tail = (r.stdout + r.stderr)[-600:]
+        self.canary_result = "passed" if r.returncode == 0 else f"failed (exit {r.returncode})"
+        if r.returncode != 0:
+            return False, f"canary on a copy of the database failed (exit {r.returncode}): {tail[-400:]}"
+        return True, "canary passed"
 
     # ---------------------------------------------------------------- the two decisions
     def check(self, db=None, force=False):
@@ -163,6 +206,7 @@ class Updater:
                 return self._blocked(db, state, f"the new version needs {', '.join(missing)}: run "
                                                  "`pip install -r requirements.txt`, then it updates itself")
             log(f"[update] testing {cand[:7]} (running {head[:7]}) before adopting it")
+            state.update(phase="candidate", candidate=cand)
             ok, detail = self.verify(cand)
             if not ok:
                 state.setdefault("rejected", []).append(cand)
@@ -173,8 +217,11 @@ class Updater:
                                f"The engine did not update to {cand[:7]}: its tests failed on this PC. "
                                f"It keeps running {head[:7]}. {detail[-300:]}")
                 return self._done(state, "rejected")
+            state.update(phase="verified", canary=self.canary_result)
             self.git("merge", "--ff-only", "--quiet", cand)
-            state.update(updated_from=head, updated_to=cand, updated_at=now_iso(), confirmed=False)
+            # Promoted, not yet confirmed: WordPress changes and submissions wait (writes_held) until a run of the new
+            # code succeeds, which confirms it, or two engine failures roll it back.
+            state.update(updated_from=head, updated_to=cand, updated_at=now_iso(), confirmed=False, phase="promoted")
             state.pop("blocked", None)
             log(f"[update] engine updated {head[:7]} -> {cand[:7]} after its tests passed on this PC")
             if db is not None:
@@ -195,7 +242,7 @@ class Updater:
         runs = [r for r in db.execute("SELECT started_at, status, error_class FROM local_runs")
                 if (parse_ts(r["started_at"]) or since) > since and r["status"] in ("ok", "failed")]
         if any(r["status"] == "ok" for r in runs):
-            state["confirmed"] = True
+            state.update(confirmed=True, phase="confirmed", confirmed_at=now_iso())
             self.save(state)
             return "confirmed"
         failures = sum(r["status"] == "failed" and r["error_class"] == "engine" for r in runs) + engine_tick_errors(db, since)
@@ -212,7 +259,7 @@ class Updater:
             log(f"[update] rollback failed: {type(e).__name__}: {str(e)[:200]}")
             return "error"
         state.setdefault("rejected", []).append(bad)
-        state.update(confirmed=True, rolled_back_at=now_iso())
+        state.update(confirmed=True, rolled_back_at=now_iso(), phase="rolled_back")
         self.save(state)
         log(f"[update] {failures} runs or ticks failed on {bad[:7]} and none succeeded: rolled back to {good[:7]}")
         alerts.add(db, "", None, "engine_rolled_back", "high",
@@ -234,6 +281,18 @@ class Updater:
         state["last_result"] = result
         self.save(state)
         return result
+
+
+def writes_held(state_file=None):
+    """Why site changes and submissions wait now, or None: a newly promoted version runs read-only until one of its runs
+    succeeds (Updater.watch confirms it)."""
+    try:
+        state = json.loads(Path(state_file or (config.OUT / "update_state.json")).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if state.get("updated_at") and state.get("confirmed") is False:
+        return f"engine version {str(state.get('updated_to'))[:7]} is new and runs read-only until one run succeeds"
+    return None
 
 
 def engine_tick_errors(db, since):

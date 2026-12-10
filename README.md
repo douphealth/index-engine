@@ -189,6 +189,7 @@ python D:\Claude\SEO-Setup\index-engine\indexengine.py tick
 | `doctor` | The read-only connection check behind the Connections page (Google, Bing, IndexNow, each WordPress login, the Cloudflare tokens, onboarding, this PC), uploaded to the dashboard. A daily run does it by itself; `--no-dashboard` keeps the report on the PC, `--no-creds` makes no online call and uploads nothing. With either, a configured dashboard token is reported as *configured, not checked* with the time of the engine's last complete upload, not as missing (since 30 Nov 2026) |
 | `onboard` | Give every site without Google or Bing access that access now (`--site`, `--dry-run` only checks, `--force` ignores the 6-hour retry wait). A normal `run` does this at its start; `--no-submit` and `--no-onboard` runs do not |
 | `interventions` | Reads the recorded interventions in `Index-Engine-Interventions\`, adds them to the action ledger and prints each one with its pages, what was measured at 7/28/56 days and when the next measurement is due (see [docs/growth-engine.md](docs/growth-engine.md)) |
+| `canary --db <copy>` | Read-only check of this code against a COPY of the database (migrations, integrity, triage, equity, ledger, submission eligibility); the self-update runs it on every candidate before adopting it. Refuses the live database (see [docs/index-engine-3.md](docs/index-engine-3.md)) |
 | `selftest` | Offline end-to-end test: a fake site plus fake Google, Bing, IndexNow and a WebSub hub (132 checks); runs in GitHub Actions on every push |
 
 ## The dashboard (`dashboard/`)

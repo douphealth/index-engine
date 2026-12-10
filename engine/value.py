@@ -54,6 +54,7 @@ import re
 from collections import defaultdict
 
 from . import opportunities, store
+from .util import log, parse_ts
 
 WINDOW_DAYS = 90
 END_LAG_DAYS = 2
@@ -68,7 +69,7 @@ RISK_BANDS = (10, 30)           # page clicks in 28 days: medium from 10, high f
 LIST_CAP = 30
 EFFORT_MIN = {"low_ctr": 10, "close_to_top": 30, "long_tail": 30, "engine_gap": 15, "split": 30, "split_topic": 30,
               "fan_out": 30, "topic_gap": 45, "request": 1, "add_links": 3, "fix_trust": 10, "differentiate": 30,
-              "expand": 45}
+              "expand": 45, "recover_equity": 30}
 ALWAYS_HIGH = ("split", "split_topic")         # consolidating pages always puts their clicks at stake
 INDEX_KIND = {"request": "index_request", "add_links": "index_links"}
 RISK_ORDER = {"low": 0, "medium": 1, "high": 2}
@@ -520,11 +521,50 @@ def index_item(a, V, strict=False):
     return item
 
 
+EQUITY_STATES = ("gone", "redirect_offsite", "redirect_home", "redirect_broken", "noindex", "canonical_other")
+
+
+def equity_items(db, sites, values=None, strict=None):
+    """Ranked-work items for pages that earned Google clicks over the last ~16 months and are out of search now on
+    definitive evidence (engine/equity.py check()): kind 'recover_equity'. The clicks are the page's own past rate per
+    28 days with 90% Garwood bounds on its click count: what it earned before, 'if it earns that again' (p_reach stays
+    null, as for every item). Never money unless the site's value is known, as for every item."""
+    from . import equity
+    from .triage import EQUITY_DEFAULT_DAYS
+    strict = _strict() if strict is None else strict
+    out = []
+    for site in sites:
+        try:
+            found = equity.check(db, site)
+        except Exception as e:                   # an older database, or a failed read: never at the cost of the ranking
+            log(f"[value] {site}: lost-equity pages could not be read ({type(e).__name__}: {str(e)[:120]})")
+            continue
+        for f in found:
+            if f["state"] not in EQUITY_STATES or not f.get("clicks"):
+                continue
+            row = db.execute("SELECT start, end FROM page_equity WHERE url=?", (f["url"],)).fetchone()
+            a, b = (parse_ts(row["start"]), parse_ts(row["end"])) if row else (None, None)
+            days = (b - a).days + 1 if a and b and b > a else EQUITY_DEFAULT_DAYS
+            lo, hi = garwood(f["clicks"])
+            k = 28 / days
+            item = {"id": _id(site, "recover_equity", f["state"], f["url"]), "site": site, "kind": "recover_equity",
+                    "src": "google", "url": f["url"], "title": None, "query": None, "pos": f.get("pos"),
+                    "impr": f.get("impr"), "state": f["state"], "detail": f.get("detail"),
+                    "gain": round(f["clicks"] * k, 2), "clicks_lo": round(lo * k, 2), "clicks_hi": round(hi * k, 2),
+                    "p_reach": None, "calibrated": False, "effort_min": EFFORT_MIN["recover_equity"], "risk": "low",
+                    "strict": site in strict, "at_stake": {"clicks": 0, "money": None}}
+            V = (values or {}).get(site)
+            vp = page_value(V, f["url"]) if V and V.get("state") == "ok" else None
+            item.update(_money(V, vp, item, item["clicks_lo"], item["clicks_hi"]))
+            out.append(item)
+    return out
+
+
 def _hours(x):
     return max(1, x.get("effort_min") or 30) / 60
 
 
-def rank(results, actions, values, skip_urls=()):
+def rank(results, actions, values, skip_urls=(), equity=()):
     """summary.ranked = {money: {CUR: [<=30]}, clicks: [<=30], no_estimate, listed, method}. The money lists hold only
     items of sites whose value is known, each in its site's currency; everything else is in clicks without money."""
     skip, strict = set(skip_urls or ()), _strict()
@@ -547,6 +587,9 @@ def rank(results, actions, values, skip_urls=()):
             no_estimate += 1
             continue
         entries.append((a.get("site"), None, item))
+    for item in equity or ():                       # pages that earned clicks before and are out of search now
+        if item.get("url") not in skip:
+            entries.append((item.get("site"), None, item))
     money, clicks = defaultdict(list), []
     for site, src, item in entries:
         V = values.get(site) or {}

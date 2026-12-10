@@ -313,6 +313,12 @@ class FakeIndexNow:
         return 200, ""
 
 
+def reaudited(db):
+    """What the audit stage does when a sitemap lastmod moves: it reads the page again (here: the stored verdict stands)."""
+    db.execute("UPDATE audits SET checked_at=?, lastmod_at_check=(SELECT lastmod FROM urls WHERE urls.url=audits.url)",
+               (util.now_iso(),))
+
+
 def main():
     util.utf8_stdout()
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -420,6 +426,9 @@ def main():
     check(len(inow.calls) == n_calls, "unchanged URLs are not resubmitted")
     db.execute("UPDATE urls SET lastmod='2026-10-25T00:00:00+00:00' WHERE url LIKE '%/good-crawled/'")
     submit.run(db, sites, bing_client=bng, bing_sites=bsites, indexnow_client=inow)
+    check(len(inow.calls) == n_calls, "a changed URL waits for a fresh audit of the new version before it is submitted")
+    reaudited(db)
+    submit.run(db, sites, bing_client=bng, bing_sites=bsites, indexnow_client=inow)
     check(len(inow.calls) == n_calls + 1 and [urlsplit(u).path for u in inow.calls[-1][3]] == ["/good-crawled/"],
           "a changed URL is resubmitted alone")
     submit.run(db, sites, bing_client=bng, bing_sites=bsites, indexnow_client=inow, both=True)
@@ -434,6 +443,7 @@ def main():
         "    print(('BLOCK ' + u + '  <- noindex') if '/thin/' in u else ('PASS  ' + u))\n", encoding="utf-8")
     (gate_dir / "gate_crash.py").write_text("raise SystemExit('baseline missing')\n", encoding="utf-8")
     db.execute("UPDATE urls SET lastmod='2026-10-26T00:00:00+00:00' WHERE url LIKE '%/thin/' OR url LIKE '%/good-unknown/'")
+    reaudited(db)
     n_calls = len(inow.calls)
     config.SITE_GATES[base] = gate_dir / "gate_crash.py"
     submit.run(db, sites, bing_client=bng, bing_sites=bsites, indexnow_client=inow)
@@ -513,6 +523,7 @@ def main():
     check("IGNORED" in t2["/good-unknown/"]["flags"] and t2["/good-unknown/"]["bucket"] == "UNKNOWN_TO_GOOGLE",
           "an ignored URL keeps its true state but is flagged IGNORED")
     db.execute("UPDATE urls SET lastmod='2026-10-28T00:00:00+00:00' WHERE url LIKE '%/good-unknown/' OR url LIKE '%/about/'")
+    reaudited(db)
     n_calls = len(inow.calls)
     submit.run(db, sites, bing_client=bng, bing_sites=bsites, indexnow_client=inow)
     sent2 = [urlsplit(u).path for u in inow.calls[-1][3]] if len(inow.calls) > n_calls else []

@@ -2,7 +2,11 @@
 // (site:<domain>:prune|opportunities|crawl|revival|diagnosis|aeo) and each run's own log (log:<run id>, kept 14 days).
 // Streamed straight into KV (no parsing). Gzipped uploads (X-Content-Gzip: 1) are stored as-is and served with
 // Content-Encoding: gzip.
+//
+// With X-Generation: <ms timestamp> a site key is stored under its versioned key v:<generation>:<key> and answered
+// with {ref}; readers see it only once the engine commits the site (POST /api/engine/commit, lib/manifest.js).
 import { handle, json } from "../../../../lib/http.js";
+import { dropSite, GEN_RE, versioned } from "../../../../lib/manifest.js";
 
 const MAX_BYTES = 20 * 1024 * 1024;
 const RUN_LOG_TTL_S = 14 * 24 * 3600;
@@ -20,6 +24,13 @@ export const onRequestPut = handle(async ({ request, params, env }) => {
   const gzip = request.headers.get("X-Content-Gzip") === "1";
   const options = { metadata: { updated_at: new Date().toISOString(), gzip } };
   if (RUN_LOG_KEY.test(key)) options.expirationTtl = RUN_LOG_TTL_S;
+  const generation = request.headers.get("X-Generation");
+  if (SITE_KEY.test(key) && generation && GEN_RE.test(generation)) {
+    const ref = versioned(generation, key);
+    await env.DATA.put(ref, request.body, options);
+    return json({ ok: true, key, gzip, ref });
+  }
   await env.DATA.put(key, request.body, options);
+  if (SITE_KEY.test(key)) await dropSite(env, key);      // an unversioned upload of a site wins over its committed set
   return json({ ok: true, key, gzip });
 });
