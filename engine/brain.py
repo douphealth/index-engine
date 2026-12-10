@@ -34,9 +34,16 @@ def prune_targets(db, results):
 
 
 def demoted_sites(results):
-    """Sites Google has demoted as a whole: requesting indexing there cannot help (the Recovery page says so)."""
-    return {site for site, res in results.items()
-            if (((res.get("recovery") or {}).get("visibility") or {}).get("google") or {}).get("state") in DEMOTED}
+    """Sites Google appears to judge as a whole: requesting indexing there cannot help (the Recovery page says so).
+    A traffic collapse alone is never taken for such a judgment (a lost ranking, a seasonal drop or a tracking break
+    look the same in impressions); it takes the collapse AND triage's whole-site indexation judgment."""
+    from .recovery import needs_recovery
+    out = set()
+    for site, res in results.items():
+        vis = (res.get("recovery") or {}).get("visibility") or {}
+        if (vis.get("google") or {}).get("state") in DEMOTED and needs_recovery({}, res.get("diagnosis")):
+            out.add(site)
+    return out
 
 
 def link_sources(actions, results, k=3):

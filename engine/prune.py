@@ -152,6 +152,10 @@ def eligible(row, linked=frozenset()):
     d = row.get("decision")
     if d not in ("noindex", "redirect") or row.get("url") in linked:
         return None
+    if row.get("evidence_complete") is not True:      # unknown, stale or partial evidence: investigate, never prune
+        return None
+    if (row.get("hist_clicks") or 0) > 0:
+        return None
     clicks = (row.get("google_clicks_90d") or 0) + (row.get("bing_clicks") or 0)
     impr = (row.get("google_impr_90d") or 0) + (row.get("bing_impr") or 0)
     age, inbound = row.get("age_days"), row.get("inbound_links")
@@ -344,6 +348,11 @@ def apply(db, items, settings, clients, report, undo_only=False):
                 touched.add(site)
             continue
         if _resync(db, it, report):
+            continue
+        from .recovery import revalidate
+        changed = revalidate(db, it)                  # the approval may be days old: check again right before writing
+        if changed:
+            report(it["id"], "failed", f"not applied, evidence changed since it was proposed: {changed}", None)
             continue
         why = _blocked(site, wpc)
         if why:
