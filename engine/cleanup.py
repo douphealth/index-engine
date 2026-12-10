@@ -503,7 +503,11 @@ def _apply_one(db, it, wpc, auto=False):
         left = Counter(_norm_heading(x["heading"]) for x in sections(after))
         had = Counter(_norm_heading(x["heading"]) for x in sections(raw))
         if after == raw or any(left[_norm_heading(g)] >= had[_norm_heading(g)] for g in gone):
-            wpc.update(loc[0], loc[1], raw)
+            try:                                          # restore only what this save left: never another writer's text
+                wpc.update(loc[0], loc[1], raw, expect=after)
+            except wp.WriteConflict:
+                return False, ("WordPress did not store the cleaned content, and the post changed again before it could "
+                               "be restored (another editor or engine); the backup is in " + bk.name)
             return False, "WordPress did not store the cleaned content; the original was restored"
         purged = purge(db, it["site"], [it["url"]])
         seen = None

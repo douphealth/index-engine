@@ -24,7 +24,7 @@ class Folder(unittest.TestCase):
         p = mock.patch.object(config, "INTERVENTIONS_DIR", Path(self.tmp.name))
         p.start()
         self.addCleanup(p.stop)
-        for q in (mock.patch.object(coordination, "log"),):
+        for q in (mock.patch.object(coordination, "log"), mock.patch.dict("os.environ", {"INDEX_ENGINE_COORDINATION": "enforce"})):
             q.start()
             self.addCleanup(q.stop)
         self.db = new_db()
@@ -55,9 +55,15 @@ class LeaseTests(Folder):
         coordination.release(dict(a, token="someone-else"))
         self.assertIsNotNone(coordination.holder(U("p")))
 
-    def test_without_the_shared_folder_leases_are_off(self):
+    def test_without_the_shared_folder_no_lease_is_granted(self):
         with mock.patch.object(config, "INTERVENTIONS_DIR", Path(self.tmp.name) / "missing"):
+            self.assertIsNone(coordination.acquire(U("p")))
+            self.assertFalse(coordination.may_write(self.db, S, U("p"))[0])
+
+    def test_off_mode_grants_without_touching_the_folder(self):
+        with mock.patch.dict("os.environ", {"INDEX_ENGINE_COORDINATION": "off"}):
             self.assertEqual(coordination.acquire(U("p")), {})
+        self.assertFalse((Path(self.tmp.name) / "leases").exists())
 
 
 class MayWriteTests(Folder):

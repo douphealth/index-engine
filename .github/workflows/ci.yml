@@ -23,6 +23,8 @@ jobs:
       - name: Lint for real mistakes (undefined names, unused imports)
         run: ruff check engine indexengine.py tests --select F
       - run: python -m unittest discover -s tests -v
+        env:
+          INDEX_ENGINE_COORDINATION: "off"
       - run: python indexengine.py selftest
 
   dashboard:

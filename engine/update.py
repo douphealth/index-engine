@@ -124,7 +124,9 @@ class Updater:
         env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8", INDEX_ENGINE_NO_UPDATE="1",
                    INDEX_ENGINE_CREDS=str(work / "no-credentials.txt"),                # the tests never see real ones
                    INDEX_ENGINE_DASHBOARD_FILE=str(work / "no-dashboard.json"),
-                   INDEX_ENGINE_CF_TOKEN_FILE=str(work / "no-token.txt"))
+                   INDEX_ENGINE_CF_TOKEN_FILE=str(work / "no-token.txt"),
+                   INDEX_ENGINE_INTERVENTIONS_DIR=str(work / "no-interventions"),    # never the shared folder
+                   INDEX_ENGINE_COORDINATION="off")
         out = []
         try:
             for cmd in ([sys.executable, "-m", "unittest", "discover", "-s", "tests"], [sys.executable, "indexengine.py", "selftest"]):

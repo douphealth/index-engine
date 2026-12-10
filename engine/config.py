@@ -76,6 +76,15 @@ AUDIT_MAX_AGE_DAYS = 7          # re-fetch a page after this, or sooner if its s
 # A URL goes to IndexNow/Bing only on an audit this recent of the version the sitemap lists now. The audit stage
 # re-reads pages older than AUDIT_MAX_AGE_DAYS; one extra day covers a run that has not reached the page yet.
 SUBMIT_EVIDENCE_DAYS = AUDIT_MAX_AGE_DAYS + 1
+# A lastmod that is missing, unparseable or in the future says nothing about which version the audit read: such a page
+# goes out only on an audit this recent, and the audit stage re-reads the valuable ones sooner (AUDIT_UNCERTAIN_PER_RUN
+# a site per run, bounded). A lastmod more than SUBMIT_LASTMOD_SKEW_HOURS ahead of now counts as in the future.
+SUBMIT_NO_LASTMOD_DAYS = 2
+SUBMIT_LASTMOD_SKEW_HOURS = 24
+AUDIT_UNCERTAIN_PER_RUN = 50
+# A page whose text changed though its lastmod did not (its stored sketch resembles the one sent before less than
+# this) is due again, like a moved lastmod. IndexNow: submit URLs whose content was added, updated or deleted.
+SUBMIT_CHANGED_RESEMBLANCE = 0.8
 # A re-read of a page whose last full answer carried an ETag or Last-Modified asks with If-None-Match /
 # If-Modified-Since; a 304 keeps the stored audit without downloading or parsing the page (audit.fetch_page). The page
 # is downloaded in full again at least this often anyway, so a parser or feature change reaches every page.
@@ -185,8 +194,12 @@ CHURN_OWN_SAVE_MINUTES = 15     # a save this close after one of the engine's ow
 INTERVENTIONS_DIR = Path(os.environ.get("INDEX_ENGINE_INTERVENTIONS_DIR", PORTFOLIO / "Index-Engine-Interventions"))
 # Per-URL writer coordination (engine/coordination.py, contracts/): a lease is held this long at most, and a page another
 # writer changed (recorded intervention, or a save discovery saw) is left alone this long.
-COORD_LEASE_MINUTES = 30
+COORD_LEASE_MINUTES = 10      # renewed every third while a batch runs (engine/coordination.py Leases)
 COORD_COOLDOWN_HOURS = 72
+COORD_MAX_HOLD_MINUTES = 30    # contracts/lease.v1: never held longer; renewal stops then, so a hung write lets go
+# 'enforce': no site write unless the shared folder works (engine/coordination.py operational()). 'off' only for tests
+# and read-only tools (INDEX_ENGINE_COORDINATION=off).
+COORD_MODE = "enforce"
 # DataforSEO ranking history (engine/dataforseo.py): opt-in. Off unless the credential file (login on the first line,
 # password on the second) or DATAFORSEO_LOGIN and DATAFORSEO_PASSWORD exist. Paid per call: capped per calendar month.
 DATAFORSEO_FILE = Path(os.environ.get("INDEX_ENGINE_DATAFORSEO_FILE", PORTFOLIO / "Index-Engine-DataforSEO.txt"))

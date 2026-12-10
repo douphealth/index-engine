@@ -81,9 +81,21 @@ class VisibilityTests(unittest.TestCase):
         self.assertTrue(rc.needs_recovery(v, []))
 
 
+def fresh(db):
+    """Every source a prune decision needs, read a day ago (engine/recovery.py site_evidence)."""
+    now = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1)).isoformat(timespec="seconds")
+    db.execute("UPDATE perf SET gsc_at=?, bing_at=?", (now, now))
+    db.execute("INSERT OR REPLACE INTO page_trend(url, site, at) VALUES(?,?,?)", (f"https://{S}/#pull", S, now))
+    db.execute("INSERT OR REPLACE INTO inbound_links(url, site, links, at) VALUES(?,?,0,?)", (f"https://{S}/#none", S, now))
+    store.set_meta(db, S, inbound_complete=True, inbound_at=now)
+    db.execute("INSERT INTO equity_snapshots(site, start, end, rows, impr, clicks, method, status, at) "
+               "VALUES(?,?,?,1,1,0,'equity-v2','current',?)", (S, "2025-08-01", "2026-11-28", now))
+
+
 class PrunePlanTests(unittest.TestCase):
     def plan(self, db, buckets, dups=None, inbound=None, artifacts=None):
-        return {x["url"]: x for x in rc.prune_plan(db, S, buckets, dups or {}, inbound, artifacts)}
+        fresh(db)
+        return {x["url"]: x for x in rc.prune_plan(db, S, buckets, dups or {}, inbound if inbound is not None else {}, artifacts)}
 
     def test_decisions(self):
         db = new_db()

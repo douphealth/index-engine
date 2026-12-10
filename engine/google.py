@@ -374,7 +374,8 @@ def inspection_candidates(db, site, include_taxonomy=False):
         never = st is None
         out.append((0 if never else 1, -value_score(r), r["url"]))
     out.sort()
-    return [u for _, _, u in out]
+    from .recovery_queue import due_urls, interleave
+    return interleave([u for _, _, u in out], due_urls(db, site))      # recovery checks get every third slot
 
 
 def inspect_due(db, client, props, max_per_site=None, include_taxonomy=False, only_urls=None, max_workers=None):

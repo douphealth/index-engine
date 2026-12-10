@@ -268,6 +268,12 @@ def pull_inbound_links(db, client, bsites, force=False):
             log(f"[bing] {site}: GetLinkCounts failed: {str(e)[:120]}")
             continue
         now = now_iso()
+        complete = total <= INBOUND_MAX_PAGES       # a report cut at INBOUND_MAX_PAGES says nothing about unlisted pages
+        from . import store
+        store.set_meta(db, site, inbound_complete=complete, inbound_at=now, inbound_pages=total)
+        if not complete:
+            log(f"[bing] {site}: inbound-link report has {total} pages, read {INBOUND_MAX_PAGES}: pages it does not list "
+                "count as unknown, not as unlinked")
         db.execute("DELETE FROM inbound_links WHERE site=?", (site,))
         rows = [(u, site, n, now) for u, n in got.items()] or [(config.site_base(site) + "/#none", site, 0, now)]
         db.executemany("INSERT OR REPLACE INTO inbound_links(url, site, links, at) VALUES(?,?,?,?)", rows)

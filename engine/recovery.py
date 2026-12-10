@@ -188,9 +188,10 @@ def _advice(site, v, counts):
         if total and blocked / total >= 0.2:
             steps.append({"what": f"{blocked} of {total} known URLs on this site are blocked right now (noindex, redirect, canonical "
                                   "elsewhere, robots or errors). Check that this is intended before anything else."})
-        steps.append({"what": "If neither shows a cause, treat it as a site-wide quality judgment: stop requesting indexing for this site "
-                              "(it cannot help), work through the prune plan below one batch at a time, and fix the flagged pages that "
-                              "still earn impressions first.", "href": f"#/recovery?site={site}", "cta": "Prune plan"})
+        steps.append({"what": "If neither shows a cause, a site-wide quality judgment is one hypothesis, not a finding: traffic alone cannot "
+                              "prove it (lost rankings, seasonality or a tracking break look the same). Compare Search Console's "
+                              "Page indexing counts before and after the step date, fix the flagged pages that still earn "
+                              "impressions first, and treat the prune plan's 'review' rows as investigations.", "href": f"#/recovery?site={site}", "cta": "Prune plan"})
     elif b["state"] in ("collapsed", "severe_drop"):
         steps.append({"what": "Open Bing Webmaster Tools > Site Explorer and URL Inspection for a sample of lost pages; check Bing's crawl "
                               "report (Revival page) for robots blocks or server errors around the step date.",
@@ -333,15 +334,16 @@ def template_message(scan):
 
 # ---------------------------------------------------------------- prune plan
 
-def _closest(url, title, candidates):
-    """The most related page among candidates (url, title, strength) by shared title words; None when nothing shares two."""
+def _closest(url, title, candidates, min_shared=2):
+    """The most related page among candidates (url, title, strength) by shared title words; None when fewer than
+    min_shared words are shared."""
     mine = tokens(clean_title(title))
     best = None
     for u, t, strength in candidates:
         if u == url:
             continue
         shared = len(mine & tokens(clean_title(t)))
-        if shared >= 2 and (best is None or (shared, strength) > best[0]):
+        if shared >= min_shared and (best is None or (shared, strength) > best[0]):
             best = ((shared, strength), u, t)
     return (best[1], best[2]) if best else (None, None)
 
@@ -350,15 +352,66 @@ def _home(url):
     return urlsplit(url).path in ("", "/")
 
 
+# ---------------------------------------------------------------- evidence states (unknown means investigate)
+
+PERF_FRESH_DAYS = 7             # search performance older than this cannot back a destructive decision
+INBOUND_FRESH_DAYS = 21         # Bing's link report is read weekly; three missed weeks make it stale
+AUDIT_FRESH_DAYS = 8            # the page itself must have been read this recently before a rule is written
+REDIRECT_MIN_SHARED = 3         # title words a redirect target must share: a redirect must lead to the same subject
+EQUITY_KEEP_CLICKS = 1          # any click in the 16-month history makes a page a historical winner
+
+
+def _age_state(stamp, fresh_days):
+    if not stamp:
+        return "unknown"
+    age = days_since(stamp)
+    return "unknown" if age is None else ("stale" if age > fresh_days else "known")
+
+
+def site_evidence(db, site):
+    """{perf_google, perf_bing, trend, inbound, equity: 'known'|'stale'|'partial'|'unknown', at: {...}} for the site's
+    sources. A source's time is that of its last complete read: every row a performance pull stores carries the pull's
+    time, so MAX(gsc_at) is the last successful Google pull (absent rows of a fresh pull are true zeros)."""
+    r = db.execute("SELECT MAX(gsc_at), MAX(bing_at) FROM perf WHERE site=?", (site,)).fetchone()
+    t = db.execute("SELECT MAX(at) FROM page_trend WHERE site=?", (site,)).fetchone()
+    inb = db.execute("SELECT MAX(at) FROM inbound_links WHERE site=?", (site,)).fetchone()
+    from . import store
+    meta = store.get_meta(db, site)
+    try:
+        eq = db.execute("SELECT at FROM equity_snapshots WHERE site=? AND status='current' ORDER BY id DESC LIMIT 1",
+                        (site,)).fetchone()
+    except Exception:                                 # a database from before equity snapshots
+        eq = None
+    inbound = _age_state(inb[0], INBOUND_FRESH_DAYS)
+    if inbound == "known" and meta.get("inbound_complete") is not True:
+        inbound = "partial"                           # capped at INBOUND_MAX_PAGES, or read before completeness was kept
+    return {"perf_google": _age_state(r[0], PERF_FRESH_DAYS), "perf_bing": _age_state(r[1], PERF_FRESH_DAYS),
+            "trend": _age_state(t[0], PERF_FRESH_DAYS), "inbound": inbound,
+            "equity": "known" if eq is not None else "unknown",
+            "at": {"perf_google": r[0], "perf_bing": r[1], "trend": t[0], "inbound": inb[0], "equity": eq["at"] if eq else None}}
+
+
+def _missing(ev, need):
+    return [k for k in need if ev.get(k) != "known"]
+
+
+SEARCH_SOURCES = ("perf_google", "perf_bing", "trend", "equity")
+
+
 def prune_plan(db, site, buckets, dups, inbound=None, artifacts=None):
     """One decision per indexable URL of the site, with the evidence behind it. buckets: {url: (bucket, flags)} from triage;
     dups: {url: (other, overlap)}; inbound: {url: external inbound links} or None when unknown."""
+    # A missing perf/trend/equity row is a true zero only while the site's source is known (fresh, complete): see
+    # site_evidence. Otherwise the decision below is 'review' (investigate), never a destructive one.
+    sev = site_evidence(db, site)
     rows = db.execute("""SELECT u.url, u.kind, u.lastmod, u.first_seen, u.published, a.title, a.words,
                                 COALESCE(p.gsc_clicks, 0) AS gc, COALESCE(p.gsc_impr, 0) AS gi,
                                 COALESCE(p.bing_clicks, 0) AS bc, COALESCE(p.bing_impr, 0) AS bi,
-                                COALESCE(t.g_prev, 0) + COALESCE(t.b_prev, 0) AS prev_clicks
+                                COALESCE(t.g_prev, 0) + COALESCE(t.b_prev, 0) AS prev_clicks,
+                                COALESCE(e.clicks, 0) AS hist_clicks, COALESCE(e.impr, 0) AS hist_impr
                          FROM urls u LEFT JOIN audits a ON a.url=u.url LEFT JOIN perf p ON p.url=u.url
-                         LEFT JOIN page_trend t ON t.url=u.url WHERE u.site=?""", (site,)).fetchall()
+                         LEFT JOIN page_trend t ON t.url=u.url LEFT JOIN page_equity e ON e.url=u.url
+                         WHERE u.site=?""", (site,)).fetchall()
     live = [r for r in rows if r["url"] in buckets and buckets[r["url"]][0] not in BLOCKERS
             and "IGNORED" not in buckets[r["url"]][1]]
     strength = {r["url"]: 5 * (r["gc"] + r["bc"]) + 0.05 * (r["gi"] + r["bi"]) for r in live}
@@ -371,17 +424,33 @@ def prune_plan(db, site, buckets, dups, inbound=None, artifacts=None):
         flags = set(flags) | ({"TEMPLATE_ARTIFACT"} if (artifacts or {}).get(url) else set())
         clicks, impr = r["gc"] + r["bc"] + r["prev_clicks"], max(r["gi"], 0) + max(r["bi"], 0)
         age = days_since(r["published"] or r["first_seen"])
-        # Bing's report lists only pages that have links: once it has been read, a page missing from it has none.
-        links = (inbound or {}).get(url, 0 if inbound is not None else None)
+        # Bing's report lists only pages that have links: once it has been read completely, a page missing from it has
+        # none. A partial or stale report says nothing about a page it does not list.
+        listed = (inbound or {}).get(url)
+        inbound_state = sev["inbound"] if inbound is not None else "unknown"
+        links = listed if listed is not None else (0 if inbound_state == "known" else None)
         ev = {"url": url, "title": r["title"] or "", "kind": r["kind"] or "", "bucket": bucket, "flags": ",".join(sorted(flags)),
               "google_clicks_90d": r["gc"], "google_impr_90d": r["gi"], "bing_clicks": r["bc"], "bing_impr": r["bi"],
               "words": r["words"] or 0, "age_days": round(age) if age is not None else None,
               "inbound_links": links if inbound is not None else None,
-              "artifacts": (artifacts or {}).get(url, [])[:3]}
+              "artifacts": (artifacts or {}).get(url, [])[:3],
+              "hist_clicks": r["hist_clicks"], "hist_impr": r["hist_impr"],
+              "evidence": {**{k: sev[k] for k in SEARCH_SOURCES}, "inbound": inbound_state,
+                           "age": "known" if age is not None else "unknown"},
+              "evidence_at": sev["at"]}
+        missing = _missing(ev["evidence"], SEARCH_SOURCES + ("age",))
+        ev["evidence_complete"] = not missing
         dup = dups.get(url)
         quality_flags = flags & {"TRUST_RISK", "THIN", "SOFT_404", "NEAR_DUPLICATE", "TEMPLATE_ARTIFACT"}
         if _home(url) or (r["kind"] or "") in HUB_KINDS:
             d, why = "keep", "Home page or hub: it carries the site's structure."
+        elif r["hist_clicks"] >= EQUITY_KEEP_CLICKS or r["hist_impr"] >= KEEP_IMPR:
+            d, why = ("fix" if quality_flags - {"NEAR_DUPLICATE"} else "keep"), (
+                f"Earned {r['hist_clicks']} clicks and {r['hist_impr']:,} impressions on Google over the last 16 months: "
+                "a historical winner. Recover it; never prune it.")
+        elif missing:
+            d, why = "review", (f"Investigate before deciding: {', '.join(m.replace('_', ' ') for m in missing)} "
+                                "unknown or out of date, and unknown is not zero.")
         elif clicks > 0 or impr >= KEEP_IMPR:
             if quality_flags - {"NEAR_DUPLICATE"}:
                 d, why = "fix", (f"Earns search traffic ({clicks} clicks, {impr:,} impressions) but is flagged "
@@ -401,8 +470,11 @@ def prune_plan(db, site, buckets, dups, inbound=None, artifacts=None):
         elif impr < DEMAND_IMPR and (quality_flags or bucket in NOT_INDEXED):
             reason = ([f"Google: {bucket.replace('_', ' ').lower()}"] if bucket in NOT_INDEXED else []) + \
                      [f.replace("_", " ").lower() for f in sorted(quality_flags)]
-            if links:
-                tgt, tt = _closest(url, r["title"], indexed)
+            if links is None:
+                d, why = "review", (f"No search value (0 clicks, {impr} impressions; {', '.join(reason)}), but Bing's "
+                                    f"inbound-link report is {inbound_state}: investigate links before noindexing.")
+            elif links:
+                tgt, tt = _closest(url, r["title"], indexed, REDIRECT_MIN_SHARED)
                 d = "redirect" if tgt else "review"
                 why = (f"No search value (0 clicks, {impr} impressions; {', '.join(reason)}) but {links} external links point at it. "
                        + ("301 it to the closest page Google shows, so the links keep counting." if tgt else
@@ -419,6 +491,76 @@ def prune_plan(db, site, buckets, dups, inbound=None, artifacts=None):
     order = {d: i for i, d in enumerate(("fix", "noindex", "merge", "redirect", "review", "keep"))}
     out.sort(key=lambda x: (order[x["decision"]], -(x["google_impr_90d"] + x["bing_impr"]), x["url"]))
     return out
+
+
+def revalidate(db, item):
+    """Why an approved noindex or redirect must not be written now (evidence changed since it was proposed), or None.
+    Checked immediately before execution, from the database as it is now."""
+    url, site, action = item["url"], item["site"], item.get("action")
+    sev = site_evidence(db, site)
+    missing = _missing(sev, SEARCH_SOURCES)
+    if missing:
+        return f"search data not current ({', '.join(m.replace('_', ' ') for m in missing)})"
+    if _home(url):
+        return "it is the home page"
+    u = db.execute("SELECT kind, first_seen, published FROM urls WHERE url=?", (url,)).fetchone()
+    if u is None:
+        return "no longer a known page of the site"
+    if (u["kind"] or "") in HUB_KINDS:
+        return "it is a hub page"
+    age = days_since(u["published"] or u["first_seen"])
+    if age is None or age < MIN_AGE_DAYS:
+        return "its age is unknown or under 120 days"
+    p = db.execute("SELECT gsc_clicks, gsc_impr, bing_clicks, bing_impr FROM perf WHERE url=?", (url,)).fetchone()
+    if p is not None and ((p["gsc_clicks"] or 0) + (p["bing_clicks"] or 0)) > 0:
+        return "it has search clicks now"
+    if p is not None and ((p["gsc_impr"] or 0) + (p["bing_impr"] or 0)) >= DEMAND_IMPR:
+        return "it has search impressions now"
+    t = db.execute("SELECT COALESCE(g_prev,0) + COALESCE(b_prev,0) FROM page_trend WHERE url=?", (url,)).fetchone()
+    if t is not None and t[0]:
+        return "it had clicks in the previous period"
+    e = db.execute("SELECT clicks, impr FROM page_equity WHERE url=?", (url,)).fetchone()
+    if e is not None and ((e["clicks"] or 0) >= EQUITY_KEEP_CLICKS or (e["impr"] or 0) >= KEEP_IMPR):
+        return "it earned Google clicks or impressions in the last 16 months"
+    a = db.execute("SELECT checked_at, status, noindex, canonical_state, hops FROM audits WHERE url=?", (url,)).fetchone()
+    if a is None or _age_state(a["checked_at"], AUDIT_FRESH_DAYS) != "known":
+        return "the page has not been read recently"
+    if a["status"] != 200 or a["hops"]:
+        return f"the page answers {a['status']}{' with a redirect' if a['hops'] else ''}"
+    if a["noindex"]:
+        return "the page is already noindex (intentional or not: left as it is)"
+    if a["canonical_state"] != "self":
+        return f"its canonical is '{a['canonical_state'] or 'unknown'}', not the page itself"
+    tr = db.execute("SELECT bucket, flags FROM triage WHERE url=?", (url,)).fetchone()
+    if tr is None:
+        return "no current triage verdict"
+    if tr["bucket"] == "INDEXED" and not (set((tr["flags"] or "").split(",")) & {"THIN", "TRUST_RISK", "SOFT_404",
+                                                                              "NEAR_DUPLICATE", "TEMPLATE_ARTIFACT"}):
+        return "Google has indexed it and nothing flags it"
+    if db.execute("SELECT 1 FROM link_ops WHERE target=? AND status='applied' LIMIT 1", (url,)).fetchone():
+        return "the engine linked to it"
+    own = db.execute("SELECT ignored FROM owner_state WHERE url=?", (url,)).fetchone()
+    if own is not None and own["ignored"]:
+        return "the owner marked it to be left alone"
+    links = db.execute("SELECT links FROM inbound_links WHERE url=?", (url,)).fetchone()
+    if action == "noindex":
+        if sev["inbound"] != "known":
+            return f"Bing's inbound-link report is {sev['inbound']}"
+        if links is not None and links["links"]:
+            return f"{links['links']} links from other sites point at it now"
+    elif action == "redirect":
+        target = item.get("target")
+        ta = db.execute("SELECT status, noindex, canonical_state, hops, title FROM audits WHERE url=?", (target,)).fetchone() \
+            if target else None
+        if ta is None or ta["status"] != 200 or ta["noindex"] or ta["hops"] or ta["canonical_state"] != "self":
+            return "the redirect target is not a live, indexable page"
+        mine = db.execute("SELECT title FROM audits WHERE url=?", (url,)).fetchone()
+        if len(tokens(clean_title((mine or {"title": ""})["title"] or "")) & tokens(clean_title(ta["title"] or ""))) \
+                < REDIRECT_MIN_SHARED:
+            return "the redirect target is not about the same subject"
+    else:
+        return f"unknown action {action}"
+    return None
 
 
 def summarize(plan):

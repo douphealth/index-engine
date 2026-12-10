@@ -33,8 +33,8 @@ def add_pages(db, n, site=SITE, base=BASE):
         url = f"{base}/p{i:04d}/"
         db.execute("INSERT INTO urls(url, site, kind, lastmod, in_sitemap) VALUES(?,?,?,?,1)",
                    (url, site, "post", "2026-11-01T00:00:00+00:00"))
-        db.execute("INSERT INTO audits(url, checked_at, status, hops, noindex, robots_google, robots_bing, words) "
-                   "VALUES(?,?,200,0,0,1,1,500)", (url, util.now_iso()))
+        db.execute("INSERT INTO audits(url, checked_at, status, hops, noindex, robots_google, robots_bing, words, "
+                   "canonical_state) VALUES(?,?,200,0,0,1,1,500,'self')", (url, util.now_iso()))
     db.commit()
 
 

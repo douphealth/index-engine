@@ -22,11 +22,12 @@ class FreshEvidenceTests(unittest.TestCase):
             self.db.execute(m)
         self.addCleanup(self.db.close)
 
-    def page(self, n, checked_at, lastmod=None, lastmod_at_check=None):
+    def page(self, n, checked_at, lastmod=None, lastmod_at_check=None, canonical="self"):
         url = f"https://{SITE}/p{n}/"
         self.db.execute("INSERT INTO urls(url, site, kind, lastmod, in_sitemap) VALUES(?,?,'post',?,1)", (url, SITE, lastmod))
         self.db.execute("INSERT INTO audits(url, checked_at, lastmod_at_check, status, hops, noindex, robots_google, "
-                        "robots_bing, words) VALUES(?,?,?,200,0,0,1,1,500)", (url, checked_at, lastmod_at_check))
+                        "robots_bing, words, canonical_state) VALUES(?,?,?,200,0,0,1,1,500,?)",
+                        (url, checked_at, lastmod_at_check, canonical))
         return url
 
     def urls(self):

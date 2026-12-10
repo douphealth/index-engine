@@ -9,6 +9,15 @@ import indexengine as ie
 from engine import store
 
 SITE = "a.example"
+_off = patch.dict("os.environ", {"INDEX_ENGINE_COORDINATION": "off"})   # pause rules here; coordination in test_coordination*
+
+
+def setUpModule():
+    _off.start()
+
+
+def tearDownModule():
+    _off.stop()
 
 
 def memory_db():

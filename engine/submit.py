@@ -2,10 +2,17 @@
 """Stage 4 - push URLs through the channels that accept them.
 
 Rules that keep this from being spam:
-  * only URLs that are indexable right now (200, no redirect, no noindex, canonical to self, robots allow);
-  * ... on fresh evidence: an audit within SUBMIT_EVIDENCE_DAYS of the version the sitemap lists now;
-  * each URL once per channel, then again only if its lastmod moved, or (unchanged) after
-    RESUBMIT_UNCHANGED_DAYS when Bing still reports it uncrawled;
+  * only URLs that are indexable right now (200, no redirect, no noindex, robots allow) with a known canonical: to
+    itself, or none declared ('missing'); a canonical the audit could not read (NULL) is unknown and waits;
+  * ... on fresh evidence: an audit within SUBMIT_EVIDENCE_DAYS of the version the sitemap lists now. A lastmod that is
+    missing, unparseable or in the future says nothing about the version, so then the audit must be within
+    SUBMIT_NO_LASTMOD_DAYS (audit.due_rows re-reads the valuable ones that soon, a bounded number per run);
+  * each URL once per channel, then again only if its lastmod moved (never to a date in the future), its text changed
+    though its lastmod did not (the audit sketch resembles the one sent less than SUBMIT_CHANGED_RESEMBLANCE), or
+    (unchanged) after RESUBMIT_UNCHANGED_DAYS when Bing still reports it uncrawled;
+  * an accepted submission (HTTP 2xx, table submissions) is only that: crawl and index outcomes are read separately
+    (bing_info, gsc, engine/transitions.py), never inferred from it. Google has no submission channel here: URL
+    Inspection is observation, and the Indexing API is not used for articles;
   * IndexNow first (one call reaches Bing and the other IndexNow engines), the Bing API when a site
     has no IndexNow key or IndexNow refuses the batch, both with --both.
 
@@ -13,6 +20,7 @@ The Bing API gives each site a daily and a monthly allowance (100 a day for a ne
 the rest waits, and the log says how many wait and for how long; IndexNow has no such allowance.
 """
 import datetime as dt
+import json
 import os
 import re
 import sqlite3
@@ -32,13 +40,27 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32
 _INDEXABLE = """
         SELECT u.url, u.kind, u.lastmod, COALESCE(p.gsc_clicks,0) AS gsc_clicks, COALESCE(p.gsc_impr,0) AS gsc_impr,
                COALESCE(p.bing_clicks,0) AS bing_clicks, COALESCE(p.bing_impr,0) AS bing_impr, a.words,
-               b.last_crawled AS bing_crawled, a.checked_at, a.lastmod_at_check, COALESCE(e.clicks,0) AS eq_clicks, COALESCE(e.impr,0) AS eq_impr, e.start AS eq_start, e.end AS eq_end
+               b.last_crawled AS bing_crawled, a.checked_at, a.lastmod_at_check, a.sketch, a.canonical_state,
+               COALESCE(e.clicks,0) AS eq_clicks, COALESCE(e.impr,0) AS eq_impr, e.start AS eq_start, e.end AS eq_end
         FROM urls u JOIN audits a ON a.url=u.url LEFT JOIN perf p ON p.url=u.url LEFT JOIN bing_info b ON b.url=u.url
         LEFT JOIN page_equity e ON e.url=u.url
         LEFT JOIN owner_state o ON o.url=u.url
         WHERE u.site=? AND (u.in_sitemap=1 OR u.in_wp=1) AND a.status=200 AND a.hops=0 AND a.noindex=0
               AND COALESCE(o.ignored, 0)=0
-              AND a.robots_bing=1 AND COALESCE(a.canonical_state,'') != 'other'"""
+              AND a.robots_bing=1 AND a.canonical_state IN ('self', 'missing')"""
+
+
+def lastmod_state(lastmod, now=None):
+    """'ok', 'missing', 'invalid' (not a date) or 'future' (more than SUBMIT_LASTMOD_SKEW_HOURS ahead)."""
+    if not lastmod or not str(lastmod).strip():
+        return "missing"
+    lm = parse_ts(lastmod)
+    if lm is None:
+        return "invalid"
+    now = now or dt.datetime.now(dt.timezone.utc)
+    if lm > now + dt.timedelta(hours=config.SUBMIT_LASTMOD_SKEW_HOURS):
+        return "future"
+    return "ok"
 
 
 def fresh_evidence(r, now=None):
@@ -47,10 +69,10 @@ def fresh_evidence(r, now=None):
     if not checked:
         return False
     now = now or dt.datetime.now(dt.timezone.utc)
-    if now - checked > dt.timedelta(days=config.SUBMIT_EVIDENCE_DAYS):
+    if checked > now + dt.timedelta(minutes=5) or now - checked > dt.timedelta(days=config.SUBMIT_EVIDENCE_DAYS):
         return False
-    if not r["lastmod"]:
-        return True
+    if lastmod_state(r["lastmod"], now) != "ok":     # the sitemap cannot say which version was read: only a very recent read
+        return now - checked <= dt.timedelta(days=config.SUBMIT_NO_LASTMOD_DAYS)
     if r["lastmod_at_check"] is not None:
         return r["lastmod"] == r["lastmod_at_check"]
     lm = parse_ts(r["lastmod"])                 # an audit row from before lastmod_at_check was stored
@@ -96,7 +118,7 @@ def _latest_successes(db, rows, channel):
         query = f"""
             WITH requested(url) AS (VALUES {placeholders})
             SELECT requested.url AS requested_url, s.rowid AS submission_rowid,
-                   s.submitted_at, s.lastmod
+                   s.submitted_at, s.lastmod, s.content_sig
             FROM requested LEFT JOIN submissions s ON s.rowid=(
                 SELECT rowid FROM submissions
                 WHERE url=requested.url AND channel={channel_sql} AND http_status BETWEEN 200 AND 299
@@ -108,9 +130,29 @@ def _latest_successes(db, rows, channel):
     return latest
 
 
-def due(db, rows, channel):
+def _sketch(text):
+    try:
+        v = json.loads(text) if text else None
+    except ValueError:
+        return None
+    return v if isinstance(v, list) and v else None
+
+
+def resemblance(a, b):
+    """Estimated Jaccard resemblance of two bottom-k sketches (audit.sketch), or None when either is unknown."""
+    a, b = _sketch(a), _sketch(b)
+    if not a or not b:
+        return None
+    k = min(len(a), len(b))
+    union = sorted(set(a) | set(b))[:k]
+    both = set(a) & set(b)
+    return sum(1 for h in union if h in both) / k
+
+
+def due(db, rows, channel, now=None):
     rows = list(rows)
     latest = _latest_successes(db, rows, channel)
+    now = now or dt.datetime.now(dt.timezone.utc)
     out = []
     for r in rows:
         # Within each tier, URLs Bing has never shown come first: on a tight quota they gain the most.
@@ -120,7 +162,9 @@ def due(db, rows, channel):
             out.append((0, shown, -value_score(r), r["url"], r["lastmod"]))
             continue
         lm_new, lm_old = parse_ts(r["lastmod"]), parse_ts(last["lastmod"])
-        if lm_new and (lm_old is None or lm_new > lm_old):
+        moved = lastmod_state(r["lastmod"], now) == "ok" and lm_new and (lm_old is None or lm_new > lm_old)
+        same = resemblance(_get(r, "sketch"), _get(last, "content_sig"))
+        if moved or (same is not None and same < config.SUBMIT_CHANGED_RESEMBLANCE):
             out.append((1, shown, -value_score(r), r["url"], r["lastmod"]))
         elif not shown and not r["bing_crawled"] and (days_since(last["submitted_at"]) or 0) >= config.RESUBMIT_UNCHANGED_DAYS:
             out.append((2, shown, -value_score(r), r["url"], r["lastmod"]))
@@ -161,10 +205,18 @@ def site_gate(site, items):
     return passed
 
 
-def _record(db, items, channel, code):
+def _get(row, k):
+    try:
+        return row[k]
+    except (IndexError, KeyError):
+        return None
+
+
+def _record(db, items, channel, code, sigs=None):
     now = now_iso()
-    db.executemany("INSERT INTO submissions(url, channel, submitted_at, lastmod, http_status) VALUES(?,?,?,?,?)",
-                   [(u, channel, now, lm, code) for u, lm in items])
+    sigs = sigs or {}
+    db.executemany("INSERT INTO submissions(url, channel, submitted_at, lastmod, http_status, content_sig) "
+                   "VALUES(?,?,?,?,?,?)", [(u, channel, now, lm, code, sigs.get(u)) for u, lm in items])
     db.commit()
 
 
@@ -204,6 +256,7 @@ def run(db, sites, bing_client=None, bing_sites=None, indexnow_client=None, dry_
     for site in sites:
         cands = _candidates(db, site, include_taxonomy)
         rows = [r for r in cands if fresh_evidence(r)]
+        sigs = {r["url"]: r["sketch"] for r in rows}
         held = len(cands) - len(rows)
         if held:
             log(f"[submit] {site}: {held} pages wait for a fresh audit before they are submitted")
@@ -224,7 +277,7 @@ def run(db, sites, bing_client=None, bing_sites=None, indexnow_client=None, dry_
                 log(f"[submit] {site}: would send {len(items)} URLs to IndexNow")
             elif items:
                 code, text = indexnow_client.submit(host, k, loc, [u for u, _ in items])
-                _record(db, items, "indexnow", code)
+                _record(db, items, "indexnow", code, sigs)
                 ok = code in (200, 202)
                 log(f"[submit] {site}: IndexNow {len(items)} URLs -> HTTP {code}{'' if ok else ' ' + text}")
                 if code == 403:
@@ -270,7 +323,7 @@ def run(db, sites, bing_client=None, bing_sites=None, indexnow_client=None, dry_
                 for i in range(0, len(items), config.BING_BATCH):
                     chunk = items[i:i + config.BING_BATCH]
                     code, text = bing_client.submit(burl, [u for u, _ in chunk])
-                    _record(db, chunk, "bing", code)
+                    _record(db, chunk, "bing", code, sigs)
                     if code != 200:
                         log(f"[submit] {site}: Bing SubmitUrlBatch HTTP {code} {text} - stopping")
                         break

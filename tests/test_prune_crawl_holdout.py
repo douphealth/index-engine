@@ -28,7 +28,7 @@ def new_db():
 
 def plan_row(**kw):
     row = {"url": U, "decision": "noindex", "google_clicks_90d": 0, "bing_clicks": 0, "google_impr_90d": 3, "bing_impr": 2,
-           "age_days": 400, "inbound_links": 0, "why": "No search value.", "title": "Old post"}
+           "age_days": 400, "inbound_links": 0, "why": "No search value.", "title": "Old post", "evidence_complete": True}
     row.update(kw)
     return row
 
@@ -39,7 +39,8 @@ class EligibleTest(unittest.TestCase):
 
     def test_anything_doubtful_is_left_to_the_recovery_page(self):
         for kw in ({"bing_clicks": 1}, {"google_impr_90d": 25}, {"age_days": 90}, {"age_days": None},
-                   {"inbound_links": None}, {"inbound_links": 2}, {"decision": "review"}, {"decision": "merge"}):
+                   {"inbound_links": None}, {"inbound_links": 2}, {"decision": "review"}, {"decision": "merge"},
+                   {"evidence_complete": False}, {"evidence_complete": None}, {"hist_clicks": 4}):
             self.assertIsNone(prune.eligible(plan_row(**kw)), kw)
 
     def test_a_page_the_engine_linked_to_is_not_pruned(self):
@@ -156,8 +157,9 @@ class ApplyTest(unittest.TestCase):
         self.report = lambda *a: self.reports.append(a)
 
     def run_apply(self, items, wpc, live=(True, True)):
+        # The write mechanics; execution-time revalidation is tested in tests/test_prune_evidence.py.
         with patch.object(prune, "live_state", return_value=live), patch("engine.links.purge", return_value="purged"), \
-                patch("engine.links._log_change"):
+                patch("engine.links._log_change"), patch("engine.recovery.revalidate", return_value=None):
             return prune.apply(self.db, items, {}, {S: wpc}, self.report)
 
     def test_only_approved_rows_are_applied(self):
@@ -208,7 +210,7 @@ class ApplyTest(unittest.TestCase):
         wpc = FakeWP()
         items = [{"id": f"{i:016x}", "site": S, "url": U, "action": "noindex", "status": "approved"} for i in range(3)]
         with patch.object(prune, "live_state", return_value=(True, True)), patch("engine.links.purge", return_value="x"), \
-                patch("engine.links._log_change"):
+                patch("engine.links._log_change"), patch("engine.recovery.revalidate", return_value=None):
             prune.apply(self.db, items, {"prunes_per_site_per_day": 2}, {S: wpc}, self.report)
         self.assertEqual(sum(1 for r in self.reports if r[1] == "applied"), 2)
 

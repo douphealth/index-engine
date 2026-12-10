@@ -51,6 +51,16 @@ def collapsed_google(db, site):
                    (site, day, "google", 0, 400 if k < 300 else 3))
 
 
+def fresh_evidence(db, site):
+    """Search data, Bing's complete link report and the 16-month history all read for the site a day ago (a prune
+    decision needs every one of them: engine/recovery.py site_evidence)."""
+    db.execute("INSERT INTO perf(url, site, gsc_at, bing_at) VALUES(?,?,?,?)", (f"https://{site}/#pull", site, iso(1), iso(1)))
+    db.execute("INSERT INTO page_trend(url, site, at) VALUES(?,?,?)", (f"https://{site}/#pull", site, iso(1)))
+    store.set_meta(db, site, inbound_complete=True, inbound_at=iso(1))
+    db.execute("INSERT INTO equity_snapshots(site, start, end, rows, impr, clicks, method, status, at) "
+               "VALUES(?,?,?,1,1,0,'equity-v2','current',?)", (site, "2025-08-01", "2026-11-28", iso(1)))
+
+
 class PipelineSkipsPrunedPages(unittest.TestCase):
     def setUp(self):
         self.db = memory_db()
@@ -62,6 +72,7 @@ class PipelineSkipsPrunedPages(unittest.TestCase):
         self.young = [add_page(db, A, f"/ceramic-planter-drainage-{i}/", f"Ceramic Planter Drainage Tip {i}", age=30)
                       for i in range(4)]
         db.execute("INSERT INTO inbound_links(url, site, links, at) VALUES(?,?,5,?)", (f"https://{A}/", A, iso(1)))
+        fresh_evidence(db, A)
         self.demoted = [add_page(db, B, f"/b{i}/", f"Bird Feeder Guide {i}", age=30) for i in range(4)]
         collapsed_google(db, B)
         db.commit()
@@ -82,12 +93,13 @@ class PipelineSkipsPrunedPages(unittest.TestCase):
         self.assertNotIn(self.pruned, listed)
         self.assertTrue(set(self.young) & listed)
 
-    def test_no_request_actions_on_a_site_google_has_demoted(self):
+    def test_a_traffic_collapse_alone_does_not_stop_requests(self):
+        # Changed in the recovery-safety pass: impressions alone cannot prove Google judged the whole site (a lost
+        # ranking or a tracking break look the same), so requests stay; with triage's whole-site judgment they stop
+        # (Pieces.test_demoted_sites_need_googles_indexation_verdict_too).
         results, intel = self.analyze()
         self.assertEqual(results[B]["recovery"]["visibility"]["google"]["state"], "collapsed")
-        self.assertEqual([a for a in intel["actions"] if a["site"] == B and a["action"] == "request"], [])
-        self.assertTrue([a for a in intel["actions"] if a["site"] == B], "other work on the site is still offered")
-        self.assertEqual(results[B]["manual"], [])
+        self.assertTrue([a for a in intel["actions"] if a["site"] == B and a["action"] == "request"])
 
     def test_add_links_actions_carry_anchor_status_and_sources(self):
         _, intel = self.analyze()
@@ -109,9 +121,9 @@ class Pieces(unittest.TestCase):
 
     def test_prune_targets_follow_the_prune_queue_rules(self):
         plan = [{"url": "https://a.test/x/", "decision": "noindex", "google_clicks_90d": 0, "bing_clicks": 0,
-                 "google_impr_90d": 2, "bing_impr": 0, "age_days": 300, "inbound_links": 0},
+                 "google_impr_90d": 2, "bing_impr": 0, "age_days": 300, "inbound_links": 0, "evidence_complete": True},
                 {"url": "https://a.test/y/", "decision": "noindex", "google_clicks_90d": 0, "bing_clicks": 0,
-                 "google_impr_90d": 2, "bing_impr": 0, "age_days": 300, "inbound_links": None},     # links unknown: no proposal
+                 "google_impr_90d": 2, "bing_impr": 0, "age_days": 300, "inbound_links": None, "evidence_complete": True},     # links unknown: no proposal
                 {"url": "https://a.test/z/", "decision": "keep"}]
         results = {A: {"recovery": {"plan": plan}}, "gearuptofit.com": {"recovery": {"plan": [dict(plan[0], url="https://gearuptofit.com/x/")]}}}
         self.db.execute("INSERT INTO prune_ops(id, site, url, action, status, applied_at) VALUES('p', ?, 'https://a.test/done/', "
@@ -120,10 +132,12 @@ class Pieces(unittest.TestCase):
             got = brain.prune_targets(self.db, results)
         self.assertEqual(got, {"https://a.test/x/", "https://a.test/done/"}, "gearuptofit.com has no prune queue")
 
-    def test_demoted_sites_use_googles_own_verdict(self):
-        vis = lambda g, b: {"recovery": {"visibility": {"google": {"state": g}, "bing": {"state": b}}}}  # noqa: E731
+    def test_demoted_sites_need_googles_indexation_verdict_too(self):
+        judged = [("site", "Google has made a judgment about the whole site: most pages crawled, not indexed")]
+        vis = lambda g, b, d=judged: {"recovery": {"visibility": {"google": {"state": g}, "bing": {"state": b}}},  # noqa: E731
+                                      "diagnosis": d}
         results = {"g": vis("collapsed", "stable"), "s": vis("severe_drop", "growing"), "both": vis("collapsed", "collapsed"),
-                   "bing-only": vis("stable", "collapsed"), "none": {}}
+                   "bing-only": vis("stable", "collapsed"), "none": {}, "traffic-only": vis("collapsed", "stable", [])}
         self.assertEqual(brain.demoted_sites(results), {"g", "s", "both"})
 
     def rows(self, n, site=A, last_crawl=None):

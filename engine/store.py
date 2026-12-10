@@ -273,6 +273,15 @@ MIGRATIONS = [
     "ALTER TABLE equity_probe ADD COLUMN canonical TEXT",
     "ALTER TABLE equity_probe ADD COLUMN canonical_state TEXT",
     "ALTER TABLE equity_probe ADD COLUMN error TEXT",
+    "ALTER TABLE submissions ADD COLUMN content_sig TEXT",          # the audit sketch of the text that was sent
+    # Recovery P1: each stage of each run (runtime.py reads it): where a run spends its time, and where it stopped.
+    "CREATE TABLE IF NOT EXISTS run_stages(run_id INT, stage TEXT, started_at TEXT, finished_at TEXT, status TEXT, "
+    "error_class TEXT)",
+    "CREATE INDEX IF NOT EXISTS run_stages_run ON run_stages(run_id)",
+    # Recovery P1: one row per valuable URL Google does not index, with why, what to do and how success is judged.
+    "CREATE TABLE IF NOT EXISTS recovery_items(url TEXT PRIMARY KEY, site TEXT, reason TEXT, confidence TEXT, "
+    "evidence_at TEXT, action TEXT, dependency TEXT, owner TEXT, next_check TEXT, success TEXT, score REAL, rank INT, "
+    "updated_at TEXT)",
 ]
 
 # connect() used to run SCHEMA and every MIGRATION on each call (41 calls across the engine, each one 36+ ALTERs that
