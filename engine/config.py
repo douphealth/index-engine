@@ -76,6 +76,15 @@ AUDIT_MAX_AGE_DAYS = 7          # re-fetch a page after this, or sooner if its s
 # A URL goes to IndexNow/Bing only on an audit this recent of the version the sitemap lists now. The audit stage
 # re-reads pages older than AUDIT_MAX_AGE_DAYS; one extra day covers a run that has not reached the page yet.
 SUBMIT_EVIDENCE_DAYS = AUDIT_MAX_AGE_DAYS + 1
+# A lastmod that is missing, unparseable or in the future says nothing about which version the audit read: such a page
+# goes out only on an audit this recent, and the audit stage re-reads the valuable ones sooner (AUDIT_UNCERTAIN_PER_RUN
+# a site per run, bounded). A lastmod more than SUBMIT_LASTMOD_SKEW_HOURS ahead of now counts as in the future.
+SUBMIT_NO_LASTMOD_DAYS = 2
+SUBMIT_LASTMOD_SKEW_HOURS = 24
+AUDIT_UNCERTAIN_PER_RUN = 50
+# A page whose text changed though its lastmod did not (its stored sketch resembles the one sent before less than
+# this) is due again, like a moved lastmod. IndexNow: submit URLs whose content was added, updated or deleted.
+SUBMIT_CHANGED_RESEMBLANCE = 0.8
 # A re-read of a page whose last full answer carried an ETag or Last-Modified asks with If-None-Match /
 # If-Modified-Since; a 304 keeps the stored audit without downloading or parsing the page (audit.fetch_page). The page
 # is downloaded in full again at least this often anyway, so a parser or feature change reaches every page.

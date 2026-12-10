@@ -504,11 +504,17 @@ def due_rows(db, sites, force=False, max_per_site=None, held=None):
     publishes more new pages each day than one run takes would otherwise never have a stale page read again. `held`,
     when given, receives {site: pages left for later runs}."""
     rows = db.execute(f"""SELECT u.url, u.site, u.lastmod, u.in_sitemap, a.checked_at, a.lastmod_at_check, a.error, a.status,
-                                 a.failed_since
-                          FROM urls u LEFT JOIN audits a ON a.url=u.url
+                                 a.failed_since, a.noindex, a.hops,
+                                 (COALESCE(e.clicks,0) + COALESCE(e.impr,0) + COALESCE(p.gsc_impr,0) + COALESCE(p.bing_impr,0)) > 0
+                                     OR NOT EXISTS (SELECT 1 FROM submissions s WHERE s.url=u.url
+                                                    AND s.http_status BETWEEN 200 AND 299) AS worth
+                          FROM urls u LEFT JOIN audits a ON a.url=u.url LEFT JOIN page_equity e ON e.url=u.url
+                          LEFT JOIN perf p ON p.url=u.url
                           WHERE (u.in_sitemap=1 OR u.in_wp=1) AND u.site IN ({','.join('?' * len(sites))})""",
                       list(sites)).fetchall()
     now = dt.datetime.now(dt.timezone.utc)
+    from .submit import lastmod_state
+    uncertain_left = defaultdict(lambda: config.AUDIT_UNCERTAIN_PER_RUN)
     back_at = {s: parse_ts(store.get_meta(db, s).get("audit_back_at")) for s in sites}
     per_site = defaultdict(list)
     for r in rows:
@@ -523,7 +529,15 @@ def due_rows(db, sites, force=False, max_per_site=None, held=None):
                 continue                                    # too soon: the site gets its time to recover
         broken_listed = (r["in_sitemap"] and not failed and age is not None and status is not None
                          and 400 <= status < 500 and age >= config.AUDIT_RECHECK_BROKEN_DAYS)
-        if force or failed or broken_listed or age is None or age > config.AUDIT_MAX_AGE_DAYS or changed:
+        # Recovery P0: a page that looks indexable but whose lastmod cannot date the version (missing, unparseable, in
+        # the future) is submitted only on a read within SUBMIT_NO_LASTMOD_DAYS; the valuable or never-accepted ones
+        # are read that often, AUDIT_UNCERTAIN_PER_RUN a site per run at most.
+        uncertain = (not failed and age is not None and age > config.SUBMIT_NO_LASTMOD_DAYS and status == 200
+                     and not r["noindex"] and not r["hops"] and r["worth"]
+                     and lastmod_state(r["lastmod"], now) != "ok" and uncertain_left[r["site"]] > 0)
+        if uncertain and not (force or broken_listed or age > config.AUDIT_MAX_AGE_DAYS or changed):
+            uncertain_left[r["site"]] -= 1
+        if force or failed or broken_listed or age is None or age > config.AUDIT_MAX_AGE_DAYS or changed or uncertain:
             first = (failed or broken_listed) and _first_failure(r["failed_since"], r["checked_at"])
             prio = FAILED if first else NEW if age is None else AGAIN
             per_site[r["site"]].append((prio, r["checked_at"] or "", r["url"], r["site"], r["lastmod"]))

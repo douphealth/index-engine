@@ -273,6 +273,7 @@ MIGRATIONS = [
     "ALTER TABLE equity_probe ADD COLUMN canonical TEXT",
     "ALTER TABLE equity_probe ADD COLUMN canonical_state TEXT",
     "ALTER TABLE equity_probe ADD COLUMN error TEXT",
+    "ALTER TABLE submissions ADD COLUMN content_sig TEXT",          # the audit sketch of the text that was sent
 ]
 
 # connect() used to run SCHEMA and every MIGRATION on each call (41 calls across the engine, each one 36+ ALTERs that

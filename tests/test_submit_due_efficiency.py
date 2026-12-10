@@ -40,7 +40,7 @@ def database():
     db = sqlite3.connect(':memory:')
     db.row_factory = sqlite3.Row
     db.executescript('''CREATE TABLE submissions(url TEXT, channel TEXT, submitted_at TEXT,
-                                                lastmod TEXT, http_status INT);
+                                                lastmod TEXT, http_status INT, content_sig TEXT);
                         CREATE INDEX sub_url ON submissions(url, channel);''')
     return db
 
@@ -67,7 +67,7 @@ def synthetic(db, count, seed=100):
                             rng.choice([None, 'bad', '2024-01-01', '2025-01-01', '2026-01-01']),
                             rng.choice([None, 'invalid', '2024-01-01', '2025-01-01', '2026-01-01']),
                             rng.choice([199, 200, 202, 299, 300, 403, None])))
-    db.executemany('INSERT INTO submissions VALUES(?,?,?,?,?)', records)
+    db.executemany('INSERT INTO submissions(url, channel, submitted_at, lastmod, http_status) VALUES(?,?,?,?,?)', records)
     return rows
 
 
@@ -107,7 +107,7 @@ class DueEfficiencyTests(unittest.TestCase):
             ('nulltime', 'indexnow', None, '2025-01-01', 200),
             ('failed', 'indexnow', '2026-01-01', None, 199),
         ]
-        self.db.executemany('INSERT INTO submissions VALUES(?,?,?,?,?)', records)
+        self.db.executemany('INSERT INTO submissions(url, channel, submitted_at, lastmod, http_status) VALUES(?,?,?,?,?)', records)
         rows = [row('tie'), row('changed'), row('old'), row('shown', bing_impr=1),
                 row('crawled', bing_crawled='2025-01-01'), row('badtime'), row('nulltime'),
                 row('failed'), row('new'), row('new')]
@@ -144,7 +144,7 @@ class DueEfficiencyTests(unittest.TestCase):
     def test_one_variable_limit_quotes_channel(self):
         channel = "index'now\x00Ω"
         rows = [row('a'), row('b')]
-        self.db.execute('INSERT INTO submissions VALUES(?,?,?,?,?)', ('a', channel, '2026-01-01', '2025-01-01', 200))
+        self.db.execute('INSERT INTO submissions(url, channel, submitted_at, lastmod, http_status) VALUES(?,?,?,?,?)', ('a', channel, '2026-01-01', '2025-01-01', 200))
         expected = original_due(self.db, rows, channel)
         self.db.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 1)
         self.assertEqual(submit.due(self.db, rows, channel), expected)
@@ -152,7 +152,7 @@ class DueEfficiencyTests(unittest.TestCase):
     def test_rate_threshold_and_sort_order(self):
         rows = [row('not-yet'), row('at-boundary'), row('shown', bing_impr=1),
                 row('higher-value', bing_clicks=2), row('lower-value', bing_clicks=1)]
-        self.db.executemany('INSERT INTO submissions VALUES(?,?,?,?,?)', [
+        self.db.executemany('INSERT INTO submissions(url, channel, submitted_at, lastmod, http_status) VALUES(?,?,?,?,?)', [
             ('not-yet', 'bing', '2026-09-27T00:00:01+00:00', '2025-01-01', 200),
             ('at-boundary', 'bing', '2026-09-27T00:00:00+00:00', '2025-01-01', 200),
             ('shown', 'bing', '2026-09-27T00:00:00+00:00', '2025-01-01', 200),
