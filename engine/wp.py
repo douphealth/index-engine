@@ -295,7 +295,10 @@ class WPClient:
         engine's helper is installed and says so). For changes that are not content changes (one internal link, its
         undo): Google asks for a page's date to move only with a substantial change, and SEO plugins copy the modified
         date into the sitemap lastmod and dateModified."""
-        from . import sharedlocks
+        from . import runner, sharedlocks
+        blocked = runner.writes_blocked()
+        if blocked:                         # the fence at the write boundary: a runner that lost its lease saves nothing
+            raise LockRefused(f"{typ}/{pid}: {blocked}; nothing was saved")
         try:
             with sharedlocks.guard(url, expect) as g:
                 if expect is not None:
@@ -306,6 +309,9 @@ class WPClient:
                 if keep_modified and "keep_modified" in self.helper_features():
                     body["aeo_keep_modified"] = True
                 g.check()                       # the token is still ours, right before the save
+                blocked = runner.writes_blocked()
+                if blocked:
+                    raise sharedlocks.Refused(f"{blocked}; nothing was saved")
                 return self._call("POST", f"{typ}/{pid}", json=body)
         except sharedlocks.Refused as e:
             raise LockRefused(str(e)) from None

@@ -116,7 +116,24 @@ class Import(unittest.TestCase):
             pc.reset_cache()
             kept, used = pc.filter_inspections(db, S, [U("a")], fetch=self.fetcher(files), now=NOW)
             self.assertEqual(kept, [U("a")], files)
-            self.assertEqual(used, 0)
+            self.assertEqual(used, pc.UNKNOWN_HOLDBACK, "an unknown spend is held back, not read as zero")
+
+    def test_a_file_naming_another_engine_or_too_old_is_unknown(self):
+        claim = [{"kind": "inspect", "url": U("a"), "day": at(1)[:10]}]
+        foreign = json.loads(sibling_file(S, claim))
+        foreign["repo"] = "douphealth/amazon-optimization"
+        stale = json.loads(sibling_file(S, claim))
+        stale["updated"] = (dt.datetime.now(UTC) - dt.timedelta(days=pc.MAX_FILE_AGE_DAYS + 1)).date().isoformat()
+        for doc in (foreign, stale):
+            self.assertIsNone(pc.parse(json.dumps(doc), "douphealth/aeo-optimization", S))
+        fresh = json.loads(sibling_file(S, claim))
+        fresh["updated"] = dt.datetime.now(UTC).date().isoformat()
+        self.assertIsNotNone(pc.parse(json.dumps(fresh), "douphealth/aeo-optimization", S))
+
+    def test_fresh_pages_are_never_skipped_but_sibling_spend_still_counts(self):
+        fetch = self.fetcher({"douphealth/aeo-optimization": sibling_file(S, [], usage={"inspect": {NOW.date().isoformat(): 40}}),
+                              "douphealth/amazon-optimization": (500, "")})
+        self.assertEqual(pc.sibling_spend(S, fetch=fetch, now=NOW), 40 + pc.UNKNOWN_HOLDBACK)
 
     def test_coordination_off_reads_nothing(self):
         with mock.patch.dict("os.environ", {"INDEX_ENGINE_COORDINATION": "off"}), \

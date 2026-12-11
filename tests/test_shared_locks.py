@@ -159,6 +159,15 @@ class Update(Base):
         self.assertIsInstance(cm.exception, wp.LockRefused)
         self.assertEqual(c._call.call_count, 1, "nothing saved while ACE holds the page")
 
+    def test_a_runner_that_lost_its_lease_saves_nothing(self):
+        from engine import runner
+        self.env("observe", url=False)
+        c = self.client()
+        with mock.patch.object(runner, "writes_blocked", return_value="the runner lease was taken by another runner"):
+            with self.assertRaises(wp.LockRefused):
+                c.update(5, "posts", "new", expect="old", url=URL)
+        self.assertEqual(c._call.call_count, 0)
+
     def test_update_without_a_url_or_store_behaves_as_before(self):
         self.env("observe", url=False)
         c = self.client()

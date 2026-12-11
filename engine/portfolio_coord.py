@@ -43,6 +43,8 @@ TIMEOUT = (5, 20)
 MAX_BYTES = 8_000_000
 CACHE_S = 600
 FETCH_WORKERS = 8
+UNKNOWN_HOLDBACK = 100           # inspection calls held back per sibling whose spend is unknown today
+MAX_FILE_AGE_DAYS = 7           # a sibling file older than this is unknown, not "nothing spent"
 UTC = dt.timezone.utc
 
 _lock = threading.Lock()
@@ -187,6 +189,12 @@ def parse(text, repo, domain):
     dom = _dom(domain)
     if not isinstance(doc, dict) or doc.get("schema") != SCHEMA or _dom(str(doc.get("domain") or "")) != dom:
         return None
+    if doc.get("repo") not in (None, repo):            # a file that names another engine is not this sibling's word
+        return None
+    upd = str(doc.get("updated") or "")[:10]
+    oldest = (dt.datetime.now(UTC) - dt.timedelta(days=MAX_FILE_AGE_DAYS)).date().isoformat()
+    if upd and upd < oldest:
+        return None                                     # stale: its usage and claims say nothing about today
     seen = {}
     for c in doc.get("claims") or []:
         if not isinstance(c, dict) or c.get("kind") != "inspect" or c.get("exact") is False:
@@ -301,6 +309,22 @@ def sibling_view(domain, fetch=None, now=None):
     return view
 
 
+def _spend(view):
+    """Calls the siblings spent on the property today, with UNKNOWN_HOLDBACK for each sibling whose file could not be
+    read or trusted: an unknown spend is not a zero spend. A sibling that publishes nothing for the site (404) holds
+    nothing back."""
+    return sum(view["used_today"].values()) + UNKNOWN_HOLDBACK * len(view.get("unknown") or [])
+
+
+def sibling_spend(site, fetch=None, now=None):
+    try:
+        view = sibling_view(site, fetch=fetch, now=now)
+    except Exception as e:
+        log(f"[coord] {site}: sibling spend not read ({type(e).__name__}); holding back {UNKNOWN_HOLDBACK * len(SIBLINGS)}")
+        return UNKNOWN_HOLDBACK * len(SIBLINGS)
+    return 0 if view.get("off") else _spend(view)
+
+
 def filter_inspections(db, site, cands, fetch=None, now=None):
     """(the candidates to inspect, inspection calls siblings spent on the property today). A candidate is skipped when
     a sibling inspected it within SIBLING_INSPECT_DAYS and this engine's own last inspection is under OWN_FRESH_DAYS
@@ -311,8 +335,8 @@ def filter_inspections(db, site, cands, fetch=None, now=None):
         view = sibling_view(site, fetch=fetch, now=now)
     except Exception as e:
         log(f"[coord] {site}: sibling claims not read ({type(e).__name__}); nothing skipped")
-        return cands, 0
-    used = sum(view["used_today"].values())
+        return cands, UNKNOWN_HOLDBACK * len(SIBLINGS)
+    used = 0 if view.get("off") else _spend(view)
     if not view["inspected"]:
         return cands, used
     t = now or dt.datetime.now(UTC)

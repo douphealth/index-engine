@@ -51,9 +51,10 @@ class Lease:
     """What this process knows about its runner lease. ok: it may work. legacy: no lease system (see the module doc)."""
 
     def __init__(self, ok, why=None, fence=None, legacy=False, dash=None, ttl_s=TTL_S, primary=None, holder=None,
-                 previous=None):
+                 previous=None, hosted_policy="off"):
         self.ok, self.why, self.fence, self.legacy = ok, why, fence, legacy
         self.previous = previous         # the holder before this one, as the dashboard saw it (statebackup.continuity)
+        self.hosted_policy = hosted_policy
         self.dash, self.ttl_s, self.primary, self.holder = dash, ttl_s, primary, holder
         self.id, self.kind = runner_id(), runner_kind()
         self.lost = None
@@ -132,7 +133,7 @@ def take(dash, settings, ttl_s=TTL_S):
         dash.set_fence(rid, lease["fence"])
         prev = body.get("previous") if isinstance(body.get("previous"), dict) else None
         CURRENT = Lease(True, fence=lease["fence"], dash=dash, ttl_s=ttl_s, primary=body.get("primary"),
-                        previous=prev).start()
+                        previous=prev, hosted_policy=hosted_policy).start()
         log(f"[runner] {rid} ({kind}) holds the runner lease, fence {lease['fence']}"
             + ("" if body.get("primary") else " as the standby: the primary has not run for 30 minutes"))
         return CURRENT
@@ -175,11 +176,21 @@ def _ledger():
     return c.dash if c is not None and c.ok and not c.legacy and c.dash is not None else None
 
 
+def ledger_required():
+    """True when another runner of this engine may spend the same quota (a hosted runner exists, or this is one):
+    the shared ledger is then the only count that sees both, and quota-consuming calls fail closed without it."""
+    c = CURRENT
+    return bool(c is not None and c.ok and not c.legacy and (c.kind == "hosted" or c.hosted_policy in ("standby", "primary")))
+
+
 def reserve(op, prop, day, want, limit, ttl_s=3 * 3600):
-    """Reserve `want` calls of `op` on `prop` for `day` in the shared ledger. -> {"id", "granted"} or None when there is
-    no ledger to ask (then the caller keeps its local count). A failed call is None too: an overrun costs only a 429."""
+    """Reserve `want` calls of `op` on `prop` for `day` in the shared ledger. -> {"id", "granted"}, or None when there
+    is no ledger to ask and none is needed (a single runner: its local count decides). When the ledger is required
+    (ledger_required) and cannot be reached the answer is a refusal, {"id": None, "granted": 0, "why"}: fail closed."""
     dash = _ledger()
     if dash is None or want <= 0:
+        if want > 0 and ledger_required():
+            return {"id": None, "granted": 0, "why": "no shared quota ledger while another runner may spend this quota"}
         return None
     rid = os.urandom(12).hex()
     try:
@@ -187,7 +198,10 @@ def reserve(op, prop, day, want, limit, ttl_s=3 * 3600):
                         "limit": int(limit), "ttl_s": int(ttl_s)})
         return {"id": rid, "granted": max(0, int(r.get("granted") or 0))}
     except Exception as e:
-        log(f"[runner] quota ledger not reached ({type(e).__name__}); the local count decides")
+        if ledger_required():
+            log(f"[runner] quota ledger not reached ({type(e).__name__}): no {op} calls on {prop} now (fail closed)")
+            return {"id": None, "granted": 0, "why": f"quota ledger not reached ({type(e).__name__})"}
+        log(f"[runner] quota ledger not reached ({type(e).__name__}); the local count decides (single runner)")
         return None
 
 

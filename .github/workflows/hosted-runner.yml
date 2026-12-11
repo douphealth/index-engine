@@ -83,13 +83,15 @@ jobs:
 
       - name: Take the runner lease (ends the job when another runner holds it)
         id: lease
+        # 30 minutes (the maximum), so restore and canary finish inside it; the tick renews the same lease, and the
+        # snapshot step takes it again. `lease` writes the fence to $GITHUB_ENV itself (no quoting in YAML).
         run: |
           set +e
-          python indexengine.py lease > "$RUNNER_TEMP/lease.json"; code=$?
+          python indexengine.py lease --ttl 1800 > "$RUNNER_TEMP/lease.json"; code=$?
           set -e
-          python -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print("held" if d["held"] else "standing by"); open(sys.argv[2],"a").write(f"INDEX_ENGINE_RUNNER_FENCE={d.get(\"fence\") or 0}\n")' "$RUNNER_TEMP/lease.json" "$GITHUB_ENV"
-          if [ "$code" = "75" ]; then echo "held=no" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if [ "$code" = "75" ]; then echo "standing by"; echo "held=no" >> "$GITHUB_OUTPUT"; exit 0; fi
           test "$code" = "0"
+          echo "held"
           echo "held=yes" >> "$GITHUB_OUTPUT"
 
       - name: Restore the encrypted state (Actions cache)
@@ -133,7 +135,15 @@ jobs:
         if: always() && steps.lease.outputs.held == 'yes'
         run: |
           test -f out/index_engine.db || exit 0
-          python indexengine.py backup --to-file state/snapshot.iebk --upload-if-older 1 > /dev/null
+          # Take the lease again: the tick may have renewed it under a new fence (it lapsed during a long step), and
+          # the snapshot must record the fence this runner really holds. Held by another runner now: the cache still
+          # gets this job's state (the next job's handoff check sees the fence gap and goes quiet), no upload.
+          set +e
+          python indexengine.py lease --ttl 900 > "$RUNNER_TEMP/lease2.json"; code=$?
+          set -e
+          export INDEX_ENGINE_RUNNER_FENCE=$(python -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("fence") or 0)' "$RUNNER_TEMP/lease2.json")
+          if [ "$code" = "0" ]; then upload="--upload-if-older 1"; else upload=""; fi
+          python indexengine.py backup --to-file state/snapshot.iebk $upload > /dev/null
 
       - name: Save the encrypted state
         if: always() && steps.lease.outputs.held == 'yes'
