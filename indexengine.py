@@ -1894,9 +1894,13 @@ def lease_cmd(args):
         print(json.dumps({"status": status, "ok": bool((body or {}).get("ok"))}))
         return 0
     status, body = dash.lease("acquire", {"runner_id": runner.runner_id(), "kind": runner.runner_kind(),
-                                          "ttl_s": runner.TTL_S})
+                                          "ttl_s": int(args.ttl or runner.TTL_S)})
     held = status == 200 and (body or {}).get("ok")
     lease = (body or {}).get("lease") or {}
+    env_file = os.environ.get("GITHUB_ENV")
+    if env_file:            # a hosted job's later steps send this fence (statebackup.lineage, lease --release)
+        with open(env_file, "a", encoding="utf-8") as f:
+            f.write(f"INDEX_ENGINE_RUNNER_FENCE={int(lease.get('fence') or 0) if held else 0}\n")
     print(json.dumps({"status": status, "held": bool(held), "fence": lease.get("fence"),
                       "previous": (body or {}).get("previous") if held else None,
                       "why": None if held else (body or {}).get("why")}))
@@ -1940,6 +1944,7 @@ def build_parser():
     ap.add_argument("--from-file", help="restore: an encrypted snapshot file (default: the dashboard's newest)")
     ap.add_argument("--handoff", help="restore: the JSON `lease` printed; install the newest state this runner can trust "
                                       "(cache file from --from-file, else the dashboard) and go quiet when uncertain")
+    ap.add_argument("--ttl", type=int, help="lease: seconds to hold it (60-1800; default 900)")
     ap.add_argument("--upload-if-older", type=float, metavar="HOURS",
                     help="backup: upload only when the dashboard's newest snapshot is older than this")
     ap.add_argument("--if-newer", action="store_true",

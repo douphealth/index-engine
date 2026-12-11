@@ -408,7 +408,10 @@ def inspect_due(db, client, props, max_per_site=None, include_taxonomy=False, on
             # Sibling engines on the same property (portfolio-coord/1): skip what they inspected within 7 days while
             # this engine's own reading is under 14 days old, and leave room for what they spent today.
             cands, sib_used = portfolio_coord.filter_inspections(db, site, cands)
-            left -= sib_used
+        else:
+            # Pages published minutes ago: never skipped for a sibling, but the siblings' spend still counts.
+            sib_used = portfolio_coord.sibling_spend(site)
+        left -= sib_used
         budget[site] = max(0, left)
         queues[site] = cands[:budget[site]]
         log(f"[google] {site}: {len(cands)} URLs need an inspection; quota left today {left}; inspecting {len(queues[site])}")
@@ -421,6 +424,10 @@ def inspect_due(db, client, props, max_per_site=None, include_taxonomy=False, on
             continue
         g = runner.reserve("inspect", props[site], day, want, config.INSPECT_DAILY_LIMIT - config.INSPECT_SAFETY_MARGIN)
         if g is not None:
+            if g.get("id") is None:          # the ledger is required and was not reached: nothing spent (fail closed)
+                log(f"[google] {site}: no inspections now: {g.get('why')}")
+                queues[site], budget[site] = [], 0
+                continue
             grants[site] = (g, store.quota_used(db, day, props[site])[0])
             if g["granted"] < want:
                 log(f"[google] {site}: the shared quota ledger grants {g['granted']} of {want} inspections today")

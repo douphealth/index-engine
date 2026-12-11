@@ -1,6 +1,7 @@
 """The runner lease on the engine side (engine/runner.py): one runner at a time, a local write gate that closes before
 the dashboard can give the lease away, the legacy rule for a PC with no lease system, and the shared quota ledger."""
 import time
+import os
 import unittest
 from unittest import mock
 
@@ -208,6 +209,50 @@ class InspectQuotaTests(Base):
         insp.assert_not_called()
         self.assertEqual(out["attempted"], 0)
 
+
+
+class LeaseCommandTests(Base):
+    def test_lease_writes_the_fence_for_later_job_steps_and_asks_for_the_ttl(self):
+        import argparse
+        import tempfile
+        import indexengine
+        d = FakeDash()
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.path.join(tmp, "github_env")
+            with mock.patch.object(indexengine.Dashboard, "from_config", return_value=d), \
+                    mock.patch.dict("os.environ", {"GITHUB_ENV": env}), mock.patch("builtins.print"):
+                code = indexengine.lease_cmd(argparse.Namespace(release=False, ttl=1800))
+            with open(env, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "INDEX_ENGINE_RUNNER_FENCE=7\n")
+        self.assertEqual(code, 0)
+        self.assertEqual(d.calls[0][1]["ttl_s"], 1800)
+
+
+class LedgerFailClosedTests(Base):
+    def test_a_required_ledger_that_is_down_grants_nothing(self):
+        d = FakeDash(quota=lambda body: (_ for _ in ()).throw(OSError("down")))
+        runner.take(d, {"runner_hosted": "standby"})
+        g = runner.reserve("inspect", "sc-domain:a.example", "2026-12-11", 50, 1900)
+        self.assertEqual((g["id"], g["granted"]), (None, 0))
+
+    def test_a_single_runner_keeps_its_local_count_when_the_ledger_is_down(self):
+        d = FakeDash(quota=lambda body: (_ for _ in ()).throw(OSError("down")))
+        runner.take(d, {"runner_hosted": "off"})
+        self.assertIsNone(runner.reserve("inspect", "sc-domain:a.example", "2026-12-11", 50, 1900))
+
+    def test_inspect_due_spends_nothing_when_the_required_ledger_refuses(self):
+        from engine import google, portfolio_coord
+        db = mock.Mock()
+        db.execute.return_value = [{"url": "https://a.example/p/"}]
+        refusal = {"id": None, "granted": 0, "why": "quota ledger not reached (OSError)"}
+        with mock.patch.object(runner, "writes_blocked", return_value=None), \
+                mock.patch.object(runner, "reserve", return_value=refusal), \
+                mock.patch.object(portfolio_coord, "sibling_spend", return_value=0), \
+                mock.patch.object(google.store, "quota_used", return_value=(0, False)), \
+                mock.patch.object(google, "_Inspection", side_effect=AssertionError("no calls")), \
+                mock.patch.object(google, "log"):
+            got = google.inspect_due(db, None, {"a.example": "sc-domain:a.example"}, only_urls=["https://a.example/p/"])
+        self.assertEqual(got["attempted"], 0)
 
 
 class KeepLeaseTests(Base):
