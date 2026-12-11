@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from . import config, util
+from . import config, sharedlocks, util
 from .util import log, norm, now_iso
 
 MIN_AGE_DAYS = 120
@@ -199,7 +199,18 @@ def propose(db, results, sites):
 
 # ---------------------------------------------------------------- the helper
 
-def _wp(wpc, method, path, **kw):
+class Fenced(RuntimeError):
+    """This process lost (or never held) the runner lease: it saves nothing (engine/runner.py writes_blocked)."""
+
+
+def _wp(wpc, method, path, safety=False, **kw):
+    """safety=True only for a write that takes this engine's own change back at once (a helper that broke the home
+    page, a rule the page does not serve): it lowers the risk, so the fence does not stop it."""
+    if method != "GET" and not safety:
+        from . import runner
+        blocked = runner.writes_blocked()
+        if blocked:                     # the fence at the write boundary, as WPClient.update has it
+            raise Fenced(f"{wpc.site} {path}: {blocked}; nothing was saved")
     call = lambda: wpc.s.request(method, f"{wpc.base}/wp-json/{path}", timeout=60, **kw)
     if method == "GET":
         return util.retrying(call, what=f"{wpc.base} {path}")
@@ -251,18 +262,18 @@ def install_helper(wpc, dry_run=False):
             _wp(wpc, "POST", f"code-snippets/v1/snippets/{sid}/activate")
         time.sleep(2)
         if not _home_ok(wpc):
-            _wp(wpc, "POST", f"code-snippets/v1/snippets/{sid}/deactivate")
+            _wp(wpc, "POST", f"code-snippets/v1/snippets/{sid}/deactivate", safety=True)
             return False, "the home page did not answer normally after the helper was switched on; it was switched off again"
         if helper_rules(wpc) is None:
             return False, "the helper snippet is saved but its API does not answer (is the snippet active?)"
         log(f"[prune] {wpc.site}: Index Engine helper installed (Code Snippets #{sid})")
         return True, f"helper installed (Code Snippets #{sid})"
-    except (requests.RequestException, ValueError) as e:
+    except (requests.RequestException, ValueError, Fenced) as e:
         return False, f"{type(e).__name__}: {str(e)[:120]}"
 
 
-def _rules_call(wpc, body):
-    r = _wp(wpc, "POST", ROUTE, json=body)
+def _rules_call(wpc, body, safety=False):
+    r = _wp(wpc, "POST", ROUTE, safety=safety, json=body)
     if r.status_code != 200:
         raise RuntimeError(f"helper answered HTTP {r.status_code}: {r.text[:120]}")
     return r.json().get("rules") or {}
@@ -382,22 +393,27 @@ def _apply_one(db, it, wpc):
         if not loc:
             return False, "not a published post or page any more"
         pid = loc[0]
-        if it["action"] == "noindex":
-            rules = _rules_call(wpc, {"add_noindex": [pid]})
-            if str(pid) not in (rules.get("noindex") or {}):
-                return False, "the helper did not store the rule"
-        elif it["action"] == "redirect":
-            if not it.get("target"):
-                return False, "no redirect target"
-            rules = _rules_call(wpc, {"add_redirects": {_path(it["url"]): {"to": it["target"], "id": pid}}})
-            if _path(it["url"]) not in (rules.get("redirects") or {}):
-                return False, "the helper did not store the redirect"
-        else:
+        if it["action"] not in ("noindex", "redirect"):
             return False, f"unknown action {it['action']}"
+        if it["action"] == "redirect" and not it.get("target"):
+            return False, "no redirect target"
+        # The portfolio's shared write lock for this page (engine/sharedlocks.py), as every WPClient.update save takes
+        # it: a page AEO or Amazon Optimization is saving right now waits (enforce) or is logged (observe).
+        with sharedlocks.guard(it["url"]) as g:
+            g.check()
+            if it["action"] == "noindex":
+                rules = _rules_call(wpc, {"add_noindex": [pid]})
+                if str(pid) not in (rules.get("noindex") or {}):
+                    return False, "the helper did not store the rule"
+            else:
+                rules = _rules_call(wpc, {"add_redirects": {_path(it["url"]): {"to": it["target"], "id": pid}}})
+                if _path(it["url"]) not in (rules.get("redirects") or {}):
+                    return False, "the helper did not store the redirect"
         purged = purge(db, it["site"], [it["url"]])
         origin, plain = live_state(it["url"], it["action"], it.get("target"))
         if origin is False:                         # stored, but the site does not serve it: take it back
-            _rules_call(wpc, {"remove_noindex": [pid]} if it["action"] == "noindex" else {"remove_redirects": [_path(it["url"])]})
+            _rules_call(wpc, {"remove_noindex": [pid]} if it["action"] == "noindex" else {"remove_redirects": [_path(it["url"])]},
+                        safety=True)
             return False, "stored, but the page did not serve it (another plugin overrides robots?); the rule was removed again"
         what = "served noindex, follow" if it["action"] == "noindex" else f"301 to {it['target']}"
         msg = what + {True: "; verified on the live page", None: "; the live page could not be checked",
@@ -431,7 +447,9 @@ def _undo(db, it, wpc, report):
     try:
         from .links import _log_change, purge
         body = {"remove_noindex": [op["post_id"]]} if op["action"] == "noindex" else {"remove_redirects": [_path(op["url"])]}
-        _rules_call(wpc, body)
+        with sharedlocks.guard(op["url"]) as g:
+            g.check()
+            _rules_call(wpc, body)
         purged = purge(db, it["site"], [op["url"]])
         db.execute("UPDATE prune_ops SET status='undone' WHERE id=?", (it["id"],))
         report(it["id"], "undone", f"rule removed; the page is served as before (cache purge: {purged})", None)
