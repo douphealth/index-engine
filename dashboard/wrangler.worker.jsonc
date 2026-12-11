@@ -25,7 +25,8 @@
   // Where notification links (ntfy's Click) point.
   "vars": { "DASHBOARD_URL": "https://index-engine-dashboard.papalexios.workers.dev" },
   "observability": { "enabled": true }
-  // Secrets (`wrangler secret put <NAME> --config wrangler.worker.jsonc`): DASHBOARD_PASSWORD, SESSION_SECRET, ENGINE_TOKEN.
+  // Secrets (`wrangler secret put <NAME> --config wrangler.worker.jsonc`): DASHBOARD_PASSWORD, SESSION_SECRET, ENGINE_TOKEN;
+  // optional READ_TOKEN (read-only bearer for Mission Control's control room, lib/auth.js READ_ROUTES).
   // Phone notifications (optional): VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT (`npm run vapid` prints a fresh
   // pair and the commands), and/or NTFY_URL (https://ntfy.sh/<long random topic>) with an optional NTFY_TOKEN.
 }

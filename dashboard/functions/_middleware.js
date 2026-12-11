@@ -1,7 +1,8 @@
 // Every request passes through here (public/_routes.json includes "/*").
-// Owner pages and /api/* need a session; /api/engine/* needs the engine token; only the login page, its assets and
-// what a phone needs to install the app (manifest, service worker, icons) are open.
-import { engineAuthorized, sessionValid } from "../lib/auth.js";
+// Owner pages and /api/* need a session; /api/engine/* needs the engine token; a few owner GETs also accept the
+// read-only READ_TOKEN (lib/auth.js READ_ROUTES); only the login page, its assets and what a phone needs to install the
+// app (manifest, service worker, icons) are open.
+import { engineAuthorized, readerAuthorized, readRouteAllowed, sessionValid } from "../lib/auth.js";
 import { json, withSecurityHeaders } from "../lib/http.js";
 import { checkFence, fenceExempt } from "../lib/runner.js";
 
@@ -33,6 +34,10 @@ export async function onRequest(ctx) {
     return withSecurityHeaders(await ctx.next());
   }
   if (OPEN.has(path)) return withSecurityHeaders(await ctx.next());
+  // Read-only bearer: GET/HEAD on the allowlist only. Anything else falls through to the session check below.
+  if (readRouteAllowed(path, request.method) && (await readerAuthorized(request, env))) {
+    return withSecurityHeaders(await ctx.next());
+  }
 
   if (!(await sessionValid(request, env))) {
     if (path.startsWith("/api/")) return withSecurityHeaders(json({ error: "unauthorized" }, 401));

@@ -275,6 +275,7 @@ npx wrangler secret put <NAME> --config wrangler.worker.jsonc
 
 - Changing `SESSION_SECRET`, or since 30 Nov 2026 `DASHBOARD_PASSWORD`, signs every device out.
 - Changing `ENGINE_TOKEN` also requires the new token in `Index-Engine-Dashboard.json`.
+- Optional `READ_TOKEN` (32+ random characters): a read-only bearer that Mission Control's Growth Control Room uses for `GET /api/data/*`, `/api/state`, `/api/activity` and `/api/runner` only (`lib/auth.js` `READ_ROUTES`). It never writes and cannot reach `/api/engine/*`. Set it with `npx wrangler secret put READ_TOKEN --config wrangler.worker.jsonc` and give Mission Control the same value as `INDEX_ENGINE_READ_TOKEN`; delete it to revoke.
 - New `VAPID_*` keys do not carry over to the phones already subscribed: on each phone, Settings → *Turn off*, then *Turn on* again.
 
 ### Phone notifications and the watchdog

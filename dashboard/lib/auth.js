@@ -1,5 +1,5 @@
 // Owner session (password -> signed cookie) and engine bearer token.
-// Secrets (Worker secrets): DASHBOARD_PASSWORD, SESSION_SECRET, ENGINE_TOKEN.
+// Secrets (Worker secrets): DASHBOARD_PASSWORD, SESSION_SECRET, ENGINE_TOKEN, and optionally READ_TOKEN.
 //
 // The cookie is SameSite=Lax, so a link tapped in another app (mail, chat, a notification) arrives signed in. Writes
 // stay protected from other sites by the middleware: they must be JSON and same-origin.
@@ -56,4 +56,23 @@ export async function sessionValid(request, env) {
 export async function engineAuthorized(request, env) {
   const h = request.headers.get("Authorization") || "";
   return Boolean(env.ENGINE_TOKEN) && h.startsWith("Bearer ") && safeEqual(h.slice(7), env.ENGINE_TOKEN);
+}
+
+// Read-only machine access (READ_TOKEN), for the portfolio control room in Mission Control. It is a separate bearer,
+// never the engine token, and is accepted only for GET/HEAD on READ_ROUTES: owner reads that never write (see the
+// note at the top of functions/api/state.js). It cannot reach /api/engine/*, /api/status (which caches counts) or any
+// write. Unset or shorter than 24 characters, it is off.
+export const READ_ROUTES = Object.freeze({ exact: ["/api/state", "/api/activity", "/api/runner"], prefix: ["/api/data/"] });
+
+export function readRouteAllowed(path, method) {
+  if (method !== "GET" && method !== "HEAD") return false;
+  return READ_ROUTES.exact.includes(path) || READ_ROUTES.prefix.some((p) => path.startsWith(p) && path.length > p.length);
+}
+
+export async function readerAuthorized(request, env) {
+  const token = String(env.READ_TOKEN || "");
+  const h = request.headers.get("Authorization") || "";
+  if (token.length < 24 || !h.startsWith("Bearer ")) return false;
+  if (env.ENGINE_TOKEN && token === env.ENGINE_TOKEN) return false;      // the read token must not double as the engine's
+  return safeEqual(h.slice(7), token);
 }
