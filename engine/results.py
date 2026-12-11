@@ -63,11 +63,12 @@ def _indexed_between(history, start, end):
 
 
 def _pages(client, prop, start, end, cache):
-    """{url: (clicks, impressions, position)} for every page of the property in a date range (cached per run)."""
+    """{url: (clicks, impressions, position)} for every page of the property in a date range (cached per run), from
+    finalized Search Console data only."""
     key = (prop, start, end)
     if key not in cache:
         out = {}
-        for r in client.search_pages(prop, start, end):
+        for r in client.search_pages(prop, start, end, final=True):
             u = norm(r["keys"][0])
             if u:
                 c, i, p = out.get(u, (0, 0, 0.0))
@@ -76,6 +77,19 @@ def _pages(client, prop, start, end, cache):
                 out[u] = (c + int(r.get("clicks", 0)), i + ri, p + pos)
         cache[key] = {u: (c, i, (p / i) if i else None) for u, (c, i, p) in out.items()}
     return cache[key]
+
+
+AFTER_MIN_SHARE = 0.2   # see window_complete
+
+
+def window_complete(before, after):
+    """Whether two Search Console answers can be compared page by page. A page missing from a complete answer had no
+    impressions (a real 0); a page missing from an empty or cut-short answer is missing data. So: both windows must
+    have rows, and the window after must hold at least AFTER_MIN_SHARE of the property's impressions before (the same
+    20% rule equity.py applies to snapshots). Below that the page stays due instead of scoring a collapse."""
+    tb = sum(v[1] for v in before.values())
+    ta = sum(v[1] for v in after.values())
+    return bool(before) and bool(after) and tb > 0 and ta >= AFTER_MIN_SHARE * tb
 
 
 def _log_change(before, after):
@@ -173,10 +187,15 @@ def measure(db, client, props, max_pages=PER_RUN, cache=None):
         try:
             if kind == "index" and _state_at(hist.get(r["target"], []), first_t) is None:
                 before = _pages(client, props[r["site"]], b0, b1, cache)
+                if not before:          # no answer for the window: cannot tell a ranking page from an unindexed one
+                    continue
                 kind = "growth" if before.get(r["target"], (0, 0))[1] > 0 else "index"
             if kind == "growth":
                 before = _pages(client, props[r["site"]], b0, b1, cache)
                 after = _pages(client, props[r["site"]], a0, a1, cache)
+                if not window_complete(before, after):
+                    log(f"[results] {r['site']}: Search Console windows for {r['target']} are incomplete; left due")
+                    continue
                 anchor_rows = None
                 if hasattr(client, "search_page_queries"):
                     anchor_rows = {"before": client.search_page_queries(props[r["site"]], r["target"], b0, b1),

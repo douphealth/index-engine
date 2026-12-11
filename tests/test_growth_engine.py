@@ -41,7 +41,7 @@ class FakeGoogle:
     def __init__(self, rows):
         self.rows, self.calls = rows, []
 
-    def search_pages(self, prop, start, end):
+    def search_pages(self, prop, start, end, final=False):
         self.calls.append((prop, start, end))
         return self.rows
 

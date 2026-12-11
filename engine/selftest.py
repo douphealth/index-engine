@@ -206,7 +206,7 @@ class FakeGSC:
     def list_sites(self):
         return [{"siteUrl": f"sc-domain:{urlsplit(self.base).netloc}", "permissionLevel": "siteOwner"}]
 
-    def search_pages(self, prop, start, end):
+    def search_pages(self, prop, start, end, final=False):
         # the earlier 28-day window had 9 clicks on this page, the latest 3: a loss to find
         earlier = (end - start).days == 27 and (dt.date.today() - end).days > 20
         return [{"keys": [self.base + "/good-indexed/"], "clicks": 9 if earlier else 3, "impressions": 120}]

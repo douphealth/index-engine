@@ -208,7 +208,7 @@ class HistoryTests(unittest.TestCase):
         def __init__(self, rows):
             self.rows = rows
 
-        def search_pages(self, prop, start, end):
+        def search_pages(self, prop, start, end, final=False):
             return self.rows
 
     def rows(self, n, impr=100):

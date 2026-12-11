@@ -54,6 +54,7 @@ MIN_CONTROLS = 5
 MIN_BASE_IMPR = 5               # Google impressions in the 28 days before, below which a log change is Poisson noise
 TRAFFIC_WINDOW = 28
 TRAFFIC_LAG = 3                 # Google's Search Analytics trails by 2-3 days
+TRAFFIC_GRACE = 14              # days past due that an incomplete Search Console answer may stay due before it is skipped
 CRAWL_KEEP = 35                 # crawl_hits are kept this many days (engine/crawl.py): an older refetch cannot be read
 MAX_AGE = 400                   # Search Analytics keeps about 16 months
 NOT_INDEXED = ("crawled", "discovered", "unknown")
@@ -439,18 +440,27 @@ def _refetch_cell(data, row, base, t, h, now):
     return {"y": int(y), "c": round(c, 4), "n_c": len(pool), "match": match}
 
 
-def _traffic_cell(data, gclient, prop, row, t, h, cache):
+def _traffic_cell(data, gclient, prop, row, t, h, cache, now=None):
+    """One Google traffic reading, None while Search Console's answer for a window is empty or cut short (the cell
+    stays due; after TRAFFIC_GRACE days past its due date it is skipped with that reason, never scored as a drop)."""
     from . import results
     d = t.date()
     b0, b1 = d - dt.timedelta(days=TRAFFIC_WINDOW), d - dt.timedelta(days=1)
     a0 = d + dt.timedelta(days=1 if h == 28 else TRAFFIC_WINDOW + 1)
     a1 = a0 + dt.timedelta(days=TRAFFIC_WINDOW - 1)
     url = norm(row["url"]) or row["url"]
+    late = now is not None and now - t > dt.timedelta(days=h + TRAFFIC_LAG + TRAFFIC_GRACE)
     before = results._pages(gclient, prop, b0, b1, cache)
+    if not before:
+        return {"skip": "Search Console returned no rows for the window before the change"} if late else None
     bi = before.get(url, (0, 0, None))[1]
     if bi < MIN_BASE_IMPR:
         return {"skip": "too few Google impressions before the change", "before_impr": bi}
     after = results._pages(gclient, prop, a0, a1, cache)
+    if not results.window_complete(before, after):
+        return ({"skip": "Search Console's window after the change is empty or holds under "
+                         f"{int(results.AFTER_MIN_SHARE * 100)}% of the impressions before (incomplete answer or a "
+                         "site-wide collapse), so it is not scored"} if late else None)
     touched = data.touched_urls(t - dt.timedelta(days=TRAFFIC_WINDOW), t + dt.timedelta(days=h))
     g = results.measure_growth(url, None, before, after, {norm(u) or u for u in touched} - {url})
     if g is None:
@@ -531,11 +541,13 @@ def measure(db, gclient=None, props=None, cache=None, now=None, max_rows=60):
             api_rows += 1
             for h in traffic:
                 try:
-                    res = _traffic_cell(data, gclient, props[r["site"]], r, t, h, cache)
+                    res = _traffic_cell(data, gclient, props[r["site"]], r, t, h, cache, now)
                 except Exception as e:      # Google failing leaves the outcome due for the next run
                     log(f"[ledger] {r['site']}: Google traffic for {r['url']} could not be read: "
                         f"{type(e).__name__}: {str(e)[:120]}")
                     break
+                if res is None:             # an incomplete Search Console answer: still due, not a zero
+                    continue
                 out.setdefault(str(h), {})["google"] = res
                 stamp = now
                 done += 0 if "skip" in res else 1
@@ -589,7 +601,8 @@ def summary(db, B=BOOT, now=None):
     the earliest pending reading is due}}}, submissions {sent, pages, share} (IndexNow/Bing submissions reach almost
     every page, so they have no untouched comparison group), rows (latest lead rows), at}. A cell whose page another
     change touched inside its window (another engine change, or a save by someone else) is left out of n and the
-    effect and counted under confounded. Cached without rows in
+    effect and counted under confounded; a Google traffic cell taken during a site-wide swing (site_swing) is left out
+    of n and the effect the same way and counted under site_swing. Cached without rows in
     site_meta '__ledger__'."""
     now = _now(now)
     vals, confounded = defaultdict(list), defaultdict(int)
@@ -646,7 +659,10 @@ def summary(db, B=BOOT, now=None):
     kinds = {}
     for key in sorted(set(vals) | set(confounded)):
         kind, h, m = key
-        xs = vals.get(key, [])
+        every = vals.get(key, [])
+        # A traffic cell taken while the comparison pages themselves moved more than 2x (site_swing: an update or a
+        # site-wide change) measures the swing, not the change: counted, kept on the row, left out of the effect.
+        xs = [x for x in every if not x[5]]
         eff = [x[0] for x in xs]
         tr = [x[1] for x in xs if x[1] is not None]
         co = [x[2] for x in xs if x[2] is not None]
@@ -659,7 +675,7 @@ def summary(db, B=BOOT, now=None):
                 "sites": len({x[3] for x in xs}), "reconstructed": sum(1 for x in xs if x[4]),
                 "confounded": confounded.get(key, 0)}
         if m in TRAFFIC:
-            cell["site_swing"] = sum(1 for x in xs if x[5])
+            cell["site_swing"] = len(every) - len(xs)
         kinds.setdefault(kind, {}).setdefault(h, {})[m] = cell
     sent = _one(db, "SELECT COUNT(DISTINCT s.url) FROM submissions s JOIN urls u ON u.url=s.url")
     pages = _one(db, "SELECT COUNT(*) FROM urls")

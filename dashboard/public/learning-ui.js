@@ -125,7 +125,7 @@
     if (!what) return null;
     if (metric === "google_pos") return null;               // position moves are shown in the older Results cards
     return `${kind === "request" ? "requested → " : ""}${what}: ${num(c.effect) ? rel(c.effect) : "–"} for the typical page, beyond similar pages` +
-      `${range(c.ci, rel)} (${n} pages)${c.site_swing ? `; ${fmt(c.site_swing)} during a site-wide swing` : ""}`;
+      `${range(c.ci, rel)} (${n} pages)${c.site_swing ? `; ${fmt(c.site_swing)} more left out: measured during a site-wide swing` : ""}`;
   }
 
   function cell(h, led, kind, hz) {

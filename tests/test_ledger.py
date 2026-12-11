@@ -180,7 +180,7 @@ class FakeGSC:
     def __init__(self, day, before, after):
         self.day, self.before, self.after, self.calls = day, before, after, 0
 
-    def search_pages(self, prop, start, end):
+    def search_pages(self, prop, start, end, final=False):
         self.calls += 1
         data = self.before if end < self.day else self.after
         return [{"keys": [u], "clicks": c, "impressions": i, "position": p} for u, (c, i, p) in data.items()]

@@ -75,11 +75,14 @@ class GSCClient:
         r.raise_for_status()
         return r.json().get("siteEntry", [])
 
-    def search_pages(self, prop, start, end):
+    def search_pages(self, prop, start, end, final=False):
+        """Clicks, impressions and position per page. final=True reads finalized data only (what measurement needs:
+        'all' also returns the last days' fresh, still-changing numbers)."""
         url = f"{API}/sites/{quote(prop, safe='')}/searchAnalytics/query"
         rows, start_row = [], 0
         while True:
-            body = {"startDate": str(start), "endDate": str(end), "dimensions": ["page"], "dataState": "all",
+            body = {"startDate": str(start), "endDate": str(end), "dimensions": ["page"],
+                    "dataState": "final" if final else "all",
                     "rowLimit": 25000, "startRow": start_row}
             r = self._read("POST", url, "searchAnalytics", json=body, timeout=180)
             if r.status_code != 200:

@@ -153,6 +153,12 @@ def site_traffic(db, site, series_days=120):
         if hist < 2 * SPAN:        # the earlier window would be partial: never call a trend from it
             for v in (clicks, impressions):
                 v.update(verdict="too_little_data", z=None, confidence=None, reason=f"only {hist} days of history; 56 are needed")
+        elif dn < SPAN or dp < SPAN:
+            # A day missing from traffic_daily is a day not read (a failed pull), not a day with no visits: summing
+            # over the gap would report a drop (or hide one). No trend until both windows are complete.
+            for v in (clicks, impressions):
+                v.update(verdict="too_little_data", z=None, confidence=None,
+                         reason=f"Search data for {dn} and {dp} of the {SPAN} days in the two windows; a missing day is not a zero")
         out[src] = {"end": end, "now": [n0, n1], "prev": [p0, p1], "clicks_now": cn, "clicks_prev": cp, "impr_now": inow,
                     "impr_prev": ip, "clicks": clicks, "impressions": impressions, "history_days": hist,
                     "days_reported_now": dn, "days_reported_prev": dp, "enough_history": hist >= 2 * SPAN}

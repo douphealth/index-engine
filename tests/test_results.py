@@ -23,7 +23,7 @@ class FakeGSC:
         self.link_day, self.before, self.after, self.queries = link_day, before, after, queries or {}
         self.calls = 0
 
-    def search_pages(self, prop, start, end):
+    def search_pages(self, prop, start, end, final=False):
         self.calls += 1
         data = self.before if end < self.link_day else self.after
         return [{"keys": [u], "clicks": c, "impressions": i, "position": p} for u, (c, i, p) in data.items()]
@@ -127,7 +127,7 @@ class MeasureTest(unittest.TestCase):
         self.link(T, 40)
 
         class Down(FakeGSC):
-            def search_pages(self, *a):
+            def search_pages(self, *a, **k):
                 raise RuntimeError("HTTP 500")
         self.assertEqual(results.measure(self.db, Down(dt.date.today(), {}, {}), {SITE: PROP}), 0)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM results").fetchone()[0], 0)

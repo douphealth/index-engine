@@ -120,6 +120,17 @@ class PullAndReadTests(unittest.TestCase):
         self.assertEqual(t["clicks"]["verdict"], "too_little_data")      # 28 days would look like a 16x rise; it is only a young history
         self.assertIn("40 days", t["clicks"]["reason"])
 
+    def test_a_gap_in_the_daily_rows_is_missing_data_not_a_drop(self):
+        # 56 days of steady traffic with 6 days not read in the latest window: summed, it would look like a 21% fall.
+        rows = [{"Date": bing_day(d), "Clicks": 20, "Impressions": 2000} for d in days(56)
+                if not dt.date(2026, 10, 10) <= d <= dt.date(2026, 10, 15)]
+        traffic.pull(self.db, None, {}, FakeBing(rows), {"a.example": "https://a.example/"}, today=TODAY)
+        t = traffic.site_traffic(self.db, "a.example")["bing"]
+        self.assertTrue(t["enough_history"])
+        self.assertEqual((t["days_reported_now"], t["days_reported_prev"]), (22, 28))
+        self.assertEqual(t["clicks"]["verdict"], "too_little_data")
+        self.assertIn("not a zero", t["clicks"]["reason"])
+
     def test_failed_source_does_not_stop_the_others(self):
         class Boom(FakeBing):
             def rank_traffic(self, url):
