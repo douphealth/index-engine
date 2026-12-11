@@ -17,7 +17,7 @@ from .bing import bing_date
 from .util import days_since, fetched, log, now_iso
 
 SPAN = 28                  # days per comparison window
-KEEP_DAYS = 540
+# traffic_daily and bing_crawl are kept without end: the only record of Search Console data older than 16 months.
 MIN_CLICKS = 50            # below this in both windows a percentage change is noise
 MIN_CHANGE = 0.25          # relative change worth reporting
 Z_LIMIT = 3.0              # standard errors a difference must clear
@@ -127,10 +127,8 @@ def pull(db, gclient, props, bclient, bsites, today=None):
         n = _store_series(db, site, "google", [(r["keys"][0], r.get("clicks"), r.get("impressions")) for r in rows])
         db.commit()
         log(f"[traffic] {site}: Google {n} days of traffic")
-    cutoff = (today - dt.timedelta(days=KEEP_DAYS)).isoformat()
-    db.execute("DELETE FROM traffic_daily WHERE day < ?", (cutoff,))
-    db.execute("DELETE FROM bing_crawl WHERE day < ?", (cutoff,))
-    db.commit()
+    # No deletion: Search Console forgets after 16 months, this table is the only record beyond that, and it is one
+    # small row per site, engine and day (KEEP_DAYS was 540 until 2026-12; readers bound their own windows).
 
 
 # ---------------------------------------------------------------- reading

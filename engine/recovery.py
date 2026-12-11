@@ -356,6 +356,7 @@ def _home(url):
 
 PERF_FRESH_DAYS = 7             # search performance older than this cannot back a destructive decision
 INBOUND_FRESH_DAYS = 21         # Bing's link report is read weekly; three missed weeks make it stale
+EQUITY_FRESH_DAYS = 21          # equity.STALE_DAYS: the weekly 16-month snapshot, three missed weeks make it stale
 AUDIT_FRESH_DAYS = 8            # the page itself must have been read this recently before a rule is written
 REDIRECT_MIN_SHARED = 3         # title words a redirect target must share: a redirect must lead to the same subject
 EQUITY_KEEP_CLICKS = 1          # any click in the 16-month history makes a page a historical winner
@@ -387,7 +388,9 @@ def site_evidence(db, site):
         inbound = "partial"                           # capped at INBOUND_MAX_PAGES, or read before completeness was kept
     return {"perf_google": _age_state(r[0], PERF_FRESH_DAYS), "perf_bing": _age_state(r[1], PERF_FRESH_DAYS),
             "trend": _age_state(t[0], PERF_FRESH_DAYS), "inbound": inbound,
-            "equity": "known" if eq is not None else "unknown",
+            # A current snapshot is the last complete 16-month answer; three missed weekly refreshes make it stale
+            # (a page that lost its history since then would read as never having had any).
+            "equity": _age_state(eq["at"], EQUITY_FRESH_DAYS) if eq is not None else "unknown",
             "at": {"perf_google": r[0], "perf_bing": r[1], "trend": t[0], "inbound": inb[0], "equity": eq["at"] if eq else None}}
 
 

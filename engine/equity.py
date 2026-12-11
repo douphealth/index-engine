@@ -49,9 +49,41 @@ REJECT_SHARE = 0.2              # a snapshot holding under this share of the cur
 REJECT_MIN_ROWS = 10            # ... when the current one has at least this many pages, is taken as incomplete
 
 
-def due(db, site, force=False):
-    age = days_since(store.get_meta(db, site).get("equity_at"))
-    return force or age is None or age >= config.EQUITY_REFRESH_DAYS
+REJECT_RETRY_HOURS = 24         # a rejected (incomplete-looking) answer is asked again after 1, 2, 4 ... days ...
+FAIL_RETRY_HOURS = 6            # ... a failed call after 6, 12, 24 ... hours; both capped at EQUITY_REFRESH_DAYS
+STALE_DAYS = 21                 # a current snapshot older than this (3 missed weeks) cannot back a destructive decision
+
+
+def due(db, site, force=False, now=None):
+    """equity_at is the last snapshot that became current (a success); equity_attempt_at the last call, whatever its
+    outcome. After a failure or a rejection the next call waits for equity_retry_at (bounded backoff), not a week."""
+    if force:
+        return True
+    meta = store.get_meta(db, site)
+    retry = parse_ts(meta.get("equity_retry_at"))
+    if retry is not None:
+        return (now or dt.datetime.now(dt.timezone.utc)) >= retry
+    age = days_since(meta.get("equity_at"))
+    return age is None or age >= config.EQUITY_REFRESH_DAYS
+
+
+def _retry_at(base_hours, n, now=None):
+    hours = min(base_hours * 2 ** max(0, n - 1), config.EQUITY_REFRESH_DAYS * 24)
+    return ((now or dt.datetime.now(dt.timezone.utc)) + dt.timedelta(hours=hours)).isoformat(timespec="seconds")
+
+
+def _record_outcome(db, site, status, now_s=None):
+    """Keep the attempt apart from the success. status: 'current' | 'rejected' | 'failed'."""
+    meta = store.get_meta(db, site)
+    now_s = now_s or now_iso()
+    if status == "current":
+        store.set_meta(db, site, equity_at=now_s, equity_attempt_at=now_s, equity_last_outcome="current",
+                       equity_retry_at=None, equity_reject_n=0, equity_fail_n=0)
+        return
+    key, base = ("equity_reject_n", REJECT_RETRY_HOURS) if status == "rejected" else ("equity_fail_n", FAIL_RETRY_HOURS)
+    n = int(meta.get(key) or 0) + 1
+    store.set_meta(db, site, equity_attempt_at=now_s, equity_last_outcome=status, equity_retry_at=_retry_at(base, n),
+                   **{key: n})
 
 
 def coverage_start(db, site, start):
@@ -109,7 +141,9 @@ def pull(db, client, props, force=False, today=None):
     n = 0
     for (site, _prop), rows, err in fetched(todo, lambda it: client.search_pages(it[1], start, end)):
         if err:
-            log(f"[equity] {site}: 16-month page report failed: {str(err)[:160]}")
+            _record_outcome(db, site, "failed")
+            log(f"[equity] {site}: 16-month page report failed: {str(err)[:160]} (asked again after "
+                f"{store.get_meta(db, site).get('equity_retry_at')})")
             continue
         alias, _seen = traffic.aliaser(db, site)
         agg = {}
@@ -121,10 +155,11 @@ def pull(db, client, props, force=False, today=None):
             imp = int(r.get("impressions", 0))
             agg[url] = (c + int(r.get("clicks", 0)), i + imp, w + float(r.get("position") or 0) * imp)
         _sid, status = store_snapshot(db, site, agg, start, end)
-        store.set_meta(db, site, equity_at=now_iso())
+        _record_outcome(db, site, status)
         n += 1
         log(f"[equity] {site}: {len(agg)} pages with Google impressions since {start.isoformat()}"
-            + ("" if status == "current" else " - REJECTED as incomplete; the previous history stays current"))
+            + ("" if status == "current" else " - REJECTED as incomplete; the previous history stays current, asked "
+               f"again after {store.get_meta(db, site).get('equity_retry_at')}"))
     db.commit()
     return n
 
