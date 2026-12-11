@@ -38,6 +38,10 @@ const VALIDATE = {
   run_hidden: isBool,
   // Retry Google inspections that failed for a passing reason on idle ticks.
   google_retry: isBool,
+  // Where the engine may run (lib/runner.js): 'off' = only the PC; 'standby' = a hosted runner is the PC's fallback;
+  // 'primary' = the hosted runner runs and the PC is the fallback. And whether a runner that lost the lease is refused.
+  runner_hosted: (v) => ["off", "standby", "primary"].includes(v),
+  runner_fencing: (v) => ["observe", "enforce"].includes(v),
   // Phone notifications from the dashboard's watchdog.
   notify_enabled: isBool,
   notify_quiet_hours: (v) => v === null || (v && typeof v === "object" && !Array.isArray(v) &&

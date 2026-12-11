@@ -1,0 +1,47 @@
+name: Publish coordination claims
+
+# This engine's portfolio-coord/1 claims (engine/portfolio_coord.py), copied from the dashboard into data/coord/ so
+# the sibling engines can read them (douphealth/aeo-optimization reads data/coord/<domain>.json from main).
+# Does nothing until the owner adds the secrets DASHBOARD_URL and ENGINE_TOKEN (docs/hosted-runner.md, step 1).
+# Commits touch data/coord/ only: CI and the dashboard deploy ignore them, and the engine adopts them without tests
+# (engine/update.py DATA_ONLY).
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+concurrency: coord-publish
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "requests>=2.31"
+      - name: Copy the claims from the dashboard
+        env:
+          DASHBOARD_URL: ${{ secrets.DASHBOARD_URL }}
+          ENGINE_TOKEN: ${{ secrets.ENGINE_TOKEN }}
+        run: python tools/coord_publish.py data/coord
+      - name: Commit data/coord only
+        run: |
+          git add data/coord
+          if git diff --cached --quiet; then echo "No change."; exit 0; fi
+          if git diff --cached --name-only | grep -v '^data/coord/'; then echo "Refusing: a change outside data/coord"; exit 1; fi
+          git -c user.name="index-engine coord" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit --quiet -m "[coord] index-engine claims $(date -u +%Y-%m-%dT%H:%MZ)"
+          for i in 1 2 3; do
+            git push origin HEAD:main && exit 0
+            git pull --rebase --quiet origin main
+          done
+          exit 1

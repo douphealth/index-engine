@@ -3,6 +3,7 @@
 // what a phone needs to install the app (manifest, service worker, icons) are open.
 import { engineAuthorized, sessionValid } from "../lib/auth.js";
 import { json, withSecurityHeaders } from "../lib/http.js";
+import { checkFence, fenceExempt } from "../lib/runner.js";
 
 // Pages serves /login.html at /login (it strips .html), so both spellings are open.
 const OPEN = new Set(["/login", "/login.html", "/login.js", "/app.css", "/favicon.svg", "/api/auth/login",
@@ -23,6 +24,12 @@ export async function onRequest(ctx) {
 
   if (path.startsWith("/api/engine/")) {
     if (!(await engineAuthorized(request, env))) return withSecurityHeaders(json({ error: "unauthorized" }, 401));
+    // Every engine write carries the runner lease's fence (lib/runner.js): a runner that lost the lease is refused
+    // ('enforce') or recorded ('observe', the default, so engines from before the lease keep working).
+    if (!fenceExempt(path, request.method)) {
+      const f = await checkFence(env, request);
+      if (!f.ok) return withSecurityHeaders(json({ error: "fenced", why: f.why }, 409));
+    }
     return withSecurityHeaders(await ctx.next());
   }
   if (OPEN.has(path)) return withSecurityHeaders(await ctx.next());
