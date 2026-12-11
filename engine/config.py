@@ -191,6 +191,8 @@ CHURN_WARN_SHARE = 0.05         # share of the site's published posts rewritten 
 CHURN_HIGH_SHARE = 0.25
 CHURN_OWN_SAVE_MINUTES = 15     # a save this close after one of the engine's own changes to the post is the engine's
 # Interventions made outside the engine (engine/interventions.py): one JSON record per change, kept on this PC.
+# Encrypted state snapshots (engine/statebackup.py): the AES key, kept with the other credentials and never in git.
+BACKUP_KEY_FILE = Path(os.environ.get("INDEX_ENGINE_BACKUP_KEY_FILE", PORTFOLIO / "Index-Engine-Backup-Key.txt"))
 INTERVENTIONS_DIR = Path(os.environ.get("INDEX_ENGINE_INTERVENTIONS_DIR", PORTFOLIO / "Index-Engine-Interventions"))
 # Per-URL writer coordination (engine/coordination.py, contracts/): a lease is held this long at most, and a page another
 # writer changed (recorded intervention, or a save discovery saw) is left alone this long.

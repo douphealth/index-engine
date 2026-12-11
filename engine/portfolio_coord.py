@@ -1,0 +1,289 @@
+# -*- coding: utf-8 -*-
+"""Interoperable claims with the sibling engines: schema portfolio-coord/1 (douphealth/aeo-optimization
+docs/coordination.md, aeo/coord.py; contracts/portfolio-coord.v1.schema.json here).
+
+Why: the siblings (AEO Optimization, Amazon Optimization, Backlink Command Center) read each other's actions from
+data/coord/<domain>.json in each public repository. This engine published nothing, so AEO's 2026-12-11 coordination
+reports list douphealth/index-engine as `unknown` for bing, indexnow, inspect and edit on all nine sites, and its
+URL Inspection room cannot subtract what this engine spent. Two halves:
+
+  export   build(db, site) -> this engine's claims for one site, newest per (kind, URL) over KEEP_DAYS: IndexNow and
+           Bing URL Submission sends that the engine accepted (HTTP 2xx), URL Inspection calls (gsc_history), and the
+           WordPress saves it applied (links, cleanups, prunes). usage = calls per day per kind. Written by
+           `indexengine.py coord-export` (files) and published by the hosted runner (docs/hosted-runner.md). Nothing
+           here is private: URLs of public pages, dates, kinds and a short detail.
+  import   filter_inspections(db, site, cands): before spending URL Inspection quota, skip URLs a sibling inspected
+           within SIBLING_INSPECT_DAYS while this engine's own reading is under OWN_FRESH_DAYS old, and return what the
+           siblings say they spent on the property today. A sibling that does not answer is unknown: nothing is
+           skipped for it (a duplicate call costs quota, a skipped one would cost evidence).
+
+Reads are best effort: a 60-second network budget per process, 5 s connect / 20 s read per file, 8 MB per file, and
+nothing at all unless coordination is enforced (tests and read-only tools run with INDEX_ENGINE_COORDINATION=off).
+"""
+import datetime as dt
+import hashlib
+import json
+import threading
+import time
+from urllib.parse import urlsplit
+
+from . import config
+from .util import log
+
+SCHEMA = "portfolio-coord/1"
+REPO = "douphealth/index-engine"
+KEEP_DAYS = 30
+SIBLINGS = ("douphealth/aeo-optimization", "douphealth/amazon-optimization", "douphealth/backlink-command-center")
+RAW = "https://raw.githubusercontent.com/{repo}/main/data/coord/{domain}.json"
+SIBLING_INSPECT_DAYS = 7
+OWN_FRESH_DAYS = 14
+BUDGET_S = 60.0
+TIMEOUT = (5, 20)
+MAX_BYTES = 8_000_000
+CACHE_S = 600
+UTC = dt.timezone.utc
+
+_lock = threading.Lock()
+_cache = {}                     # domain -> (monotonic time, view)
+_spent = {"s": 0.0}
+
+
+def exact_key(url):
+    """The siblings' key for one address (aeo config.exact_key): scheme, host with www kept, path as written."""
+    p = urlsplit((url or "").strip())
+    return f"{p.scheme.lower()}://{(p.hostname or '').lower()}{p.path or '/'}" + (f"?{p.query}" if p.query else "")
+
+
+def _dom(domain):
+    return (domain or "").lower().strip().removeprefix("www.")
+
+
+def _owns(domain, url):
+    host = (urlsplit(url).hostname or "").lower().removeprefix("www.")
+    return host == domain or host.endswith("." + domain)
+
+
+# ---------------------------------------------------------------- export
+
+def build(db, site, today=None, keep_days=KEEP_DAYS):
+    """This engine's portfolio-coord/1 document for one site."""
+    today = today or dt.datetime.now(UTC).date()
+    since = (today - dt.timedelta(days=keep_days)).isoformat()
+    dom = _dom(site)
+    latest, usage = {}, {}
+
+    def add(kind, url, at, detail="", post_id=None):
+        day = str(at or "")[:10]
+        if not day or day < since or not url or not _owns(dom, url):
+            return
+        usage.setdefault(kind, {}).setdefault(day, 0)
+        usage[kind][day] += 1
+        k = (kind, exact_key(url) if kind != "edit" else url)
+        cur = latest.get(k)
+        if cur is None or day > cur["day"]:
+            c = {"kind": kind, "url": url, "day": day}
+            if detail:
+                c["detail"] = str(detail)[:80]
+            if post_id:
+                c["post_id"] = str(post_id)
+            latest[k] = c
+
+    for r in db.execute("SELECT s.url, s.channel, s.submitted_at FROM submissions s JOIN urls u ON u.url = s.url "
+                        "WHERE u.site = ? AND s.submitted_at >= ? AND s.http_status BETWEEN 200 AND 299 "
+                        "AND s.channel IN ('bing', 'indexnow')", (site, since)):
+        add(r["channel"], r["url"], r["submitted_at"],
+            "Bing URL Submission API" if r["channel"] == "bing" else "IndexNow")
+    for r in db.execute("SELECT h.url, h.inspected_at, h.coverage FROM gsc_history h JOIN urls u ON u.url = h.url "
+                        "WHERE u.site = ? AND h.inspected_at >= ?", (site, since)):
+        add("inspect", r["url"], r["inspected_at"], r["coverage"] or "")
+    for table, col, detail in (("link_ops", "source", "internal link"), ("cleanup_ops", "url", "cleanup"),
+                               ("prune_ops", "url", None)):
+        try:
+            rows = db.execute(f"SELECT * FROM {table} WHERE site = ? AND status = 'applied' AND applied_at >= ?",
+                              (site, since)).fetchall()
+        except Exception:
+            continue
+        for r in rows:
+            keys = r.keys()
+            add("edit", r[col], r["applied_at"], detail or (r["action"] if "action" in keys else "prune"),
+                r["post_id"] if "post_id" in keys else None)
+    claims = sorted(latest.values(), key=lambda c: (c["kind"], c["url"]))
+    return {"schema": SCHEMA, "repo": REPO, "domain": dom, "updated": today.isoformat(), "keep_days": keep_days,
+            "acts": ["bing", "edit", "indexnow", "inspect"], "covers": ["bing", "edit", "indexnow", "inspect"],
+            "usage": {k: dict(sorted(v.items())) for k, v in sorted(usage.items())}, "claims": claims}
+
+
+def dump(doc):
+    """One header field and one claim per line, as the siblings write it, so git diffs stay small."""
+    head = {k: v for k, v in doc.items() if k != "claims"}
+    lines = ["{"] + [f" {json.dumps(k)}: {json.dumps(v, sort_keys=True)}," for k, v in head.items()]
+    lines.append(' "claims": [')
+    claims = doc.get("claims") or []
+    lines += [f"  {json.dumps(c, sort_keys=True)}{',' if i < len(claims) - 1 else ''}" for i, c in enumerate(claims)]
+    lines += [" ]", "}"]
+    return "\n".join(lines) + "\n"
+
+
+def export(db, sites, out_dir, today=None):
+    """Write data/coord/<domain>.json for each site into out_dir. -> {domain: claims written}."""
+    from pathlib import Path
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    done = {}
+    for s in sites:
+        doc = build(db, s, today)
+        p = out / f"{doc['domain']}.json"
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(dump(doc), encoding="utf-8")
+        tmp.replace(p)
+        done[doc["domain"]] = len(doc["claims"])
+    return done
+
+
+PUBLISH_EVERY_MIN = 360            # at most 4 uploads a day per changed site: KV writes are a daily budget
+_PUBLISHED_KEY = "__coord_published__"
+
+
+def publish(db, dash, sites, now=None, force=False):
+    """Upload each site's document to the dashboard at most every PUBLISH_EVERY_MIN minutes (the coord-publish workflow commits them to
+    data/coord/). Only a document that changed is sent. -> number uploaded. Never raises."""
+    from . import store
+    if dash is None:
+        return 0
+    t = now or dt.datetime.now(UTC)
+    meta = store.get_meta(db, _PUBLISHED_KEY) or {}
+    last = meta.get("at")
+    if not force and last:
+        try:
+            if (t - dt.datetime.fromisoformat(last)).total_seconds() < PUBLISH_EVERY_MIN * 60:
+                return 0
+        except ValueError:
+            pass
+    hashes, sent = dict(meta.get("sha") or {}), 0
+    for s in sites:
+        try:
+            text = dump(build(db, s, today=t.date()))
+            h = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            if hashes.get(s) == h and not force:
+                continue
+            dash.put_coord(_dom(s), text)
+            hashes[s], sent = h, sent + 1
+        except Exception as e:
+            log(f"[coord] {s}: claims not published ({type(e).__name__}: {str(e)[:120]})")
+    store.set_meta(db, _PUBLISHED_KEY, at=t.isoformat(timespec="seconds"), sha=hashes)
+    db.commit()
+    if sent:
+        log(f"[coord] published this engine's claims for {sent} site(s) (portfolio-coord/1)")
+    return sent
+
+
+# ---------------------------------------------------------------- import
+
+def parse(text, repo, domain):
+    """A sibling's file -> {"inspect": {exact_key: day}, "usage": {kind: {day: n}}} or None when it is not ours."""
+    doc = json.loads(text)
+    dom = _dom(domain)
+    if not isinstance(doc, dict) or doc.get("schema") != SCHEMA or _dom(str(doc.get("domain") or "")) != dom:
+        return None
+    seen = {}
+    for c in doc.get("claims") or []:
+        if not isinstance(c, dict) or c.get("kind") != "inspect" or c.get("exact") is False:
+            continue
+        url, day = str(c.get("url") or ""), str(c.get("day") or "")[:10]
+        if url and len(day) == 10 and _owns(dom, url):
+            k = exact_key(url)
+            seen[k] = max(seen.get(k, ""), day)
+    usage = doc.get("usage") if isinstance(doc.get("usage"), dict) else {}
+    return {"inspect": seen, "usage": usage}
+
+
+def _http_get(url):
+    import requests
+    try:
+        r = requests.get(url, timeout=TIMEOUT, headers={"User-Agent": config.UA})
+        if r.status_code != 200 or len(r.content) > MAX_BYTES:
+            return r.status_code, ""
+        return 200, r.text
+    except requests.RequestException:
+        return 0, ""
+
+
+def sibling_view(domain, fetch=None, now=None):
+    """{"inspected": {exact_key: newest day}, "used_today": {repo: n}, "unknown": [repos]} for one domain, cached."""
+    from . import coordination
+    dom = _dom(domain)
+    if fetch is None and coordination.mode() == "off":
+        return {"inspected": {}, "used_today": {}, "unknown": list(SIBLINGS), "off": True}
+    with _lock:
+        hit = _cache.get(dom)
+        if hit and time.monotonic() - hit[0] < CACHE_S and fetch is None:
+            return hit[1]
+    fetch = fetch or _http_get
+    today = (now or dt.datetime.now(UTC)).date().isoformat()
+    view = {"inspected": {}, "used_today": {}, "unknown": []}
+    for repo in SIBLINGS:
+        if _spent["s"] > BUDGET_S:
+            view["unknown"].append(repo)
+            continue
+        t0 = time.monotonic()
+        status, text = fetch(RAW.format(repo=repo, domain=dom))
+        _spent["s"] += time.monotonic() - t0
+        if status == 404:
+            continue                    # this sibling publishes no claims for the site: nothing to coordinate with
+        try:
+            got = parse(text, repo, dom) if status == 200 else None
+        except ValueError:
+            got = None
+        if got is None:
+            view["unknown"].append(repo)
+            continue
+        for k, day in got["inspect"].items():
+            view["inspected"][k] = max(view["inspected"].get(k, ""), day)
+        n = (got["usage"].get("inspect") or {}).get(today)
+        if isinstance(n, int) and n > 0:
+            view["used_today"][repo] = n
+    with _lock:
+        _cache[dom] = (time.monotonic(), view)
+    return view
+
+
+def filter_inspections(db, site, cands, fetch=None, now=None):
+    """(the candidates to inspect, inspection calls siblings spent on the property today). A candidate is skipped when
+    a sibling inspected it within SIBLING_INSPECT_DAYS and this engine's own last inspection is under OWN_FRESH_DAYS
+    old (so this engine's own evidence never goes stale because of a sibling)."""
+    if not cands:
+        return cands, 0
+    try:
+        view = sibling_view(site, fetch=fetch, now=now)
+    except Exception as e:
+        log(f"[coord] {site}: sibling claims not read ({type(e).__name__}); nothing skipped")
+        return cands, 0
+    used = sum(view["used_today"].values())
+    if not view["inspected"]:
+        return cands, used
+    t = now or dt.datetime.now(UTC)
+    sib_since = (t - dt.timedelta(days=SIBLING_INSPECT_DAYS)).date().isoformat()
+    own_since = (t - dt.timedelta(days=OWN_FRESH_DAYS)).isoformat(timespec="seconds")
+    recent = {k for k, d in view["inspected"].items() if d >= sib_since}
+    if not recent:
+        return cands, used
+    fresh_own = set()
+    for i in range(0, len(cands), 500):
+        chunk = cands[i:i + 500]
+        q = ",".join("?" * len(chunk))
+        fresh_own |= {r[0] for r in db.execute(
+            f"SELECT url FROM gsc_history WHERE url IN ({q}) GROUP BY url HAVING MAX(inspected_at) >= ?",
+            (*chunk, own_since))}
+    kept = [u for u in cands if not (exact_key(u) in recent and u in fresh_own)]
+    skipped = len(cands) - len(kept)
+    if skipped or used:
+        log(f"[coord] {site}: {skipped} inspections left to a sibling that inspected them within "
+            f"{SIBLING_INSPECT_DAYS} days; siblings spent {used} calls on the property today"
+            + (f"; unknown: {', '.join(view['unknown'])}" if view["unknown"] else ""))
+    return kept, used
+
+
+def reset_cache():
+    with _lock:
+        _cache.clear()
+    _spent["s"] = 0.0

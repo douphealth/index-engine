@@ -1,0 +1,4 @@
+# The hosted runner (docs/hosted-runner.md) runs requirements.txt plus these. The PC does not need them: without
+# `cryptography` its encrypted state snapshots are off and the log says so (engine/statebackup.py).
+-r requirements.txt
+cryptography>=42

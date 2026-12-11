@@ -64,13 +64,26 @@ export const HOUR_MS = 3600 * 1000;
 // after a day, so a PC that comes back after a long time off does not run a stale request.
 export const STUCK_RUN_HOURS = 3;
 export const PENDING_EXPIRY_HOURS = 24;
+export const MAX_ATTEMPTS = 2;
 export function sweepStuckCommands(env) {
+  // A claim with a lease (an engine with the runner lease) is judged by it: lapsed and tried fewer than MAX_ATTEMPTS
+  // times, it goes back to pending for whichever runner holds the lease next; otherwise it fails. A claim without one
+  // (an older engine) keeps the STUCK_RUN_HOURS rule.
   return env.DB.prepare(
-    `UPDATE commands SET status = 'failed', finished_at = ?,
-       result = CASE WHEN status = 'pending' THEN 'expired: PC offline' ELSE ? END
-     WHERE (status = 'running' AND picked_at < ?) OR (status = 'pending' AND created_at < ?)`
-  ).bind(now(), `The engine stopped before finishing (no report for ${STUCK_RUN_HOURS} hours).`,
-    ago(STUCK_RUN_HOURS * HOUR_MS), ago(PENDING_EXPIRY_HOURS * HOUR_MS));
+    `UPDATE commands SET
+       status = CASE WHEN status = 'running' AND lease_until IS NOT NULL AND lease_until < ? AND attempts < ? THEN 'pending' ELSE 'failed' END,
+       finished_at = CASE WHEN status = 'running' AND lease_until IS NOT NULL AND lease_until < ? AND attempts < ? THEN NULL ELSE ? END,
+       picked_at = CASE WHEN status = 'running' AND lease_until IS NOT NULL AND lease_until < ? AND attempts < ? THEN NULL ELSE picked_at END,
+       result = CASE WHEN status = 'pending' THEN 'expired: PC offline'
+                     WHEN lease_until IS NOT NULL AND attempts < ? THEN 'retry: the runner that claimed it stopped renewing (' || COALESCE(picked_by, '?') || ')'
+                     WHEN lease_until IS NOT NULL THEN 'The runner stopped before finishing, ' || attempts || ' attempts.'
+                     ELSE ? END
+     WHERE (status = 'running' AND lease_until IS NULL AND picked_at < ?)
+        OR (status = 'running' AND lease_until IS NOT NULL AND lease_until < ?)
+        OR (status = 'pending' AND created_at < ?)`
+  ).bind(now(), MAX_ATTEMPTS, now(), MAX_ATTEMPTS, now(), now(), MAX_ATTEMPTS, MAX_ATTEMPTS,
+    `The engine stopped before finishing (no report for ${STUCK_RUN_HOURS} hours).`,
+    ago(STUCK_RUN_HOURS * HOUR_MS), now(), ago(PENDING_EXPIRY_HOURS * HOUR_MS));
 }
 
 export const SITE_RE = /^[a-z0-9.-]{3,80}$/;

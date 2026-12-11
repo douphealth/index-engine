@@ -22,6 +22,7 @@ your PC (Windows task, every 10 min)                    Cloudflare: index-engine
 ```
 
 - **Credentials never leave the PC.** The dashboard only receives results.
+- **Running without the PC (since this change; [docs/hosted-runner.md](docs/hosted-runner.md)).** One runner at a time holds the dashboard's *runner lease*: the PC today, a GitHub-hosted job as its fallback (or primary) once the owner enables it. Every engine write carries the lease's fence, so a runner that lost the lease cannot write; URL Inspection quota is reserved in a shared ledger; the engine database travels between machines as an encrypted snapshot; and the engine's actions are published for the sibling engines as `data/coord/<site>.json` (portfolio-coord/1). Off until the owner takes the stages in that page.
 - **Commands from the dashboard wait for the PC.** "Run now" is picked up within 10 minutes whenever the PC is on. When the PC has not checked in for 30 minutes the dashboard says so as you queue the run; a run nobody picked up expires after a day (*expired: PC offline*).
 - **The dashboard notices a silent PC.** The PC cannot report its own absence, so the watchdog in the dashboard Worker does, every 15 minutes, from the heartbeats.
 - **The repo holds code only.** Data, logs, backups and secrets are git-ignored. The credential files live in `D:\Claude\SEO-Setup\`:

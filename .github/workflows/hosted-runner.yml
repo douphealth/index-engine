@@ -1,0 +1,139 @@
+name: Hosted runner
+
+# The engine's tick on a GitHub-hosted runner (free for this public repository), so the engine keeps running when the
+# owner's PC is off. docs/hosted-runner.md has the staged migration; nothing here runs until the owner sets the
+# repository variable HOSTED_RUNNER (standby | primary), creates the environment `hosted-runner` with its secrets, and
+# sets the dashboard setting runner_hosted to the same value. The dashboard's runner lease (dashboard/lib/runner.js)
+# makes sure the PC and this job never act at the same time; `concurrency` keeps two of these jobs from overlapping.
+#
+# This repository is public, and so are its Actions logs: the engine's own output goes to a file and to the dashboard
+# (as on the PC), never to the job log. The job log shows only step outcomes. State between jobs is an AES-256-GCM
+# encrypted snapshot (engine/statebackup.py) in the Actions cache and, every 6 hours, in the dashboard; the key is a
+# secret, so a fork or a reader of the cache gets ciphertext only.
+
+on:
+  schedule:
+    - cron: "3-59/10 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: hosted-runner
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  tick:
+    if: vars.HOSTED_RUNNER == 'standby' || vars.HOSTED_RUNNER == 'primary'
+    runs-on: ubuntu-latest
+    environment: hosted-runner
+    timeout-minutes: 175
+    env:
+      INDEX_ENGINE_RUNNER_KIND: hosted
+      INDEX_ENGINE_RUNNER_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
+      INDEX_ENGINE_NO_UPDATE: "1"
+      INDEX_ENGINE_BACKUP_KEY: ${{ secrets.INDEX_ENGINE_BACKUP_KEY }}
+      PYTHONUNBUFFERED: "1"
+    defaults:
+      run:
+        working-directory: index-engine
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          path: index-engine
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: index-engine/requirements-hosted.txt
+      - run: pip install -q -r requirements-hosted.txt
+
+      - name: Credentials (files outside the checkout, never printed)
+        env:
+          GSC_BING: ${{ secrets.GSC_BING }}
+          DASHBOARD_URL: ${{ secrets.DASHBOARD_URL }}
+          ENGINE_TOKEN: ${{ secrets.ENGINE_TOKEN }}
+          WP_CREDENTIALS_JSON: ${{ secrets.WP_CREDENTIALS_JSON }}
+          INDEXNOW_KEYS_JSON: ${{ secrets.INDEXNOW_KEYS_JSON }}
+        run: |
+          umask 077
+          test -n "$GSC_BING" && test -n "$DASHBOARD_URL" && test -n "$ENGINE_TOKEN" && test -n "$INDEX_ENGINE_BACKUP_KEY" \
+            || { echo "::error::the hosted-runner environment lacks GSC_BING, DASHBOARD_URL, ENGINE_TOKEN or INDEX_ENGINE_BACKUP_KEY"; exit 1; }
+          printf '%s' "$GSC_BING" > ../GSC-Bing.txt
+          python -I -c 'import json, os; print(json.dumps({"url": os.environ["DASHBOARD_URL"], "token": os.environ["ENGINE_TOKEN"]}))' > ../Index-Engine-Dashboard.json
+          if [ -n "$INDEXNOW_KEYS_JSON" ]; then printf '%s' "$INDEXNOW_KEYS_JSON" > indexnow_keys.json; fi
+          # {"site.com": "<the site's credentials.txt>"}: one folder per site, as on the PC (engine/wp.py site_dir).
+          if [ -n "$WP_CREDENTIALS_JSON" ]; then
+            python -I - <<'EOF'
+          import json, os, pathlib, re
+          for site, text in json.loads(os.environ["WP_CREDENTIALS_JSON"]).items():
+              if not re.fullmatch(r"[a-z0-9.-]{3,80}", site):
+                  raise SystemExit("bad site name in WP_CREDENTIALS_JSON")
+              d = pathlib.Path("..") / site
+              d.mkdir(exist_ok=True)
+              (d / "credentials.txt").write_text(text, encoding="utf-8")
+          EOF
+          fi
+          mkdir -p ../Index-Engine-Interventions out state
+
+      - name: Take the runner lease (ends the job when another runner holds it)
+        id: lease
+        run: |
+          set +e
+          python indexengine.py lease > "$RUNNER_TEMP/lease.json"; code=$?
+          set -e
+          python -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print("held" if d["held"] else "standing by"); open(sys.argv[2],"a").write(f"INDEX_ENGINE_RUNNER_FENCE={d.get(\"fence\") or 0}\n")' "$RUNNER_TEMP/lease.json" "$GITHUB_ENV"
+          if [ "$code" = "75" ]; then echo "held=no" >> "$GITHUB_OUTPUT"; exit 0; fi
+          test "$code" = "0"
+          echo "held=yes" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the encrypted state (Actions cache)
+        if: steps.lease.outputs.held == 'yes'
+        uses: actions/cache/restore@v4
+        with:
+          path: index-engine/state/snapshot.iebk
+          key: ie-state-${{ github.run_id }}
+          restore-keys: ie-state-
+
+      - name: Install the newest state (cache, or the dashboard's if newer); never start without one
+        if: steps.lease.outputs.held == 'yes'
+        run: |
+          if [ -f state/snapshot.iebk ]; then python indexengine.py restore --from-file state/snapshot.iebk --force > /dev/null; fi
+          python indexengine.py restore --if-newer > /dev/null || true
+          test -f out/index_engine.db || { echo "::error::no state snapshot to start from: upload one from the PC first (docs/hosted-runner.md step 2)"; exit 1; }
+
+      - name: Canary (this code against a copy of the state)
+        if: steps.lease.outputs.held == 'yes'
+        run: |
+          python -I -c 'import sqlite3,sys; s=sqlite3.connect(sys.argv[1]); d=sqlite3.connect(sys.argv[2]); s.backup(d); d.close(); s.close()' out/index_engine.db "$RUNNER_TEMP/canary.db"
+          python indexengine.py canary --db "$RUNNER_TEMP/canary.db" > "$RUNNER_TEMP/canary.log" 2>&1
+
+      - name: Tick
+        if: steps.lease.outputs.held == 'yes'
+        run: |
+          set +e
+          python indexengine.py tick --no-update > "$RUNNER_TEMP/tick.log" 2>&1; code=$?
+          set -e
+          python indexengine.py runtime 2>/dev/null | python -I -c 'import json,sys; d=json.load(sys.stdin); print("verdict:", d.get("verdict"), "| checks needing attention:", len(d.get("stale") or []))' || true
+          exit $code
+
+      - name: Snapshot the state (every job to the cache; every 6 hours to the dashboard too)
+        if: always() && steps.lease.outputs.held == 'yes'
+        run: |
+          test -f out/index_engine.db || exit 0
+          upload=""
+          if [ $(( $(date -u +%H) % 6 )) -eq 0 ] && [ $(date -u +%M) -lt 10 ]; then upload="--upload"; fi
+          python indexengine.py backup --to-file state/snapshot.iebk $upload > /dev/null
+
+      - name: Save the encrypted state
+        if: always() && steps.lease.outputs.held == 'yes'
+        uses: actions/cache/save@v4
+        with:
+          path: index-engine/state/snapshot.iebk
+          key: ie-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Give the lease back if the job stopped part-way
+        if: failure() && steps.lease.outputs.held == 'yes'
+        run: python indexengine.py lease --release > /dev/null || true

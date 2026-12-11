@@ -17,7 +17,7 @@ from collections import Counter, defaultdict, deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from urllib.parse import quote
 
-from . import alerts, config, store
+from . import alerts, config, portfolio_coord, runner, store
 from .util import (connect_phase, days_since, err_text, fetched, is_transient, log, norm, now_iso, pacific_day, parse_ts,
                    retrying, retrying_write)
 
@@ -395,15 +395,42 @@ def inspect_due(db, client, props, max_per_site=None, include_taxonomy=False, on
                 continue
         else:
             cands = inspection_candidates(db, site, include_taxonomy)
+        if only_urls is None:
+            # Sibling engines on the same property (portfolio-coord/1): skip what they inspected within 7 days while
+            # this engine's own reading is under 14 days old, and leave room for what they spent today.
+            cands, sib_used = portfolio_coord.filter_inspections(db, site, cands)
+            left -= sib_used
         budget[site] = max(0, left)
         queues[site] = cands[:budget[site]]
         log(f"[google] {site}: {len(cands)} URLs need an inspection; quota left today {left}; inspecting {len(queues[site])}")
-    total = sum(len(q) for q in queues.values())
-    if not total:
+    blocked = runner.writes_blocked()
+    if blocked:
+        log(f"[google] no inspections: {blocked}")
         return {"at": now_iso(), "attempted": 0, "answered": 0, "transient_errors": 0, "retried_ok": 0, "left": 0}
-    workers = max(1, min(total, config.INSPECT_WORKERS_PER_PROPERTY * len(queues), config.INSPECT_WORKERS_MAX,
-                         max_workers or total))
-    return _Inspection(db, client, {s: props[s] for s in queues}, queues, budget, day, workers).run()
+    # The quota is shared by every runner of this engine (the PC and a hosted runner keep separate databases): reserve
+    # it in the dashboard's ledger first and settle what was used. Without the ledger the local count stands alone.
+    grants = {}
+    for site in list(queues):
+        want = len(queues[site])
+        if not want:
+            continue
+        g = runner.reserve("inspect", props[site], day, want, config.INSPECT_DAILY_LIMIT - config.INSPECT_SAFETY_MARGIN)
+        if g is not None:
+            grants[site] = (g, store.quota_used(db, day, props[site])[0])
+            if g["granted"] < want:
+                log(f"[google] {site}: the shared quota ledger grants {g['granted']} of {want} inspections today")
+            queues[site] = queues[site][:g["granted"]]
+            budget[site] = min(budget[site], g["granted"])
+    total = sum(len(q) for q in queues.values())
+    try:
+        if not total:
+            return {"at": now_iso(), "attempted": 0, "answered": 0, "transient_errors": 0, "retried_ok": 0, "left": 0}
+        workers = max(1, min(total, config.INSPECT_WORKERS_PER_PROPERTY * len(queues), config.INSPECT_WORKERS_MAX,
+                             max_workers or total))
+        return _Inspection(db, client, {s: props[s] for s in queues}, queues, budget, day, workers).run()
+    finally:
+        for site, (g, before) in grants.items():
+            runner.settle(g["id"], max(0, store.quota_used(db, day, props[site])[0] - before))
 
 
 TRANSIENT_HTTP = frozenset({500, 502, 503, 504})

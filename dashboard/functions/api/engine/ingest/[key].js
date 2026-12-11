@@ -13,8 +13,12 @@ const RUN_LOG_TTL_S = 14 * 24 * 3600;
 const SITE_KEY = /^site:[a-z0-9.-]{3,80}(:(prune|opportunities|crawl|revival|diagnosis|aeo))?$/;
 export const RUN_LOG_KEY = /^log:\d{1,10}$/;
 
+// This engine's portfolio-coord/1 claims per site (engine/portfolio_coord.py), served to the coord-publish workflow
+// by GET /api/engine/coord, which commits them to data/coord/ for the sibling engines.
+export const COORD_KEY = /^coord:[a-z0-9.-]{3,80}$/;
+
 export function validKey(key) {
-  return key === "summary" || key === "log" || key === "health" || RUN_LOG_KEY.test(key) || SITE_KEY.test(key);
+  return COORD_KEY.test(key) || key === "summary" || key === "log" || key === "health" || RUN_LOG_KEY.test(key) || SITE_KEY.test(key);
 }
 
 export const onRequestPut = handle(async ({ request, params, env }) => {

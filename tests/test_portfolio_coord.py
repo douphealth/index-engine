@@ -1,0 +1,132 @@
+"""portfolio-coord/1 (engine/portfolio_coord.py): this engine's claims in the format the sibling engines read
+(douphealth/aeo-optimization aeo/coord.py parse_coord), and their claims read before spending inspection quota."""
+import datetime as dt
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from engine import portfolio_coord as pc
+from test_equity_v3 import S, U, new_db
+
+UTC = dt.timezone.utc
+NOW = dt.datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
+
+
+def at(days):
+    return (NOW - dt.timedelta(days=days)).isoformat(timespec="seconds")
+
+
+def seed(db):
+    for p in ("a", "b", "c", "d"):
+        db.execute("INSERT INTO urls(url, site, kind, in_sitemap) VALUES(?,?,?,1)", (U(p), S, "post"))
+    db.executemany("INSERT INTO submissions(url, channel, submitted_at, lastmod, http_status) VALUES(?,?,?,?,?)", [
+        (U("a"), "indexnow", at(2), None, 200), (U("a"), "indexnow", at(1), None, 202),
+        (U("b"), "bing", at(3), None, 200), (U("c"), "bing", at(3), None, 429),       # refused: not a claim
+        (U("d"), "indexnow", at(45), None, 200)])                                     # older than 30 days
+    db.executemany("INSERT INTO gsc_history(url, inspected_at, coverage) VALUES(?,?,?)", [
+        (U("a"), at(0), "Submitted and indexed"), (U("b"), at(5), "Crawled - currently not indexed")])
+    db.execute("INSERT INTO link_ops(id, site, source, target, anchor, post_id, status, applied_at) "
+               "VALUES('l1', ?, ?, ?, 'x', 42, 'applied', ?)", (S, U("c"), U("a"), at(1)))
+    db.execute("INSERT INTO link_ops(id, site, source, target, anchor, post_id, status, applied_at) "
+               "VALUES('l2', ?, ?, ?, 'x', 43, 'undone', ?)", (S, U("d"), U("a"), at(1)))
+
+
+class Export(unittest.TestCase):
+    def test_document_has_the_shape_the_siblings_parse(self):
+        db = new_db()
+        seed(db)
+        doc = pc.build(db, S, today=NOW.date())
+        self.assertEqual(doc["schema"], "portfolio-coord/1")
+        self.assertEqual(doc["repo"], "douphealth/index-engine")
+        self.assertEqual(doc["domain"], S)
+        self.assertEqual(set(doc["covers"]), {"bing", "indexnow", "inspect", "edit"})
+        got = {(c["kind"], c["url"], c["day"]) for c in doc["claims"]}
+        self.assertEqual(got, {("indexnow", U("a"), at(1)[:10]), ("bing", U("b"), at(3)[:10]),
+                               ("inspect", U("a"), at(0)[:10]), ("inspect", U("b"), at(5)[:10]),
+                               ("edit", U("c"), at(1)[:10])})
+        edit = next(c for c in doc["claims"] if c["kind"] == "edit")
+        self.assertEqual(edit["post_id"], "42")
+        self.assertEqual(doc["usage"]["indexnow"], {at(2)[:10]: 1, at(1)[:10]: 1})
+        for c in doc["claims"]:
+            self.assertTrue(set(c) <= {"kind", "url", "day", "detail", "post_id"})
+
+    def test_dump_is_valid_json_one_claim_per_line_and_export_is_atomic(self):
+        db = new_db()
+        seed(db)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = pc.export(db, [S], tmp, today=NOW.date())
+            p = Path(tmp) / f"{S}.json"
+            text = p.read_text(encoding="utf-8")
+            self.assertEqual(json.loads(text), pc.build(db, S, today=NOW.date()))
+            self.assertEqual(out, {S: 5})
+            self.assertEqual(sum(1 for line in text.splitlines() if line.startswith('  {"')), 5)
+            self.assertEqual(list(Path(tmp).glob("*.tmp")), [])
+
+    def test_an_empty_site_still_publishes_a_file(self):
+        doc = pc.build(new_db(), "empty.example", today=NOW.date())
+        self.assertEqual(doc["claims"], [])
+        self.assertEqual(json.loads(pc.dump(doc))["claims"], [])
+
+
+def sibling_file(domain, claims, usage=None, schema="portfolio-coord/1"):
+    return json.dumps({"schema": schema, "repo": "douphealth/aeo-optimization", "domain": domain,
+                       "covers": ["inspect"], "usage": usage or {}, "claims": claims})
+
+
+class Import(unittest.TestCase):
+    def setUp(self):
+        pc.reset_cache()
+        self.addCleanup(pc.reset_cache)
+        p = mock.patch.object(pc, "log")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def fetcher(self, files):
+        def fetch(url):
+            for repo, text in files.items():
+                if f"/{repo}/" in url:
+                    return (200, text) if isinstance(text, str) else text
+            return 404, ""
+        return fetch
+
+    def test_skip_only_what_a_sibling_inspected_this_week_while_our_own_reading_is_fresh(self):
+        db = new_db()
+        db.executemany("INSERT INTO gsc_history(url, inspected_at, coverage) VALUES(?,?,?)",
+                       [(U("a"), at(3), "x"), (U("b"), at(30), "x")])
+        fetch = self.fetcher({"douphealth/aeo-optimization": sibling_file(S, [
+            {"kind": "inspect", "url": U("a"), "day": at(2)[:10]},          # recent, our own reading fresh: skipped
+            {"kind": "inspect", "url": U("b"), "day": at(2)[:10]},          # recent, our own reading stale: kept
+            {"kind": "inspect", "url": U("c"), "day": at(9)[:10]},          # too old: kept
+            {"kind": "inspect", "url": "https://other.example/a/", "day": at(1)[:10]},
+        ], usage={"inspect": {NOW.date().isoformat(): 120}})})
+        kept, used = pc.filter_inspections(db, S, [U("a"), U("b"), U("c")], fetch=fetch, now=NOW)
+        self.assertEqual(kept, [U("b"), U("c")])
+        self.assertEqual(used, 120)
+
+    def test_unknown_or_foreign_files_skip_nothing(self):
+        db = new_db()
+        db.execute("INSERT INTO gsc_history(url, inspected_at, coverage) VALUES(?,?,?)", (U("a"), at(1), "x"))
+        claim = [{"kind": "inspect", "url": U("a"), "day": at(1)[:10]}]
+        for files in ({"douphealth/aeo-optimization": (500, "")},
+                      {"douphealth/aeo-optimization": "{not json"},
+                      {"douphealth/aeo-optimization": sibling_file(S, claim, schema="other/2")},
+                      {"douphealth/aeo-optimization": sibling_file("other.example", claim)}):
+            pc.reset_cache()
+            kept, used = pc.filter_inspections(db, S, [U("a")], fetch=self.fetcher(files), now=NOW)
+            self.assertEqual(kept, [U("a")], files)
+            self.assertEqual(used, 0)
+
+    def test_coordination_off_reads_nothing(self):
+        with mock.patch.dict("os.environ", {"INDEX_ENGINE_COORDINATION": "off"}), \
+                mock.patch.object(pc, "_http_get", side_effect=AssertionError("no network in tests")):
+            self.assertEqual(pc.filter_inspections(new_db(), S, [U("a")]), ([U("a")], 0))
+
+    def test_exact_key_matches_the_siblings(self):
+        self.assertEqual(pc.exact_key("HTTPS://WWW.A.example/p/?x=1#f"), "https://www.a.example/p/?x=1")
+        self.assertNotEqual(pc.exact_key("https://a.example/p"), pc.exact_key("https://a.example/p/"))
+
+
+if __name__ == "__main__":
+    unittest.main()

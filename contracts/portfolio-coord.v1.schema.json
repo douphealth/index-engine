@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/douphealth/index-engine/contracts/portfolio-coord.v1.schema.json",
+  "title": "portfolio-coord/1: one engine's actions on one site",
+  "description": "The sibling engines' shared, public claim format, defined by douphealth/aeo-optimization (aeo/coord.py, docs/coordination.md) and published by each engine at data/coord/<domain>.json on its main branch. Index Engine writes it from engine/portfolio_coord.py (copied to data/coord/ by .github/workflows/coord-publish.yml) and reads its siblings' files before spending URL Inspection quota. One claim per (kind, url): the newest day.",
+  "type": "object",
+  "required": ["schema", "repo", "domain", "claims"],
+  "properties": {
+    "schema": {"const": "portfolio-coord/1"},
+    "repo": {"type": "string", "description": "owner/name of the publishing engine"},
+    "domain": {"type": "string", "description": "the site, lower case, without www."},
+    "updated": {"type": "string", "description": "YYYY-MM-DD"},
+    "keep_days": {"type": "integer"},
+    "acts": {"type": "array", "items": {"enum": ["bing", "indexnow", "inspect", "edit"]}},
+    "covers": {"type": "array", "items": {"enum": ["bing", "indexnow", "inspect", "edit"]},
+               "description": "kinds this file lists every time the engine acts; a kind in acts but not in covers is unknown to readers"},
+    "usage": {"type": "object", "description": "{kind: {YYYY-MM-DD: calls}}",
+              "additionalProperties": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}},
+    "claims": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["kind", "day"],
+        "properties": {
+          "kind": {"enum": ["bing", "indexnow", "inspect", "edit"]},
+          "url": {"type": "string", "description": "the exact address acted on (scheme, host with www as written, path)"},
+          "day": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$"},
+          "exact": {"type": "boolean", "description": "false: day is only the latest possible day (readers hold nothing on it)"},
+          "post_id": {"type": "string"},
+          "detail": {"type": "string"}
+        }
+      }
+    }
+  }
+}

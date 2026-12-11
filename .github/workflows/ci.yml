@@ -3,7 +3,7 @@ name: Engine selftest
 on:
   push:
     branches: [main]
-    paths: ["engine/**", "tests/**", "indexengine.py", "requirements.txt", "requirements-dev.txt", "dashboard/**", ".github/workflows/ci.yml"]
+    paths: ["engine/**", "tests/**", "tools/**", "indexengine.py", "requirements.txt", "requirements-dev.txt", "requirements-hosted.txt", "dashboard/**", ".github/workflows/ci.yml"]
   pull_request:
   workflow_call:
 
@@ -91,3 +91,27 @@ jobs:
           path: qa-output/
           retention-days: 7
           if-no-files-found: ignore
+
+  # The engine's client code against the real dashboard Functions (tests/e2e_hosted_runner.py): runner lease and
+  # fencing across a PC outage, duplicate command claims, the shared quota, encrypted state moving between machines,
+  # and the coordination claims read by AEO Optimization's own parser.
+  e2e-hosted-runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: douphealth/aeo-optimization
+          path: aeo-optimization
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: pip install -r requirements-hosted.txt pyyaml
+      - run: python tests/e2e_hosted_runner.py
+        env:
+          INDEX_ENGINE_COORDINATION: "off"
+          AEO_REPO: ${{ github.workspace }}/aeo-optimization
