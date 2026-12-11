@@ -14,7 +14,11 @@ GIT = update.git_exe()
 
 
 def git(cwd, *args):
-    return subprocess.run([GIT, *args], cwd=str(cwd), capture_output=True, text=True, check=True).stdout.strip()
+    # As update.py runs git: no console of its own and no stdin. Under the scheduled task the tests run windowless
+    # (pythonw, CREATE_NO_WINDOW); a git that opened its own console there was killed by its close event
+    # (exit 0xC000013A), and the PC rejected c7ba6c3 for it on 10 Dec 2026.
+    return subprocess.run([GIT, *args], cwd=str(cwd), capture_output=True, text=True, check=True,
+                          stdin=subprocess.DEVNULL, creationflags=update.NO_WINDOW).stdout.strip()
 
 
 @unittest.skipUnless(GIT, "git is not installed")

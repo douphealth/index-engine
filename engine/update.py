@@ -69,7 +69,8 @@ class Updater:
     # ---------------------------------------------------------------- plumbing
     def git(self, *args, timeout=120, check=True):
         r = subprocess.run([self.git_path, *args], cwd=str(self.repo), capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=timeout, creationflags=NO_WINDOW)
+                           encoding="utf-8", errors="replace", timeout=timeout, creationflags=NO_WINDOW,
+                           stdin=subprocess.DEVNULL)
         if check and r.returncode != 0:
             raise RuntimeError(f"git {args[0]} failed: {(r.stderr or r.stdout).strip()[:200]}")
         return r

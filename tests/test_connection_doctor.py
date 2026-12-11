@@ -51,6 +51,9 @@ def offline_patches(stack, metas=None, folder=None):
     stack.enter_context(patch("engine.doctor.wp.WPClient", StubWP))
     stack.enter_context(patch("engine.doctor.credentials_dir", return_value=folder))
     stack.enter_context(patch("engine.doctor._indexnow", return_value=True))
+    # wp.site_dir scans (_scan_dir) config.PORTFOLIO (the repo's parent folder) for a site without a known folder: about 1 s per
+    # such site on the PC, which made the timing test below fail there once that folder grew (10 Dec 2026).
+    stack.enter_context(patch("engine.doctor.wp._scan_dir", return_value=None))
 
 
 class DoctorTests(unittest.TestCase):

@@ -184,11 +184,14 @@ class Runtime(unittest.TestCase):
         self.assertEqual(r["verdict"], "attention")                                       # the shared folder is missing
         self.assertTrue(any("coordination enforced" in s for s in r["stale"]))
         self.assertFalse((Path(self.tmp.name) / "shared").exists())                       # nothing was created
+        ro = runtime._ro(self.path)
+        self.addCleanup(ro.close)                                     # Windows cannot delete a file still open
         with self.assertRaises(sqlite3.OperationalError):
-            runtime._ro(self.path).execute("CREATE TABLE x(y)")
+            ro.execute("CREATE TABLE x(y)")
 
     def test_a_silent_scheduler_is_reported(self):
         db = runtime._ro(self.path)
+        self.addCleanup(db.close)
         r = runtime.report(db, now=NOW + dt.timedelta(hours=2), sites=[])
         self.assertTrue(any("no tick for" in s for s in r["stale"]))
 
