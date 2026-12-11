@@ -496,7 +496,7 @@ def _apply_one(db, it, wpc, auto=False):
         bk.write_text(json.dumps({"item": {k: it.get(k) for k in ("id", "site", "url")}, "post": loc, "raw_before": raw},
                                  ensure_ascii=False), encoding="utf-8")
         try:
-            wpc.update(loc[0], loc[1], new, expect=raw)    # a cut section is a content change: the date moves
+            wpc.update(loc[0], loc[1], new, expect=raw, url=it["url"])    # a cut section is a content change: the date moves
         except wp.WriteConflict:
             return False, "the post changed while the cleanup was being prepared (another editor or engine); nothing was saved"
         after, _ = wpc.raw(*loc)
@@ -504,7 +504,7 @@ def _apply_one(db, it, wpc, auto=False):
         had = Counter(_norm_heading(x["heading"]) for x in sections(raw))
         if after == raw or any(left[_norm_heading(g)] >= had[_norm_heading(g)] for g in gone):
             try:                                          # restore only what this save left: never another writer's text
-                wpc.update(loc[0], loc[1], raw, expect=after)
+                wpc.update(loc[0], loc[1], raw, expect=after, url=it["url"])
             except wp.WriteConflict:
                 return False, ("WordPress did not store the cleaned content, and the post changed again before it could "
                                "be restored (another editor or engine); the backup is in " + bk.name)
@@ -574,7 +574,7 @@ def _undo(db, it, wpc, report):
                    + op["backup"], None)
             return
         if not restored:
-            wpc.update(op["post_id"], op["post_type"], before, expect=raw)
+            wpc.update(op["post_id"], op["post_type"], before, expect=raw, url=op["url"])
         purged = purge(db, it["site"], [op["url"]])
         db.execute("UPDATE cleanup_ops SET status='undone' WHERE id=?", (it["id"],))
         report(it["id"], "undone", f"original content {'was already back' if restored else 'restored'} (cache purge: {purged})",

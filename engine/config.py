@@ -193,6 +193,8 @@ CHURN_OWN_SAVE_MINUTES = 15     # a save this close after one of the engine's ow
 # Interventions made outside the engine (engine/interventions.py): one JSON record per change, kept on this PC.
 # Encrypted state snapshots (engine/statebackup.py): the AES key, kept with the other credentials and never in git.
 BACKUP_KEY_FILE = Path(os.environ.get("INDEX_ENGINE_BACKUP_KEY_FILE", PORTFOLIO / "Index-Engine-Backup-Key.txt"))
+# The portfolio's shared URL write lock store (engine/sharedlocks.py): one line "<github://owner/repo@branch> <token>".
+LOCKS_FILE = Path(os.environ.get("INDEX_ENGINE_LOCKS_FILE", PORTFOLIO / "Index-Engine-Locks.txt"))
 INTERVENTIONS_DIR = Path(os.environ.get("INDEX_ENGINE_INTERVENTIONS_DIR", PORTFOLIO / "Index-Engine-Interventions"))
 # Per-URL writer coordination (engine/coordination.py, contracts/): a lease is held this long at most, and a page another
 # writer changed (recorded intervention, or a save discovery saw) is left alone this long.

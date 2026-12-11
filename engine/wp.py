@@ -124,6 +124,10 @@ class WriteConflict(RuntimeError):
     """The post changed between the read a change was made from and the save: nothing was written."""
 
 
+class LockRefused(WriteConflict):
+    """Another engine holds the page's shared write lock, or the lock store cannot be reached (enforce mode only)."""
+
+
 class WPClient:
     def __init__(self, site, base=None, creds=None):
         self.site = site
@@ -273,8 +277,12 @@ class WPClient:
                 pass
         return self._helper
 
-    def update(self, pid, typ, raw, expect=None, keep_modified=False):
+    def update(self, pid, typ, raw, expect=None, keep_modified=False, url=None):
         """Save the post's content.
+
+        url: the page's address. With it the save takes the portfolio's shared write lock for that page first
+        (engine/sharedlocks.py, the protocol of amazon-optimization ace/locks.py): in enforce mode a page another
+        engine holds, or a lock store that cannot be reached, raises LockRefused (a WriteConflict: nothing written).
 
         expect: the raw content this change was made from. The post is read again just before the save and the save
         is refused (WriteConflict, nothing written) when it no longer holds exactly that: another editor or engine
@@ -287,11 +295,17 @@ class WPClient:
         engine's helper is installed and says so). For changes that are not content changes (one internal link, its
         undo): Google asks for a page's date to move only with a substantial change, and SEO plugins copy the modified
         date into the sitemap lastmod and dateModified."""
-        if expect is not None:
-            now, _ = self.raw(pid, typ)
-            if now != expect:
-                raise WriteConflict(f"{typ}/{pid} changed since it was read; nothing was saved")
-        body = {"content": raw}
-        if keep_modified and "keep_modified" in self.helper_features():
-            body["aeo_keep_modified"] = True
-        return self._call("POST", f"{typ}/{pid}", json=body)
+        from . import sharedlocks
+        try:
+            with sharedlocks.guard(url, expect) as g:
+                if expect is not None:
+                    now, _ = self.raw(pid, typ)
+                    if now != expect:
+                        raise WriteConflict(f"{typ}/{pid} changed since it was read; nothing was saved")
+                body = {"content": raw}
+                if keep_modified and "keep_modified" in self.helper_features():
+                    body["aeo_keep_modified"] = True
+                g.check()                       # the token is still ours, right before the save
+                return self._call("POST", f"{typ}/{pid}", json=body)
+        except sharedlocks.Refused as e:
+            raise LockRefused(str(e)) from None

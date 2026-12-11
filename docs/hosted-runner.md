@@ -119,10 +119,14 @@ fallback, taking over after 30 minutes without a hosted renewal. Rollback: both 
   wait. Hosted job to hosted job is continuous through the Actions cache (RPO: none). Hosted to PC is continuous when
   the hosted runner's hourly upload was its last job's (RPO up to an hour otherwise, then quiet). RTO: 30–40 minutes
   (the standby grace plus the scheduler's delay). Not yet measured in production.
-- **Cross-engine write locks.** The runner lease makes the PC and the hosted runner one writer. It does not lock
-  WordPress posts against the sibling engines: those see this engine's edits only through the published claims
-  (hourly, after the fact) and WordPress saves. amazon-optimization has an atomic URL lock store (`ace/locks.py`,
-  `ACE_LOCKS_URL`) and the open draft PR #13 proposes another (AXIOM refs). One of them should become the single
-  authority before write volume grows; that is an owner decision.
+- **Cross-engine write locks.** The owner chose amazon-optimization's lock protocol (`ace/locks.py`) as the one
+  authority (2026-12-11); draft PR #13 (AXIOM refs) is superseded. `engine/sharedlocks.py` speaks it byte for byte
+  (CI runs it against ACE's own `Locker`), and every `WPClient.update` takes the page's lock first. It is inert until a
+  store is configured: `INDEX_ENGINE_LOCKS_URL` + `INDEX_ENGINE_LOCKS_TOKEN` (the hosted runner's secrets of the same
+  names) or the PC file `Index-Engine-Locks.txt` (`<github://owner/repo@branch> <token>`), using the SAME store as
+  ACE's `ACE_LOCKS_URL`, with a fine-grained token that can write only that branch. `INDEX_ENGINE_SHARED_LOCKS`
+  defaults to `observe` (logs what it would refuse, never blocks); `enforce` refuses a page another engine holds and
+  fails closed when the store is down. AEO does not take these locks yet: it still sees our edits only through the
+  published claims and WordPress saves.
 - **Actions pinning.** The workflows use GitHub's own actions by major tag (`actions/checkout@v4` and the like), no
   third-party actions. Pinning them to commit SHAs is a later hardening step.
