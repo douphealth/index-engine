@@ -247,6 +247,17 @@ def bing_wait_note(left, sent_today, daily, monthly):
     return note + ". An IndexNow key file removes the limit (README: IndexNow setup)"
 
 
+def _fenced(site):
+    """True (and says why) when this process may no longer send: the runner lease went to another runner mid-run. The
+    run's start is gated by changes_allowed; this is the same fence at each send, as WPClient.update has it, so a PC
+    and a hosted runner that overlap never both submit the same URLs."""
+    from . import runner
+    blocked = runner.writes_blocked()
+    if blocked:
+        log(f"[submit] {site}: stopped before sending: {blocked}")
+    return bool(blocked)
+
+
 def run(db, sites, bing_client=None, bing_sites=None, indexnow_client=None, dry_run=False, both=False,
         include_taxonomy=False, max_per_site=None):
     bing_sites = bing_sites or {}
@@ -254,6 +265,8 @@ def run(db, sites, bing_client=None, bing_sites=None, indexnow_client=None, dry_
     cap = max(0, max_per_site) if max_per_site is not None else 10**9
     summary = {}
     for site in sites:
+        if not dry_run and _fenced(site):
+            break
         cands = _candidates(db, site, include_taxonomy)
         rows = [r for r in cands if fresh_evidence(r)]
         sigs = {r["url"]: r["sketch"] for r in rows}
@@ -275,6 +288,8 @@ def run(db, sites, bing_client=None, bing_sites=None, indexnow_client=None, dry_
             items = due_now["indexnow"][: min(cap, config.INDEXNOW_MAX_PER_POST)]
             if items and dry_run:
                 log(f"[submit] {site}: would send {len(items)} URLs to IndexNow")
+            elif items and _fenced(site):
+                break
             elif items:
                 code, text = indexnow_client.submit(host, k, loc, [u for u, _ in items])
                 _record(db, items, "indexnow", code, sigs)
@@ -322,6 +337,8 @@ def run(db, sites, bing_client=None, bing_sites=None, indexnow_client=None, dry_
             elif items:
                 for i in range(0, len(items), config.BING_BATCH):
                     chunk = items[i:i + config.BING_BATCH]
+                    if _fenced(site):
+                        break
                     code, text = bing_client.submit(burl, [u for u, _ in chunk])
                     _record(db, chunk, "bing", code, sigs)
                     if code != 200:
