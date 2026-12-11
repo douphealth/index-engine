@@ -123,6 +123,45 @@ class Import(unittest.TestCase):
                 mock.patch.object(pc, "_http_get", side_effect=AssertionError("no network in tests")):
             self.assertEqual(pc.filter_inspections(new_db(), S, [U("a")]), ([U("a")], 0))
 
+    def test_prefetch_reads_every_site_once_in_parallel_and_the_filters_then_read_nothing(self):
+        import threading
+        import time as _t
+        seen, live, peak, lk = [], [0], [0], threading.Lock()
+
+        def fetch(url):
+            with lk:
+                seen.append(url)
+                live[0] += 1
+                peak[0] = max(peak[0], live[0])
+            _t.sleep(0.05)
+            with lk:
+                live[0] -= 1
+            return 404, ""
+        sites = [S, "b.example", "c.example"]
+        t0 = _t.monotonic()
+        self.assertEqual(pc.prefetch(sites, fetch=fetch, now=NOW), 3)
+        self.assertLess(_t.monotonic() - t0, 0.05 * 9 / 2)          # far less than 9 reads in turn
+        self.assertGreater(peak[0], 1)
+        self.assertEqual(len(seen), 9)                              # 3 siblings x 3 sites, each once
+        self.assertEqual(len(set(seen)), 9)
+        with mock.patch.object(pc, "_http_get", side_effect=AssertionError("served from the cache")), \
+                mock.patch.dict("os.environ", {"INDEX_ENGINE_COORDINATION": "enforce"}):
+            self.assertEqual(pc.filter_inspections(new_db(), S, [U("a")], now=NOW), ([U("a")], 0))
+            self.assertEqual(pc.prefetch(sites), 0)                 # all cached: nothing read again
+
+    def test_spent_budget_leaves_siblings_unknown_and_skips_nothing(self):
+        claim = [{"kind": "inspect", "url": U("a"), "day": at(1)[:10]}]
+        fetch = self.fetcher({"douphealth/aeo-optimization": sibling_file(S, claim)})
+        with mock.patch.object(pc, "BUDGET_S", 0.0):
+            view = pc.sibling_view(S, fetch=fetch, now=NOW)
+        self.assertEqual(view["inspected"], {})
+        self.assertEqual(sorted(view["unknown"]), sorted(pc.SIBLINGS))
+
+    def test_coordination_off_prefetches_nothing(self):
+        with mock.patch.dict("os.environ", {"INDEX_ENGINE_COORDINATION": "off"}), \
+                mock.patch.object(pc, "_http_get", side_effect=AssertionError("no network in tests")):
+            self.assertEqual(pc.prefetch([S]), 0)
+
     def test_exact_key_matches_the_siblings(self):
         self.assertEqual(pc.exact_key("HTTPS://WWW.A.example/p/?x=1#f"), "https://www.a.example/p/?x=1")
         self.assertNotEqual(pc.exact_key("https://a.example/p"), pc.exact_key("https://a.example/p/"))

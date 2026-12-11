@@ -25,6 +25,7 @@ import hashlib
 import json
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
 
 from . import config
@@ -41,11 +42,12 @@ BUDGET_S = 60.0
 TIMEOUT = (5, 20)
 MAX_BYTES = 8_000_000
 CACHE_S = 600
+FETCH_WORKERS = 8
 UTC = dt.timezone.utc
 
 _lock = threading.Lock()
 _cache = {}                     # domain -> (monotonic time, view)
-_spent = {"s": 0.0}
+_spent = {"t0": None}                # start of this process's window of sibling reads
 
 
 def exact_key(url):
@@ -208,6 +210,80 @@ def _http_get(url):
         return 0, ""
 
 
+def _budget_left():
+    """Seconds of sibling reads this process may still spend: a wall-clock window from its first read, so reads made
+    in parallel are not counted several times over."""
+    with _lock:
+        if _spent.get("t0") is None:
+            _spent["t0"] = time.monotonic()
+        return BUDGET_S - (time.monotonic() - _spent["t0"])
+
+
+def _fetch_all(pairs, fetch):
+    """{(repo, domain): (status, text)} for every pair, fetched in parallel within the budget; a pair left unread
+    once the budget is spent gets status None."""
+    pairs = list(pairs)
+    out = {}
+    if not pairs:
+        return out
+    if _budget_left() <= 0:
+        return {p: (None, "") for p in pairs}
+
+    def one(p):
+        if _budget_left() <= 0:
+            return p, (None, "")
+        return p, fetch(RAW.format(repo=p[0], domain=p[1]))
+
+    with ThreadPoolExecutor(max_workers=min(FETCH_WORKERS, len(pairs))) as ex:
+        for p, res in ex.map(one, pairs):
+            out[p] = res
+    return out
+
+
+def _view(dom, got, today):
+    view = {"inspected": {}, "used_today": {}, "unknown": []}
+    for repo in SIBLINGS:
+        status, text = got.get((repo, dom), (None, ""))
+        if status == 404:
+            continue                    # this sibling publishes no claims for the site: nothing to coordinate with
+        try:
+            parsed = parse(text, repo, dom) if status == 200 else None
+        except ValueError:
+            parsed = None
+        if parsed is None:
+            view["unknown"].append(repo)
+            continue
+        for k, day in parsed["inspect"].items():
+            view["inspected"][k] = max(view["inspected"].get(k, ""), day)
+        n = (parsed["usage"].get("inspect") or {}).get(today)
+        if isinstance(n, int) and n > 0:
+            view["used_today"][repo] = n
+    return view
+
+
+def prefetch(domains, fetch=None, now=None):
+    """Read every sibling's claims for all these domains at once (in parallel) and cache the views, so the per-site
+    sibling_view calls that follow cost nothing. Returns how many domains were read."""
+    from . import coordination
+    if fetch is None and coordination.mode() == "off":
+        return 0
+    doms = []
+    with _lock:
+        for d in domains:
+            dom = _dom(d)
+            hit = _cache.get(dom)
+            if dom not in doms and not (hit and time.monotonic() - hit[0] < CACHE_S and fetch is None):
+                doms.append(dom)
+    if not doms:
+        return 0
+    today = (now or dt.datetime.now(UTC)).date().isoformat()
+    got = _fetch_all([(r, d) for d in doms for r in SIBLINGS], fetch or _http_get)
+    with _lock:
+        for dom in doms:
+            _cache[dom] = (time.monotonic(), _view(dom, got, today))
+    return len(doms)
+
+
 def sibling_view(domain, fetch=None, now=None):
     """{"inspected": {exact_key: newest day}, "used_today": {repo: n}, "unknown": [repos]} for one domain, cached."""
     from . import coordination
@@ -218,30 +294,8 @@ def sibling_view(domain, fetch=None, now=None):
         hit = _cache.get(dom)
         if hit and time.monotonic() - hit[0] < CACHE_S and fetch is None:
             return hit[1]
-    fetch = fetch or _http_get
     today = (now or dt.datetime.now(UTC)).date().isoformat()
-    view = {"inspected": {}, "used_today": {}, "unknown": []}
-    for repo in SIBLINGS:
-        if _spent["s"] > BUDGET_S:
-            view["unknown"].append(repo)
-            continue
-        t0 = time.monotonic()
-        status, text = fetch(RAW.format(repo=repo, domain=dom))
-        _spent["s"] += time.monotonic() - t0
-        if status == 404:
-            continue                    # this sibling publishes no claims for the site: nothing to coordinate with
-        try:
-            got = parse(text, repo, dom) if status == 200 else None
-        except ValueError:
-            got = None
-        if got is None:
-            view["unknown"].append(repo)
-            continue
-        for k, day in got["inspect"].items():
-            view["inspected"][k] = max(view["inspected"].get(k, ""), day)
-        n = (got["usage"].get("inspect") or {}).get(today)
-        if isinstance(n, int) and n > 0:
-            view["used_today"][repo] = n
+    view = _view(dom, _fetch_all([(r, dom) for r in SIBLINGS], fetch or _http_get), today)
     with _lock:
         _cache[dom] = (time.monotonic(), view)
     return view
@@ -286,4 +340,4 @@ def filter_inspections(db, site, cands, fetch=None, now=None):
 def reset_cache():
     with _lock:
         _cache.clear()
-    _spent["s"] = 0.0
+    _spent["t0"] = None

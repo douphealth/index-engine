@@ -381,8 +381,17 @@ def inspection_candidates(db, site, include_taxonomy=False):
 def inspect_due(db, client, props, max_per_site=None, include_taxonomy=False, only_urls=None, max_workers=None):
     """Inspect what is due per property (or exactly `only_urls`, e.g. pages published minutes ago), within quota.
     max_workers caps the calls in flight across all properties. Returns what happened (see _Inspection.finish)."""
+    blocked = runner.writes_blocked()
+    if blocked:                  # a standby runner: decide before reading candidates and sibling claims for nothing
+        log(f"[google] no inspections: {blocked}")
+        return {"at": now_iso(), "attempted": 0, "answered": 0, "transient_errors": 0, "retried_ok": 0, "left": 0}
     day = pacific_day()
     queues, budget = {}, {}
+    if only_urls is None:
+        try:
+            portfolio_coord.prefetch(props)       # every site's sibling claims in parallel, not 3 reads per site in turn
+        except Exception as e:
+            log(f"[coord] sibling claims not prefetched ({type(e).__name__}); read per site instead")
     for site, prop in props.items():
         used, exhausted = store.quota_used(db, day, prop)
         left = 0 if exhausted else config.INSPECT_DAILY_LIMIT - config.INSPECT_SAFETY_MARGIN - used
@@ -403,10 +412,6 @@ def inspect_due(db, client, props, max_per_site=None, include_taxonomy=False, on
         budget[site] = max(0, left)
         queues[site] = cands[:budget[site]]
         log(f"[google] {site}: {len(cands)} URLs need an inspection; quota left today {left}; inspecting {len(queues[site])}")
-    blocked = runner.writes_blocked()
-    if blocked:
-        log(f"[google] no inspections: {blocked}")
-        return {"at": now_iso(), "attempted": 0, "answered": 0, "transient_errors": 0, "retried_ok": 0, "left": 0}
     # The quota is shared by every runner of this engine (the PC and a hosted runner keep separate databases): reserve
     # it in the dashboard's ledger first and settle what was used. Without the ledger the local count stands alone.
     grants = {}

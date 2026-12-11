@@ -209,5 +209,17 @@ class InspectQuotaTests(Base):
         self.assertEqual(out["attempted"], 0)
 
 
+
+class StandbyInspectTests(Base):
+    def test_a_blocked_runner_stops_before_reading_candidates_or_sibling_claims(self):
+        from engine import google, portfolio_coord
+        runner.CURRENT = mock.Mock(blocked=mock.Mock(return_value="runner_hosted standby: gha-1 holds the lease"))
+        with mock.patch.object(google, "inspection_candidates", side_effect=AssertionError("not read on standby")), \
+                mock.patch.object(portfolio_coord, "prefetch", side_effect=AssertionError("not read on standby")), \
+                mock.patch.object(google, "log"):
+            got = google.inspect_due(None, None, {"a.example": "sc-domain:a.example"})
+        self.assertEqual(got["attempted"], 0)
+        runner.CURRENT = None
+
 if __name__ == "__main__":
     unittest.main()
