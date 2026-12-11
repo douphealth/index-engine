@@ -18,7 +18,13 @@ export const onRequestPost = handle(async ({ request, env }) => {
       await event(env, before ? "took_over" : "acquired", { ...r.lease,
         detail: before ? `from ${before.runner_id} (${before.kind}), last renewed ${before.renewed_at}` : null });
     }
-    return json({ ok: true, lease: r.lease, primary: r.primary });
+    // The holder just before this one, as read before the grant: the engine checks that the state it starts from is
+    // that runner's last word (engine/statebackup.py continuity). A grant that raced another makes the fences not
+    // follow on (previous.fence + 1 != lease.fence), which the engine treats as uncertain: it fails closed.
+    const previous = before && !(before.runner_id === r.lease.runner_id && before.fence === r.lease.fence)
+      ? { runner_id: before.runner_id, kind: before.kind, fence: before.fence, renewed_at: before.renewed_at,
+          expires_at: before.expires_at } : null;
+    return json({ ok: true, lease: r.lease, primary: r.primary, previous });
   }
   if (!Number.isSafeInteger(b.fence) || b.fence <= 0) throw new HttpError(400, "invalid fence");
   if (b.action === "renew") {

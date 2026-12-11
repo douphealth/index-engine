@@ -210,6 +210,18 @@ class InspectQuotaTests(Base):
 
 
 
+class KeepLeaseTests(Base):
+    def test_a_hosted_tick_leaves_the_lease_to_its_snapshot_step_and_records_the_previous_holder(self):
+        prev = {"runner_id": "OWNER-PC", "kind": "pc", "fence": 6, "renewed_at": "2026-12-11T10:00:00+00:00"}
+        d = FakeDash(acquire=(200, {"ok": True, "lease": {"fence": 7}, "primary": False, "previous": prev}))
+        with mock.patch.dict("os.environ", {"INDEX_ENGINE_KEEP_LEASE": "1"}):
+            lease = runner.take(d, {"runner_hosted": "standby"})
+            self.assertEqual(lease.previous, prev)
+            runner.release()
+        self.assertFalse([c for c in d.calls if c[0] == "release"], "the snapshot step still needs the fence")
+        self.assertEqual(d.headers, {})
+
+
 class StandbyInspectTests(Base):
     def test_a_blocked_runner_stops_before_reading_candidates_or_sibling_claims(self):
         from engine import google, portfolio_coord

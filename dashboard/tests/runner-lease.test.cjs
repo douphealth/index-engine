@@ -59,6 +59,10 @@ test("PC outage: the standby waits the grace after the PC's last renewal, then t
     const h = await lease(db, { action: "acquire", runner_id: "gha-1", kind: "hosted" });
     assert.equal(h.status, 200);
     assert.equal(h.body.lease.fence, 2);
+    // The grant names the holder before it, so the engine can check its state is that runner's last word.
+    assert.equal(h.body.previous.runner_id, "OWNER-PC");
+    assert.equal(h.body.previous.fence, 1);
+    assert.ok(h.body.previous.renewed_at);
     const ev = db.sql.prepare("SELECT event, runner_id FROM runner_events ORDER BY id").all();
     assert.deepEqual(ev.map((e) => e.event), ["acquired", "took_over"]);
     // The next hosted job (another runner id) follows once this one's lease ends, without the grace.
@@ -73,6 +77,9 @@ test("PC outage: the standby waits the grace after the PC's last renewal, then t
     const back = await lease(db, { action: "acquire", runner_id: "OWNER-PC", kind: "pc" });
     assert.equal(back.status, 200);
     assert.equal(back.body.lease.fence, 4);
+    assert.deepEqual([back.body.previous.runner_id, back.body.previous.fence], ["gha-2", 3]);
+    // A renewal through acquire (same runner, same fence) names no previous holder.
+    assert.equal((await lease(db, { action: "acquire", runner_id: "OWNER-PC", kind: "pc" })).body.previous, null);
   } finally { db.sql.close(); }
 });
 

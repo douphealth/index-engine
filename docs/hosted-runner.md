@@ -41,6 +41,9 @@ owner's PC (Task Scheduler, 10 min)           GitHub Actions on this public repo
 | Inspection quota is not double-spent | Reservations in `quota_ledger`, net of siblings' published usage; unsettled grants expire as used | quota tests; `InspectQuotaTests`; E2E 7 |
 | State survives the machine | Encrypted snapshot, hash-checked, integrity-checked before replacing anything; `.pre-restore` kept | `test_statebackup.py`; E2E 8 |
 | No replay after restoring old state | A snapshot older than 1 h holds submissions and site changes for 24 h | `test_an_old_snapshot_holds_...` |
+| Handoff never acts on uncertain state | Every snapshot records the runner and fence it was taken under; the lease grant names the previous holder. State is trusted only when it is that holder's last word (same runner and fence, taken after its last renewal, fences consecutive). Otherwise, or when the dashboard cannot be read, 24 h quiet. A quiet period is carried inside later snapshots | `test_statebackup.py` Continuity, Handoff; E2E 3 |
+| PC handback without a manual restore | When the PC takes the lease back from a hosted job it installs that job's last snapshot if it is continuous and newer, else keeps its database and goes quiet | `test_pc_handback_...` |
+| Snapshots keep up with a late scheduler | The hosted job uploads whenever the dashboard's newest snapshot is an hour old (no clock window), still under its own lease and fence, then releases | workflow; `test_upload_due_...`; `KeepLeaseTests` |
 | Hosted job never starts from nothing | The workflow stops when no snapshot exists (a fresh database would resubmit every URL) | workflow step "Install the newest state" |
 | Siblings see this engine | portfolio-coord/1 export, read by AEO's own `parse_coord` | `test_portfolio_coord.py`; E2E 9 (AEO parser) |
 | Siblings' inspections are not repeated | Skip a URL a sibling inspected ≤ 7 days ago while our own reading is ≤ 14 days old | `test_portfolio_coord.py` Import |
@@ -76,8 +79,9 @@ without it the hosted runner measures and submits but changes no WordPress page)
 `HOSTED_RUNNER=standby` and the dashboard setting `runner_hosted` to `standby`.
 Drill (recommended before relying on it): disable the PC's scheduled task for 45 minutes. Expected: a hosted job takes
 the lease 30–40 minutes after the PC's last tick (`runner_events`: `took_over`), runs ticks, and when the task is
-re-enabled the PC waits until the current hosted job ends, then takes the lease back. Afterwards run
-`python indexengine.py restore --if-newer` on the PC if the hosted runner did a daily run meanwhile.
+re-enabled the PC waits until the current hosted job ends, then takes the lease back and installs the hosted
+runner's last snapshot by itself (ticks-YYYYMMDD.txt: "state handback: ..."). If that snapshot is not the hosted
+runner's last word the PC keeps its own database and holds submissions and site changes for 24 hours instead.
 Rollback: set `HOSTED_RUNNER` to anything else (jobs are skipped) and `runner_hosted` to `off`.
 
 **Stage 4: enforce fencing.** Once every runner sends fences (the PC's heartbeat shows this version), set
@@ -109,6 +113,16 @@ fallback, taking over after 30 minutes without a hosted renewal. Rollback: both 
   already read and write these WordPress sites from GitHub Actions (aeo `docs/coordination.md`), so it is likely but
   not verified for this engine's writes: the first standby period shows it in the run logs.
 - **Clock.** Lease times come from the Worker's clock; the client's 90-second margin covers skew and latency.
-- **State age.** After a PC failure the hosted runner starts from the newest snapshot (the PC's last daily run, or
-  the hosted cache). The 24-hour quiet period after an older snapshot prevents repeat submissions it no longer
-  remembers; measurements and inspections continue.
+- **State age (RPO).** After a PC failure the hosted runner starts from the newest snapshot: the PC's last daily
+  run (up to 24 h old) or the hosted cache. That handoff is never continuous (the PC kept ticking after its daily
+  snapshot), so the first hosted day is quiet: measurements and inspections continue, submissions and site changes
+  wait. Hosted job to hosted job is continuous through the Actions cache (RPO: none). Hosted to PC is continuous when
+  the hosted runner's hourly upload was its last job's (RPO up to an hour otherwise, then quiet). RTO: 30–40 minutes
+  (the standby grace plus the scheduler's delay). Not yet measured in production.
+- **Cross-engine write locks.** The runner lease makes the PC and the hosted runner one writer. It does not lock
+  WordPress posts against the sibling engines: those see this engine's edits only through the published claims
+  (hourly, after the fact) and WordPress saves. amazon-optimization has an atomic URL lock store (`ace/locks.py`,
+  `ACE_LOCKS_URL`) and the open draft PR #13 proposes another (AXIOM refs). One of them should become the single
+  authority before write volume grows; that is an owner decision.
+- **Actions pinning.** The workflows use GitHub's own actions by major tag (`actions/checkout@v4` and the like), no
+  third-party actions. Pinning them to commit SHAs is a later hardening step.

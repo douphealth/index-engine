@@ -1777,6 +1777,14 @@ def tick(args):
             note.outcome = "standby"
             print(f"Standing by: {lease.why}")
             return
+        if lease.previous and lease.previous.get("runner_id") != lease.id and runner.runner_kind() == "pc":
+            # The lease came back from another runner (a hosted job): adopt its last state or go quiet.
+            db.close()
+            db = None
+            what = safe(statebackup.pc_handback, dash, lease, what="state handback")
+            db = store.connect()
+            if what:
+                note.lines.append(f"state handback: {what}")
         cmd = next((c for c in (state or {}).get("commands", []) if c.get("kind") in ("run", "doctor")), None)
         if cmd:
             note.outcome = "doctor" if cmd.get("kind") == "doctor" else "dashboard"
@@ -1890,6 +1898,7 @@ def lease_cmd(args):
     held = status == 200 and (body or {}).get("ok")
     lease = (body or {}).get("lease") or {}
     print(json.dumps({"status": status, "held": bool(held), "fence": lease.get("fence"),
+                      "previous": (body or {}).get("previous") if held else None,
                       "why": None if held else (body or {}).get("why")}))
     return 0 if held else 75
 
@@ -1929,6 +1938,10 @@ def build_parser():
     ap.add_argument("--upload", action="store_true", help="backup: send the encrypted snapshot to the dashboard")
     ap.add_argument("--to-file", help="backup: write the encrypted snapshot to this file")
     ap.add_argument("--from-file", help="restore: an encrypted snapshot file (default: the dashboard's newest)")
+    ap.add_argument("--handoff", help="restore: the JSON `lease` printed; install the newest state this runner can trust "
+                                      "(cache file from --from-file, else the dashboard) and go quiet when uncertain")
+    ap.add_argument("--upload-if-older", type=float, metavar="HOURS",
+                    help="backup: upload only when the dashboard's newest snapshot is older than this")
     ap.add_argument("--if-newer", action="store_true",
                     help="restore: replace the database only when the snapshot is newer than its last tick")
     ap.add_argument("--release", action="store_true", help="lease: give the runner lease back (end of a hosted job)")
@@ -2001,9 +2014,9 @@ def main():
                 sys.exit("canary needs --db pointing at a copy of the database, never the live one")
             sys.exit(canary.main(args.db))
         elif args.command == "backup":              # encrypted snapshot of the database (engine/statebackup.py)
-            sys.exit(statebackup.cli_backup(args, Dashboard.from_config() if args.upload else None))
+            sys.exit(statebackup.cli_backup(args, Dashboard.from_config() if (args.upload or args.upload_if_older) else None))
         elif args.command == "restore":
-            sys.exit(statebackup.cli_restore(args, None if args.from_file else Dashboard.from_config()))
+            sys.exit(statebackup.cli_restore(args, None if (args.from_file and not args.handoff) else Dashboard.from_config()))
         elif args.command == "lease":               # take (exit 0) or report the holder (exit 75); --release gives it back
             sys.exit(lease_cmd(args))
         elif args.command == "coord-export":        # this engine's portfolio-coord/1 claims, one file per site
