@@ -43,7 +43,7 @@ from engine import (aiaccess, alerts, audit, bing, brain, cleanup, config, coord
                     queries, report, revival, sitemaps, store, submit, traffic, update, util, wp)
 from engine import results as measured  # noqa: E402
 from engine.dashboard import Dashboard, apply_state, cached_settings, register_sites, safe  # noqa: E402
-from engine import crawl, holdout, model, power, prune  # noqa: E402
+from engine import crawl, holdout, model, power, prune, runner, statebackup  # noqa: E402
 from engine.util import (days_since, load_credentials, log, log_text, now_iso, open_log, parse_ts, stage_report,  # noqa: E402
                          utf8_stdout)
 
@@ -1041,8 +1041,16 @@ def changes_allowed(args, settings=None, site=None):
         return False
     if update.writes_held():                    # a new engine version runs read-only until its first good run
         return False
+    if write_gate():                            # another runner holds the lease, or the state was just restored
+        return False
     return site is None or (site not in set(settings.get("sites_disabled") or [])
                             and site not in set(settings.get("writes_paused_sites") or []))
+
+
+def write_gate():
+    """Why this process must not submit or change a site, beyond the owner's settings: it lost (or never got) the
+    runner lease (engine/runner.py), or it restored an older state snapshot (engine/statebackup.py). None: it may."""
+    return runner.writes_blocked() or statebackup.quiet()
 
 
 def undo_allowed(args):
@@ -1231,7 +1239,7 @@ def pipeline(db, args, sites):
             google.inspect_due(db, gclient, props, max_per_site=args.inspect_max, include_taxonomy=args.include_taxonomy)
 
     submitted = {}
-    held = update.writes_held()
+    held = update.writes_held() or write_gate()
     if held and not args.no_submit:
         log(f"[submit] waiting: {held}")
     with stage("submit"):
@@ -1339,47 +1347,62 @@ def run(args, dash=None, state=None, trigger="manual"):
         if dash and state is None:
             state = safe(dash.state, what="pull state")
         settings = apply_state(db, state) if (dash and state) else cached_settings(db)
+        own_lease = runner.CURRENT is None          # a tick took it already; a run from the command line takes its own
+        if own_lease:
+            lease = runner.take(dash, settings)
+            if not lease.ok:
+                runner.release()
+                raise Skipped(lease.why)
+        try:
+            return _run_locked(args, db, dash, state, settings, trigger)
+        finally:
+            if own_lease:
+                runner.release()
 
-        disabled = set(settings.get("sites_disabled") or [])
-        # Disabled sites are excluded even when explicitly requested from the dashboard.
-        # A local CLI override would need an explicit, separately audited policy.
-        sites = [s for s in (args.site or config.SITES) if s in config.SITES and s not in disabled]
-        if not sites:
-            why = ("paused in Settings: " + ", ".join(sorted(set(args.site or []) & disabled))) if set(args.site or []) & disabled \
-                else "no known site selected"
-            log(f"No enabled sites to run ({why}); nothing was done.")
-            raise Skipped(why)
-        full = full_scope(args)          # before the paused-submissions setting turns a full run into a measuring one
-        if settings.get("submit_paused") and not args.no_submit:
-            log("Submissions are paused in the dashboard settings: measuring only.")
-            args.no_submit = True
-        if settings.get("manual_queue_per_site") is not None:
-            config.MANUAL_QUEUE_PER_SITE = int(settings["manual_queue_per_site"])
-        if settings.get("manual_queue_total") is not None:
-            config.MANUAL_QUEUE_TOTAL = int(settings["manual_queue_total"])
-        if settings.get("holdout_pct") is not None:
-            config.HOLDOUT_PCT = max(0, min(30, int(settings["holdout_pct"])))
-        if args.inspect_max is None and settings.get("inspect_max_per_site") is not None:
-            args.inspect_max = int(settings["inspect_max_per_site"])
-        options = {k: v for k, v in (("site", ",".join(args.site or [])), ("no_submit", args.no_submit),
-                                     ("dry_run", args.dry_run), ("force_audit", args.force_audit)) if v}
-        log(f"Index Engine run ({trigger}) - {len(sites)} sites{' (dry run: nothing is submitted)' if args.dry_run else ''}"
-            f"{' | dashboard connected' if dash else ''}")
 
-        with RunRecord(db, dash, trigger, options, full=full) as rec:
-            if dash and state and undo_allowed(args):
-                apply_links(db, dash, state, settings, args)
-                apply_cleanups(db, dash, state, settings, args)
-                apply_prunes(db, dash, state, settings, args)
-            results, submitted, intel, proposals = pipeline(db, args, sites)
-            run_summary, failed = (upload(dash, db, results, intel, submitted, disabled, proposals, wp.wp_sites(sites),
-                                          run_id=rec.run_id, trigger=trigger) if dash else (None, []))
-            rec.finish("ok", f"upload incomplete: {', '.join(failed)}" if failed else None, summary=run_summary)
-            if run_summary:
-                log(f"Dashboard updated: {dash.url}")
-        if trigger == "schedule":
-            after_daily_run(db, dash)
-        return results
+def _run_locked(args, db, dash, state, settings, trigger):
+    """The body of run(), under its RunLock and the runner lease."""
+    disabled = set(settings.get("sites_disabled") or [])
+    # Disabled sites are excluded even when explicitly requested from the dashboard.
+    # A local CLI override would need an explicit, separately audited policy.
+    sites = [s for s in (args.site or config.SITES) if s in config.SITES and s not in disabled]
+    if not sites:
+        why = ("paused in Settings: " + ", ".join(sorted(set(args.site or []) & disabled))) if set(args.site or []) & disabled \
+            else "no known site selected"
+        log(f"No enabled sites to run ({why}); nothing was done.")
+        raise Skipped(why)
+    full = full_scope(args)          # before the paused-submissions setting turns a full run into a measuring one
+    if settings.get("submit_paused") and not args.no_submit:
+        log("Submissions are paused in the dashboard settings: measuring only.")
+        args.no_submit = True
+    if settings.get("manual_queue_per_site") is not None:
+        config.MANUAL_QUEUE_PER_SITE = int(settings["manual_queue_per_site"])
+    if settings.get("manual_queue_total") is not None:
+        config.MANUAL_QUEUE_TOTAL = int(settings["manual_queue_total"])
+    if settings.get("holdout_pct") is not None:
+        config.HOLDOUT_PCT = max(0, min(30, int(settings["holdout_pct"])))
+    if args.inspect_max is None and settings.get("inspect_max_per_site") is not None:
+        args.inspect_max = int(settings["inspect_max_per_site"])
+    options = {k: v for k, v in (("site", ",".join(args.site or [])), ("no_submit", args.no_submit),
+                                 ("dry_run", args.dry_run), ("force_audit", args.force_audit)) if v}
+    log(f"Index Engine run ({trigger}) - {len(sites)} sites{' (dry run: nothing is submitted)' if args.dry_run else ''}"
+        f"{' | dashboard connected' if dash else ''}")
+
+    with RunRecord(db, dash, trigger, options, full=full) as rec:
+        if dash and state and undo_allowed(args):
+            apply_links(db, dash, state, settings, args)
+            apply_cleanups(db, dash, state, settings, args)
+            apply_prunes(db, dash, state, settings, args)
+        results, submitted, intel, proposals = pipeline(db, args, sites)
+        run_summary, failed = (upload(dash, db, results, intel, submitted, disabled, proposals, wp.wp_sites(sites),
+                                      run_id=rec.run_id, trigger=trigger) if dash else (None, []))
+        rec.finish("ok", f"upload incomplete: {', '.join(failed)}" if failed else None, summary=run_summary)
+        if run_summary:
+            log(f"Dashboard updated: {dash.url}")
+    if trigger == "schedule":
+        after_daily_run(db, dash)
+        statebackup.after_daily_run(dash)
+    return results
 
 
 def after_daily_run(db, dash):
@@ -1608,7 +1631,8 @@ def quick(args, dash, state, settings):
                 gclient, bclient, props, bsites = engines(args, db, list(changes))
                 if props:
                     google.inspect_due(db, gclient, props, only_urls=urls)
-                if not (settings.get("submit_paused") or args.no_submit or args.dry_run or update.writes_held()):
+                if not (settings.get("submit_paused") or args.no_submit or args.dry_run or update.writes_held()
+                        or write_gate()):
                     submitted = submit.run(db, list(changes), bing_client=bclient, bing_sites=bsites)
                     signal_fresh(db, changes, gclient, props, bclient, bsites)
             results, intel = brain.analyze(db, config.SITES)
@@ -1746,6 +1770,13 @@ def tick(args):
             note.outcome = "updated"
             print("Engine updated; the next tick runs the new version.")
             return
+        # One runner at a time across the PC and a hosted runner (engine/runner.py): without the lease this tick does
+        # nothing but its heartbeat.
+        lease = runner.take(dash, settings)
+        if not lease.ok:
+            note.outcome = "standby"
+            print(f"Standing by: {lease.why}")
+            return
         cmd = next((c for c in (state or {}).get("commands", []) if c.get("kind") in ("run", "doctor")), None)
         if cmd:
             note.outcome = "doctor" if cmd.get("kind") == "doctor" else "dashboard"
@@ -1760,6 +1791,11 @@ def tick(args):
         note.failed(e)
         raise
     finally:
+        if db is not None and runner.CURRENT is not None and runner.CURRENT.ok and not runner.writes_blocked():
+            # This engine's claims for the sibling engines (portfolio-coord/1), every 6 hours at most; never fails the tick.
+            from engine import portfolio_coord
+            safe(portfolio_coord.publish, db, dash, config.SITES, what="publish coordination claims")
+        runner.release()
         finish_tick(db, dash, note)
 
 
@@ -1837,10 +1873,32 @@ def onboard_cmd(args):
         f"still without Google: {len(no_g)}, without Bing: {len(no_b)}")
 
 
+def lease_cmd(args):
+    """The runner lease from the command line: a hosted job probes it before restoring state (75: another runner holds
+    it, so the job ends there) and releases it when it fails part-way. The tick that follows renews the same lease."""
+    dash = Dashboard.from_config()
+    if dash is None:
+        print("No dashboard configured.")
+        return 2
+    if args.release:
+        status, body = dash.lease("release", {"runner_id": runner.runner_id(),
+                                              "fence": int(os.environ.get("INDEX_ENGINE_RUNNER_FENCE") or 0)})
+        print(json.dumps({"status": status, "ok": bool((body or {}).get("ok"))}))
+        return 0
+    status, body = dash.lease("acquire", {"runner_id": runner.runner_id(), "kind": runner.runner_kind(),
+                                          "ttl_s": runner.TTL_S})
+    held = status == 200 and (body or {}).get("ok")
+    lease = (body or {}).get("lease") or {}
+    print(json.dumps({"status": status, "held": bool(held), "fence": lease.get("fence"),
+                      "why": None if held else (body or {}).get("why")}))
+    return 0 if held else 75
+
+
 def build_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["run", "tick", "publish", "status", "seed", "selftest", "doctor", "update", "onboard",
-                                        "interventions", "canary", "runtime", "recovery", "transitions"])
+                                        "interventions", "canary", "runtime", "recovery", "transitions",
+                                        "backup", "restore", "coord-export", "lease"])
     ap.add_argument("--site", action="append", help="limit to a site (repeatable)")
     ap.add_argument("--dry-run", action="store_true", help="decide everything, submit and change nothing")
     ap.add_argument("--no-submit", action="store_true", help="skip the submission stage")
@@ -1867,6 +1925,14 @@ def build_parser():
     ap.add_argument("--cohort", type=int, default=0, help="recovery: pick this many treated URLs and matched controls")
     ap.add_argument("--save", action="store_true", help="recovery: record the cohort (local database only)")
     ap.add_argument("--since", help="transitions: baseline date (ISO; default 28 days ago)")
+    ap.add_argument("--new-key", action="store_true", help="backup: create the backup key file if it does not exist")
+    ap.add_argument("--upload", action="store_true", help="backup: send the encrypted snapshot to the dashboard")
+    ap.add_argument("--to-file", help="backup: write the encrypted snapshot to this file")
+    ap.add_argument("--from-file", help="restore: an encrypted snapshot file (default: the dashboard's newest)")
+    ap.add_argument("--if-newer", action="store_true",
+                    help="restore: replace the database only when the snapshot is newer than its last tick")
+    ap.add_argument("--release", action="store_true", help="lease: give the runner lease back (end of a hosted job)")
+    ap.add_argument("--out", help="coord-export: folder for data/coord/<domain>.json (default out/coord)")
     ap.add_argument("--from", dest="seed_from", default=str(config.PORTFOLIO / "portfolio-audit-2026-09-17" / "data"),
                     help="seed: folder with an export_gsc_bing.py export")
     return ap
@@ -1934,6 +2000,16 @@ def main():
             if not args.db or Path(args.db).resolve() == Path(config.DB_PATH).resolve():
                 sys.exit("canary needs --db pointing at a copy of the database, never the live one")
             sys.exit(canary.main(args.db))
+        elif args.command == "backup":              # encrypted snapshot of the database (engine/statebackup.py)
+            sys.exit(statebackup.cli_backup(args, Dashboard.from_config() if args.upload else None))
+        elif args.command == "restore":
+            sys.exit(statebackup.cli_restore(args, None if args.from_file else Dashboard.from_config()))
+        elif args.command == "lease":               # take (exit 0) or report the holder (exit 75); --release gives it back
+            sys.exit(lease_cmd(args))
+        elif args.command == "coord-export":        # this engine's portfolio-coord/1 claims, one file per site
+            from engine import portfolio_coord
+            out = portfolio_coord.export(store.connect(), args.site or config.SITES, args.out or (config.OUT / "coord"))
+            print(json.dumps(out, indent=2))
         elif args.command == "status":
             print_status(store.connect(), args.site or config.SITES)
         elif args.command == "seed":

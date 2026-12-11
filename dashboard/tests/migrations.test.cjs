@@ -54,6 +54,6 @@ test("0010 applies after 0009: action_state with its checks, and every write mov
   assert.equal(n(), v0 + 3, "delete");
   assert.throws(() => sql.prepare("INSERT INTO action_state (key, status, updated_at) VALUES ('x', 'hidden', ?)").run(t), /CHECK/);
   assert.throws(() => sql.prepare("INSERT INTO action_state (key, status) VALUES ('x', 'dismissed')").run(), /NOT NULL/);
-  assert.deepEqual(files().filter((f) => f >= "0010"), ["0010_action_state.sql"], "exactly one new migration");
+  assert.deepEqual(files().filter((f) => f >= "0010" && f < "0011"), ["0010_action_state.sql"], "exactly one 0010 migration");
   sql.exec(require("node:fs").readFileSync(path.join(DIR, "0010_action_state.sql"), "utf8"));       // applying it twice is harmless
 });

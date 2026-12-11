@@ -95,6 +95,29 @@ class SelfUpdateTest(unittest.TestCase):
         self.assertEqual(u.check(self.db, force=True), "current")
         self.assertEqual(self.verified, [new])
 
+    def publish_data(self, name="gearuptofit.com.json", text='{"schema": "portfolio-coord/1"}\n'):
+        d = self.author / "data" / "coord"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / name).write_text(text)
+        git(self.author, "add", "-A")
+        git(self.author, "commit", "--quiet", "-m", "[coord] claims")
+        git(self.author, "push", "--quiet", "origin", "HEAD:main")
+        return git(self.author, "rev-parse", "HEAD")
+
+    def test_a_data_only_commit_is_adopted_without_tests_and_without_holding_writes(self):
+        new = self.publish_data()
+        u = self.updater()
+        self.assertEqual(u.check(self.db), "current")
+        self.assertEqual(self.head(), new)
+        self.assertEqual(self.verified, [], "no code changed: nothing to test")
+        self.assertFalse(update.writes_held(self.tmp / "state.json"))
+
+    def test_code_and_data_together_are_tested_as_code(self):
+        self.publish_data()
+        new = self.publish("v = 9\n")
+        self.assertEqual(self.updater().check(self.db, force=True), "updated")
+        self.assertEqual(self.verified, [new])
+
     def test_local_edits_block_the_update(self):
         self.publish()
         (self.pc / "code.py").write_text("edited on the PC\n")

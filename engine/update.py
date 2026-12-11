@@ -36,6 +36,9 @@ from .util import days_since, log, now_iso, parse_ts
 CHECK_EVERY_MIN = 60
 VERIFY_TIMEOUT_S = 900
 ROLLBACK_AFTER_FAILURES = 2
+# Paths whose commits carry published data, never code (the coord-publish workflow writes data/coord/): adopted as they
+# come, without the test run a code change needs.
+DATA_ONLY = ("data/coord/",)
 WINDOWS_GIT = (r"C:\Program Files\Git\cmd\git.exe", r"C:\Program Files (x86)\Git\cmd\git.exe")
 # No console window for git or the test run when the engine itself has none (pythonw); 0 elsewhere, as POSIX requires.
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
@@ -96,6 +99,12 @@ class Updater:
 
     def head(self):
         return self.git("rev-parse", "HEAD").stdout.strip()
+
+    def data_only(self, head, cand):
+        """True when every file that differs between head and cand is published data (DATA_ONLY), never code."""
+        r = self.git("diff", "--name-only", head, cand, check=False)
+        names = [n.strip() for n in (r.stdout or "").splitlines() if n.strip()]
+        return r.returncode == 0 and bool(names) and all(n.startswith(DATA_ONLY) for n in names)
 
     def missing_requirements(self, sha):
         """Requirements of the candidate that are not installed here (names only; the tests check versions)."""
@@ -203,6 +212,11 @@ class Updater:
             if self.git("merge-base", "--is-ancestor", head, cand, check=False).returncode != 0:
                 return self._blocked(db, state, f"{self.remote}/{self.branch} is not a fast-forward of the running "
                                                  f"commit {head[:7]}: update by hand")
+            if self.data_only(head, cand):
+                # Only published data changed (the coord-publish workflow's data/coord/ commits): no code to test.
+                self.git("merge", "--ff-only", "--quiet", cand)
+                log(f"[update] {head[:7]} -> {cand[:7]}: data files only ({', '.join(DATA_ONLY)}), adopted without tests")
+                return self._done(state, "current")
             missing = self.missing_requirements(cand)
             if missing:
                 return self._blocked(db, state, f"the new version needs {', '.join(missing)}: run "

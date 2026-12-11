@@ -107,6 +107,61 @@ class Dashboard:
                 raise HTTPStatusError(f"{method} {path} -> HTTP {r.status_code}: {r.text[:160]}", r.status_code)
             return r.json() if "json" in r.headers.get("Content-Type", "") else r.text
 
+    def set_fence(self, runner_id, fence):
+        """Send the runner lease's identity and fence on every later request (engine/runner.py); None clears them."""
+        if runner_id and fence:
+            self.s.headers.update({"X-Runner-Id": str(runner_id), "X-Runner-Fence": str(int(fence))})
+        else:
+            self.s.headers.pop("X-Runner-Id", None)
+            self.s.headers.pop("X-Runner-Fence", None)
+
+    def lease(self, action, body):
+        """POST /api/engine/lease -> (status, json body). Never raises on an HTTP status: 409 is an answer (someone else
+        holds it), 404 means a dashboard from before the lease. Tried twice on a network error, 20 s timeout."""
+        data = json.dumps({"action": action, **body}, separators=(",", ":")).encode("utf-8")
+        for attempt in range(2):
+            try:
+                r = self.s.request("POST", self.url + "/api/engine/lease", data=data, timeout=HEARTBEAT_TIMEOUT,
+                                   headers={"Content-Type": "application/json"})
+            except requests.RequestException:
+                if attempt:
+                    raise
+                time.sleep(2)
+                continue
+            try:
+                payload = r.json()
+            except ValueError:
+                payload = {"why": r.text[:160]}
+            if r.status_code >= 500 and not attempt:
+                time.sleep(2)
+                continue
+            return r.status_code, payload
+
+    def quota(self, body):
+        """POST /api/engine/quota (reserve / settle / external) -> its JSON answer; raises on failure."""
+        return self._call("POST", "/api/engine/quota", json=body, timeout=30)
+
+    def backup_begin(self, meta):
+        return self._call("POST", "/api/engine/backup", json={"action": "begin", **meta}, timeout=30)
+
+    def backup_part(self, sid, n, text):
+        return self._call("PUT", f"/api/engine/backup?id={quote(sid)}&part={int(n)}", data=text.encode("ascii"),
+                          headers={"Content-Type": "text/plain"}, timeout=300)
+
+    def backup_complete(self, sid):
+        return self._call("POST", "/api/engine/backup", json={"action": "complete", "id": sid}, timeout=60)
+
+    def backup_latest(self):
+        return self._call("GET", "/api/engine/backup", timeout=30)
+
+    def backup_get_part(self, sid, n):
+        return self._call("GET", f"/api/engine/backup?id={quote(sid)}&part={int(n)}", timeout=300)
+
+    def put_coord(self, domain, text):
+        """Upload this engine's portfolio-coord/1 document for one domain, uncompressed (engine/portfolio_coord.py)."""
+        return self._call("PUT", f"/api/engine/ingest/{quote('coord:' + domain, safe=':')}", data=text.encode("utf-8"),
+                          headers={"Content-Type": "application/json"}, timeout=60)
+
     def heartbeat(self, payload):
         """POST /api/engine/heartbeat with the engine's health. Unlike every other call it is tried at most twice,
         2 s apart, with a 20 s timeout, so a tick is never held up by a slow or absent dashboard."""
