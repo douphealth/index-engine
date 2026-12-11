@@ -993,7 +993,7 @@ def _apply_one(db, lk, wpc, auto=False):
         bk = _backups() / f"{lk['id']}-{dt.datetime.now():%Y%m%d-%H%M%S}.json"
         bk.write_text(json.dumps({"link": lk, "post": loc, "raw_before": raw}, ensure_ascii=False), encoding="utf-8")
         try:
-            wpc.update(loc[0], loc[1], new, expect=raw, keep_modified=True)
+            wpc.update(loc[0], loc[1], new, expect=raw, keep_modified=True, url=lk["source"])
         except wp.WriteConflict:
             return False, "the post changed while the link was being added (another editor or engine); nothing was saved"
         after, _ = wpc.raw(*loc)
@@ -1058,7 +1058,7 @@ def _undo(db, lk, wpc, report):
             report(lk["id"], "undone", "the link was already gone", None)
         else:
             new = raw.replace(added, op["anchor"], 1)
-            wpc.update(op["post_id"], op["post_type"], new, expect=raw, keep_modified=True)
+            wpc.update(op["post_id"], op["post_type"], new, expect=raw, keep_modified=True, url=op["source"])
             _store_saved(db, op["source"], new)
             purged = purge(db, lk["site"], [op["source"]])
             report(lk["id"], "undone", f"link removed (cache purge: {purged})", None)

@@ -34,6 +34,8 @@ jobs:
       INDEX_ENGINE_RUNNER_ID: gha-${{ github.run_id }}-${{ github.run_attempt }}
       INDEX_ENGINE_NO_UPDATE: "1"
       INDEX_ENGINE_BACKUP_KEY: ${{ secrets.INDEX_ENGINE_BACKUP_KEY }}
+      INDEX_ENGINE_LOCKS_URL: ${{ secrets.INDEX_ENGINE_LOCKS_URL }}       # optional: the shared write lock store
+      INDEX_ENGINE_LOCKS_TOKEN: ${{ secrets.INDEX_ENGINE_LOCKS_TOKEN }}
       INDEX_ENGINE_KEEP_LEASE: "1"       # the tick leaves the lease to the snapshot step; the last step releases it
       PYTHONUNBUFFERED: "1"
     defaults:

@@ -98,7 +98,8 @@ class FakeWP:
             self.post = self.edit                      # another engine saves right after our read
         return out, "2026-12-01T00:00:00"
 
-    def update(self, pid, typ, raw, expect=None, keep_modified=False):
+    def update(self, pid, typ, raw, expect=None, keep_modified=False, url=None):
+        self.urls = getattr(self, "urls", []) + [url]
         if expect is not None and self.post != expect:
             raise wp.WriteConflict("changed")
         self.saves.append((raw, keep_modified))
@@ -131,6 +132,7 @@ class LinkApplyTest(unittest.TestCase):
         self.assertTrue(ok, msg)
         self.assertEqual(len(w.saves), 1)
         self.assertTrue(w.saves[0][1])                                 # keep_modified asked for
+        self.assertEqual(w.urls, [self.lk["source"]])                 # the page's shared write lock is taken
         self.assertIn(f'<a href="{TGT}">anchor words</a>', self.stored())
 
     def test_concurrent_edit_is_not_overwritten(self):
@@ -185,7 +187,7 @@ class CleanupApplyTest(unittest.TestCase):
                 "sections": '[{"heading": "Visual Examples From the WordPress Media Library", "kind": "leftover"}]'}
         w2 = FakeWP(raw)
 
-        def late_edit(pid, typ, new, expect=None, keep_modified=False):
+        def late_edit(pid, typ, new, expect=None, keep_modified=False, url=None):
             if expect is not None and w2.post != expect:
                 raise wp.WriteConflict("changed")
             w2.saves.append((new, keep_modified))
