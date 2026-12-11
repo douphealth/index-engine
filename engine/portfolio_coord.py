@@ -76,8 +76,8 @@ def build(db, site, today=None, keep_days=KEEP_DAYS):
 
     def add(kind, url, at, detail="", post_id=None):
         day = str(at or "")[:10]
-        if not day or day < since or not url or not _owns(dom, url):
-            return
+        if not day or day < since or not url or not _owns(dom, url) or "?" in url or "#" in url:
+            return                      # public file: canonical paths only, never query strings (previews, tokens)
         usage.setdefault(kind, {}).setdefault(day, 0)
         usage[kind][day] += 1
         k = (kind, exact_key(url) if kind != "edit" else url)

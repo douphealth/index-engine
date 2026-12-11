@@ -99,6 +99,8 @@ def main():
                 "expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-16 minutes')")
         b = take(hosted, "gha-3", "hosted", {"runner_hosted": "standby"})
         check("PC outage: the hosted job takes over with a new fence", b.ok and b.fence == a.fence + 1, f"fence {b.fence}")
+        check("... and the grant names the PC as the previous holder (state handoff check)",
+              (b.previous or {}).get("runner_id") == "OWNER-PC" and (b.previous or {}).get("fence") == a.fence)
 
         # 4. The PC comes back with its old lease.
         check("the PC's renewal is refused", a.renew() is False)

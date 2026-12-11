@@ -50,8 +50,10 @@ def runner_kind():
 class Lease:
     """What this process knows about its runner lease. ok: it may work. legacy: no lease system (see the module doc)."""
 
-    def __init__(self, ok, why=None, fence=None, legacy=False, dash=None, ttl_s=TTL_S, primary=None, holder=None):
+    def __init__(self, ok, why=None, fence=None, legacy=False, dash=None, ttl_s=TTL_S, primary=None, holder=None,
+                 previous=None):
         self.ok, self.why, self.fence, self.legacy = ok, why, fence, legacy
+        self.previous = previous         # the holder before this one, as the dashboard saw it (statebackup.continuity)
         self.dash, self.ttl_s, self.primary, self.holder = dash, ttl_s, primary, holder
         self.id, self.kind = runner_id(), runner_kind()
         self.lost = None
@@ -104,7 +106,8 @@ class Lease:
         if self._thread is not None:
             self._thread.join(timeout=5)
             self._thread = None
-        if self.ok and not self.legacy and not self.lost and self.dash is not None:
+        keep = os.environ.get("INDEX_ENGINE_KEEP_LEASE") == "1"     # a hosted job snapshots under it, then releases
+        if self.ok and not self.legacy and not self.lost and self.dash is not None and not keep:
             try:
                 self.dash.lease("release", {"runner_id": self.id, "fence": self.fence})
             except Exception as e:          # the lease then simply expires
@@ -127,7 +130,9 @@ def take(dash, settings, ttl_s=TTL_S):
     if status == 200 and isinstance(body, dict) and body.get("ok"):
         lease = body["lease"]
         dash.set_fence(rid, lease["fence"])
-        CURRENT = Lease(True, fence=lease["fence"], dash=dash, ttl_s=ttl_s, primary=body.get("primary")).start()
+        prev = body.get("previous") if isinstance(body.get("previous"), dict) else None
+        CURRENT = Lease(True, fence=lease["fence"], dash=dash, ttl_s=ttl_s, primary=body.get("primary"),
+                        previous=prev).start()
         log(f"[runner] {rid} ({kind}) holds the runner lease, fence {lease['fence']}"
             + ("" if body.get("primary") else " as the standby: the primary has not run for 30 minutes"))
         return CURRENT
