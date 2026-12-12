@@ -139,10 +139,11 @@ class PullAndReadTests(unittest.TestCase):
         traffic.pull(self.db, g, {"a.example": "sc-domain:a.example"}, Boom(), {"a.example": "https://a.example/"}, today=TODAY)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM traffic_daily WHERE src='google'").fetchone()[0], 1)
 
-    def test_old_rows_are_pruned(self):
+    def test_old_rows_are_kept_past_googles_16_months(self):
+        # Until 2026-12 rows older than 540 days were deleted: the only copy of history Search Console itself drops.
         self.db.execute("INSERT INTO traffic_daily VALUES('a.example','2024-01-01','bing',5,50)")
         traffic.pull(self.db, None, {}, FakeBing(), {"a.example": "https://a.example/"}, today=TODAY)
-        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM traffic_daily").fetchone()[0], 0)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM traffic_daily WHERE day='2024-01-01'").fetchone()[0], 1)
 
 
 class BingHealthTests(unittest.TestCase):
