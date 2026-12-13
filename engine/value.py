@@ -73,6 +73,10 @@ EFFORT_MIN = {"low_ctr": 10, "close_to_top": 30, "long_tail": 30, "engine_gap": 
 ALWAYS_HIGH = ("split", "split_topic")         # consolidating pages always puts their clicks at stake
 INDEX_KIND = {"request": "index_request", "add_links": "index_links"}
 RISK_ORDER = {"low": 0, "medium": 1, "high": 2}
+# Diminishing returns across a ranked list (2026-12-13): the n-th item of the same site counts SITE_DECAY ** n of its
+# own score while the list is built, so one site cannot fill the owner's list (the 30 places) with near-equal items
+# while other sites wait. Only the order changes; every item keeps its own estimate. 1.0 turns it off.
+SITE_DECAY = 0.85
 MONEY = ("money", "money_lo", "money_hi")
 ITEM_KEYS = ("kind", "src", "url", "title", "query", "pos")
 
@@ -564,6 +568,26 @@ def _hours(x):
     return max(1, x.get("effort_min") or 30) / 60
 
 
+def diversify(entries, score, decay=None, cap=LIST_CAP):
+    """entries already sorted best first; -> the same entries with the first `cap` places picked greedily by
+    score(e) * decay ** (items of that site already placed), ties keeping the sorted order. Deterministic."""
+    decay = SITE_DECAY if decay is None else decay
+    if decay >= 1.0 or len(entries) <= 1:
+        return entries
+    left = list(enumerate(entries))
+    placed, per_site = [], defaultdict(int)
+    site_of = lambda e: (e[1].get("site") or (e[0] or {}).get("site") or "")
+    while left and len(placed) < cap:
+        def eff(ie):
+            v = score(ie[1]) or 0.0
+            return (v * decay ** per_site[site_of(ie[1])] if v > 0 else v, -ie[0])
+        best = max(left, key=eff)
+        left.remove(best)
+        placed.append(best[1])
+        per_site[site_of(best[1])] += 1
+    return placed + [e for _, e in left]
+
+
 def rank(results, actions, values, skip_urls=(), equity=()):
     """summary.ranked = {money: {CUR: [<=30]}, clicks: [<=30], no_estimate, listed, method}. The money lists hold only
     items of sites whose value is known, each in its site's currency; everything else is in clicks without money."""
@@ -606,8 +630,10 @@ def rank(results, actions, values, skip_urls=(), equity=()):
     for cur in money:
         money[cur].sort(key=lambda e: (-e[1]["money_lo"] / _hours(e[1]), RISK_ORDER.get(e[1]["risk"], 1),
                                        -(e[1]["money"] or 0), e[1]["id"]))
+        money[cur] = diversify(money[cur], lambda e: e[1]["money_lo"] / _hours(e[1]))
     clicks.sort(key=lambda e: (-e[1]["clicks_lo"] / _hours(e[1]), RISK_ORDER.get(e[1]["risk"], 1), -(e[1]["gain"] or 0),
                                e[1]["id"]))
+    clicks = diversify(clicks, lambda e: e[1]["clicks_lo"] / _hours(e[1]))
     for name, lst in [("clicks", clicks)] + [("money", lst) for lst in money.values()]:
         for i, (src, item) in enumerate(lst, start=1):
             item.update(list=name, rank=i)
