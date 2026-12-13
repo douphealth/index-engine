@@ -10,7 +10,7 @@
 // Site tables and parts are read through the generation manifest (lib/manifest.js) when the engine committed one:
 // ?at=<table_at> pins the read to that version of the site while it is the current or the previous one.
 import { etagMatches, handle, json, SITE_RE } from "../../../lib/http.js";
-import { readManifest, resolve } from "../../../lib/manifest.js";
+import { baseOf, groupFor, readManifest } from "../../../lib/manifest.js";
 
 const PARTS = new Set(["prune", "opportunities", "crawl", "revival", "diagnosis", "aeo"]);
 
@@ -37,14 +37,34 @@ export const onRequestGet = handle(async ({ params, env, request }) => {
   const part = query.get("part");
   const key = keyFor([].concat(params.path || []), part);
   if (!key) return json({ error: "not found" }, 404);
-  let source = key;
+  let got = null, served = null;
   if (key.startsWith("site:")) {
-    const ref = resolve(await readManifest(env), key, query.get("at"));
-    if (ref === null) return json({ error: "no data yet" }, 404);        // this version of the site has no such part
-    if (ref) source = ref;
+    // Generation-consistent reads: a site in the manifest is served only from one of its committed groups, never from
+    // the plain (pre-generation) key, which may hold a much older upload. X-Table-At names the version served, so a
+    // page can tell when it got another version than the one it asked for (?at=) and must not cache it as that one.
+    const manifest = await readManifest(env);
+    const hit = groupFor(manifest, key, query.get("at"));
+    if (hit) {
+      const ref = hit.group.keys && hit.group.keys[key];
+      if (!ref) return json({ error: "no data yet" }, 404);              // this version of the site has no such part
+      got = await env.DATA.getWithMetadata(ref, { type: "stream" });
+      served = hit.group;
+      if (got.value === null) {
+        // Not readable here yet (KV propagation) or collected: the other committed group, whole, else a retryable
+        // error. Never a mix of versions.
+        const base = baseOf(key);
+        const other = hit.which === "current" ? manifest.prev[base] : manifest.sites[base];
+        const alt = other && other.keys && other.keys[key];
+        got = alt ? await env.DATA.getWithMetadata(alt, { type: "stream" }) : got;
+        served = other;
+        if (got.value === null) {
+          return new Response(JSON.stringify({ error: "this version of the site is not readable yet; retry shortly" }),
+            { status: 503, headers: { "Content-Type": "application/json; charset=utf-8", "Retry-After": "30", "Cache-Control": "no-store" } });
+        }
+      }
+    }
   }
-  let { value, metadata } = await env.DATA.getWithMetadata(source, { type: "stream" });
-  if (value === null && source !== key) ({ value, metadata } = await env.DATA.getWithMetadata(key, { type: "stream" }));
+  let { value, metadata } = got || await env.DATA.getWithMetadata(key, { type: "stream" });
   if (value === null) {
     // No connection check uploaded yet is a normal state, not an error.
     if (key === "health") return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
@@ -56,6 +76,10 @@ export const onRequestGet = handle(async ({ params, env, request }) => {
     "Cache-Control": etag ? "private, no-cache" : "private, no-store",
   };
   if (etag) headers.ETag = etag;
+  if (served) {
+    headers["X-Table-At"] = String(served.at || "");
+    headers["X-Generation"] = String(served.generation || "");
+  }
   if (etagMatches(request && request.headers.get("If-None-Match"), etag)) {
     if (value.cancel) await value.cancel();
     return new Response(null, { status: 304, headers: { "Cache-Control": headers["Cache-Control"], ETag: etag } });

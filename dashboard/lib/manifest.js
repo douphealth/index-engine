@@ -38,15 +38,35 @@ export function resolve(manifest, key, at) {
   return group.keys && group.keys[key] ? group.keys[key] : null;
 }
 
-// Commit groups {base: {at, keys: {key: ref}}} of one generation. Returns the new manifest.
-export function merged(manifest, generation, groups) {
+// The group a reader should get for `key` and `at`, with which one it is: {group, which: "current"|"previous"}, or
+// null when the manifest does not cover the site.
+export function groupFor(manifest, key, at) {
+  if (!manifest) return null;
+  const base = baseOf(key);
+  const cur = manifest.sites[base], prev = manifest.prev[base];
+  if (at && prev && prev.at === at && !(cur && cur.at === at)) return { group: prev, which: "previous" };
+  return cur ? { group: cur, which: "current" } : null;
+}
+
+// Commit groups {base: {at, keys: {key: ref}}} of one generation. Returns {manifest, stale: [bases]}. A group older
+// than the site's committed generation is never applied (a runner that comes back late, e.g. the PC after a hosted
+// runner committed newer data, must not roll the site back); an equal generation is an idempotent re-commit.
+export function mergedChecked(manifest, generation, groups) {
   const cur = manifest || { generation: 0, sites: {}, prev: {} };
   const sites = { ...cur.sites }, prev = { ...cur.prev };
+  const stale = [];
   for (const [base, group] of Object.entries(groups)) {
-    if (cur.sites[base]) prev[base] = cur.sites[base];
+    const have = cur.sites[base];
+    if (have && Number(have.generation) > generation) { stale.push(base); continue; }
+    if (have && Number(have.generation) === generation) { sites[base] = { ...have, at: group.at || have.at, keys: group.keys }; continue; }
+    if (have) prev[base] = have;
     sites[base] = { at: group.at || null, generation, keys: group.keys };
   }
-  return { generation: Math.max(Number(cur.generation) || 0, generation), at: new Date().toISOString(), sites, prev };
+  return { manifest: { generation: Math.max(Number(cur.generation) || 0, generation), at: new Date().toISOString(), sites, prev }, stale };
+}
+
+export function merged(manifest, generation, groups) {
+  return mergedChecked(manifest, generation, groups).manifest;
 }
 
 export function referenced(manifest) {

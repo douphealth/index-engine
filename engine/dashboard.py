@@ -263,7 +263,8 @@ class Dashboard:
         if self.db is not None:
             meta = store.get_meta(self.db, COMMITS_KEY)
             known = dict(meta.get("sites") or {}) if meta.get("url") == self.url else {}
-            known.update({base: g.get("at") for base, g in sites.items()})
+            stale = set(result.get("stale") or []) if isinstance(result, dict) else set()
+            known.update({base: g.get("at") for base, g in sites.items() if base not in stale})
             store.set_meta(self.db, COMMITS_KEY, url=self.url, sites=known)
         return result
 

@@ -2,7 +2,7 @@
 // switches each such site to its new versioned keys at once (lib/manifest.js). Body:
 // {generation: "<ms>", sites: {"site:<domain>": {at: "<table generated_at>", keys: {"site:<domain>[:part]": "v:<gen>:<key>"}}}}
 import { handle, json } from "../../../lib/http.js";
-import { baseOf, collect, GEN_RE, MANIFEST, merged, parseVersioned, readManifest } from "../../../lib/manifest.js";
+import { baseOf, collect, GEN_RE, MANIFEST, mergedChecked, parseVersioned, readManifest } from "../../../lib/manifest.js";
 import { validKey } from "./ingest/[key].js";
 
 const BASE_RE = /^site:[a-z0-9.-]{3,80}$/;
@@ -29,8 +29,10 @@ export const onRequestPost = handle(async ({ request, env }) => {
   try { body = await request.json(); } catch { return json({ error: "invalid json" }, 400); }
   const why = invalid(body);
   if (why) return json({ error: why }, 400);
-  const manifest = merged(await readManifest(env), Number(body.generation), body.sites);
+  const { manifest, stale } = mergedChecked(await readManifest(env), Number(body.generation), body.sites);
+  const committed = Object.keys(body.sites).length - stale.length;
+  if (!committed) return json({ ok: false, error: "stale generation: every site already has newer data", stale }, 409);
   await env.DATA.put(MANIFEST, JSON.stringify(manifest));
   const collected = await collect(env, manifest);
-  return json({ ok: true, committed: Object.keys(body.sites).length, generation: manifest.generation, collected });
+  return json({ ok: true, committed, stale, generation: manifest.generation, collected });
 });

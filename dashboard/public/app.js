@@ -135,10 +135,11 @@ const api = {
       const r = await fetch(path, { credentials: "same-origin", ...init, headers, ...(ctl ? { signal: ctl.signal } : {}) });
       if (r.status === 401) { location.replace(`/login${location.hash || ""}`); throw new Error("Signed out"); }
       const tag = stripWeak(r.headers.get("ETag"));
-      if (r.status === 304 || r.status === 204) return { status: r.status, ok: true, etag: tag, body: null };
+      const tableAt = r.headers.get("X-Table-At");          // the version of a site table actually served
+      if (r.status === 304 || r.status === 204) return { status: r.status, ok: true, etag: tag, tableAt, body: null };
       const ct = r.headers.get("Content-Type") || "";
       const body = ct.includes("json") ? await r.json() : await r.text();
-      return { status: r.status, ok: r.ok, etag: tag, body };
+      return { status: r.status, ok: r.ok, etag: tag, tableAt, body };
     } catch (e) {
       if (e && e.name === "AbortError") {
         throw new Error(init.method === "POST" ? "No answer within 20 seconds: it may have been saved. Refresh before trying again."
@@ -335,7 +336,10 @@ async function loadSite(site, part) {
     if (r.status === 404) { S.sites[key] = null; S.siteMeta[key] = { checkedFor: want }; return null; }
     if (!r.ok) throw new Error((r.body && r.body.error) || `HTTP ${r.status}`);
     S.sites[key] = r.body;
-    S.siteMeta[key] = { etag: r.etag, checkedFor: want };
+    // Another version than the one asked for (the summary is ahead of the committed table, or behind it by more than
+    // one version): shown, but not remembered as that version, so the next refresh asks again.
+    const exact = !want || !r.tableAt || r.tableAt === want;
+    S.siteMeta[key] = { etag: r.etag, checkedFor: exact ? want : null, servedAt: r.tableAt || null };
     return r.body;
   })().finally(() => { delete inflight[key]; });
   const got = await inflight[key];
