@@ -734,41 +734,41 @@ test("UI-4: Today's request card, the Approvals hub and #/requests never offer a
 /* ------------------------------------------------------------------ 30 Nov night: what needs the owner, and the setup */
 const nightData = (summary, state) => { const n = fixtures.night(); summary.sites = n.summary.sites; state.alerts = n.state.alerts; };
 
-test("Today on the 30 Nov night: routine page changes are folded under 'Worth a look', and every count says the same", async () => {
+test("Command center: routine alerts are deferred and counts agree across the dashboard", async () => {
   await reload(nightData);
   await A.poll();
   await go("#/");
   const cards = G.needsYou(S.summary, S.st, null, Date.now());
-  const need = cards.filter((c) => !c.optional).length;
+  const need = cards.filter(c => !c.optional);
+  assert.equal(app().querySelectorAll(".cc-decision").length, Math.min(3, need.length));
+  assert.equal(app().querySelector('details[data-section="look"]'), null, "routine cards not built until requested");
+  const folded = app().querySelector('details[data-fold="routine"]');
+  assert.ok(folded && !folded.open);
+  folded.open = true;
+  await folded.dispatch("toggle");
   const look = app().querySelector('details[data-section="look"]');
-  assert.ok(look, "a 'Worth a look' section");
-  assert.equal(look.open, false, "folded until opened");
+  assert.ok(look, "routine alerts remain accessible");
+  assert.equal(look.open, false);
   assert.match(look.querySelector("summary").textContent, /^Worth a look9no decision needed$/);
   assert.match(look.textContent, /each with little search traffic, that left Google or stopped being indexable/);
   const lookCards = look.querySelectorAll("article");
   assert.equal(lookCards.length, 9);
-  assert.ok(lookCards.every((a) => /Pages (left Google|became blocked) on /.test(a.textContent) && a.className.includes("s-info")));
-  const needs = document.getElementById("needs-h").parentNode;
-  assert.equal(needs.querySelector(".chip").textContent, String(need), "the Needs you count");
-  assert.equal(document.getElementById("b-today").textContent, String(need), "the tab bar's Today badge");
-  assert.equal(app().querySelector(".verdict-text").textContent, `${need} things need you.`);
-  assert.equal(document.getElementById("status-chip").textContent, `${need} need you`, "the header chip");
-  const section = needs.parentNode;
-  assert.ok(!section.children.filter((c) => c.tagName === "ARTICLE").some((a) => /Pages (left Google|became blocked)/.test(a.textContent)));
-  assert.match(text(), /When you have a minute[\s\S]*Worth a look/, "after the optional cards");
-  // A redirect is grouped whatever the page earns: it still needs a look ("Show all" opens Actions, which lists it).
-  const all = app().querySelectorAll("a.btn").find((a) => /^Show all \d+ in Actions$/.test(a.textContent));
-  assert.equal(all.getAttribute("href"), "#/actions");
+  assert.ok(lookCards.every(a => /Pages (left Google|became blocked) on /.test(a.textContent) && a.className.includes("s-info")));
+  assert.equal(document.getElementById("needs-h").getAttribute("data-count"), String(need.length));
+  assert.equal(document.getElementById("b-today").textContent, String(need.length));
+  assert.equal(app().querySelector(".verdict-text").textContent, `${need.length} things need you.`);
+  assert.equal(document.getElementById("status-chip").textContent, `${need.length} need you`);
+  const all = app().querySelectorAll("a.btn").find(a => a.textContent === "All decisions");
+  assert.equal(all.getAttribute("href"), "#/actions?status=proposed&kind=&site=&sort=priority");
   await go("#/actions?kind=alert");
-  assert.ok(app().querySelectorAll("article").some((a) => /Pages now redirect on affiliatemarketingforsuccess\.com/.test(a.textContent)));
+  assert.ok(app().querySelectorAll("article").some(a => /Pages now redirect on affiliatemarketingforsuccess\.com/.test(a.textContent)));
   await go("#/");
-  // Opening it stays open when the page is drawn again.
-  const folded = app().querySelector('details[data-section="look"]');
-  folded.open = true;
-  await folded.dispatch("toggle");
+  assert.ok(app().querySelector('details[data-fold="routine"]').open, "disclosure survives a redraw");
+  const next = app().querySelector('details[data-section="look"]');
+  next.open = true;
+  await next.dispatch("toggle");
   await go("#/");
   assert.equal(app().querySelector('details[data-section="look"]').open, true);
-  // Activity > Alerts still holds all 12 open alerts, in red while some need the owner.
   assert.equal(document.getElementById("b-alerts").textContent, "12");
   assert.ok(!document.getElementById("b-alerts").classList.contains("soft"));
 });
@@ -971,7 +971,7 @@ test("#/actions: an inspection 20 days old marks the card stale; the evidence sh
   assert.ok(!cardEl("requests").querySelector(".ac-fresh").classList.contains("stale"));
 });
 
-test("#/actions?key= opens that card's evidence; Today's cards share the renderer and 'Show all' opens Actions", async () => {
+test("Decision deep links and the compact top-three command center share evidence and actions", async () => {
   await reload();
   clearSheets();
   await go("#/actions?key=prune:mysticaldigits.com");
@@ -981,15 +981,27 @@ test("#/actions?key= opens that card's evidence; Today's cards share the rendere
   clearSheets();
   await go("#/");
   const cards = G.needsYou(S.summary, S.st, null, Date.now());
-  const need = cards.filter((c) => !c.optional);
+  const need = cards.filter(c => !c.optional);
   assert.equal(app().querySelector(".verdict-text").textContent, G.verdict(S.summary, S.st, Date.now(), cards).text);
+  const top = app().querySelectorAll(".cc-decision");
+  assert.deepEqual(top.map(d => d.getAttribute("data-key")), need.slice(0,3).map(c => c.key));
+  for (const d of top) {
+    assert.equal(d.querySelector("article"), null, "evidence not built until opened");
+    d.open = true;
+    await d.dispatch("toggle");
+    const a = d.querySelector("article");
+    assert.ok(a && a.classList.contains("ac-card"), "same compact Decision Center renderer");
+    if (d.getAttribute("data-key") === "site:collapse") assert.equal(a.querySelector(".ac-impact"), null, "grouped card has no single impact");
+  }
+  assert.equal(app().querySelectorAll("a.btn").find(a => a.textContent === "All decisions").getAttribute("href"),
+    "#/actions?status=proposed&kind=&site=&sort=priority");
+  await go("#/actions?key=site:traffic:google:plantastichaven.com");
+  await settle();
   const drop = app().querySelector('article[data-key="site:traffic:google:plantastichaven.com"]');
-  assert.ok(drop.classList.contains("ac-card") && drop.querySelector(".ac-impact"), "the Decision Center's card, compact");
+  assert.ok(drop && drop.querySelector(".ac-impact"));
   assert.equal(drop.querySelector(".ac-impact").textContent, "169 clicks/4 wks at stake · medium", "'high' needs a holdout");
-  assert.ok(drop.querySelectorAll("button").some((b) => b.textContent === "Evidence"));
-  const group = app().querySelector('article[data-key="site:collapse"]');
-  assert.equal(group.querySelector(".ac-impact"), null, "a card for several sites has no single impact");
-  assert.equal(app().querySelectorAll("a.btn").find((a) => /^Show all/.test(a.textContent)).textContent, `Show all ${need.length} in Actions`);
+  assert.ok(drop.querySelectorAll("button").some(b => b.textContent === "Evidence"));
+  clearSheets();
 });
 
 test("dismiss and snooze go to /api/action, hide the card, and Restore brings it back", async () => {
@@ -1078,46 +1090,45 @@ test("WD3: a page's mark changed in place moves signature() and the Actions mode
   } finally { delete NET.override["POST /api/url"]; }
 });
 
-test("WD2: a card dismissed or snoozed leaves Today, whose counts, badge and header chip agree; an urgent one stays", async () => {
+test("WD2: dismissing or snoozing decisions updates Command Center counts without hiding urgent evidence", async () => {
   await reload(nightData);
   const all = G.needsYou(S.summary, S.st, null, Date.now());
-  const need = all.filter((c) => !c.optional).length;
-  const urgent = all.find((c) => c.severity === "bad" && c.key !== "site:collapse");
+  const need = all.filter(c => !c.optional).length;
+  const urgent = all.find(c => c.severity === "bad" && c.key !== "site:collapse");
   const urgentCard = AM.cardFor(AM.build(S.summary, S.st, Date.now()), urgent);
-  assert.ok(all.some((c) => c.key === "setup" && !c.optional) && urgentCard, "the night has a setup card and an urgent one");
-  const counts = () => {
-    const needs = document.getElementById("needs-h").parentNode;
-    return [needs.querySelector(".chip").textContent, document.getElementById("b-today").textContent,
-      app().querySelector(".verdict-text").textContent, document.getElementById("status-chip").textContent];
-  };
-  const rows = (status) => [{ key: "setup", site: null, status, until: status === "snoozed" ? iso(Date.now() + 3 * 86400e3) : null, updated_at: iso(Date.now()) },
-    { key: urgentCard.key, site: urgentCard.site, status: "dismissed", until: null, updated_at: iso(Date.now()) }];
+  assert.ok(all.some(c => c.key === "setup" && !c.optional) && urgentCard);
+  const counts = () => [document.getElementById("needs-h").getAttribute("data-count"),
+    document.getElementById("b-today").textContent, app().querySelector(".verdict-text").textContent,
+    document.getElementById("status-chip").textContent];
+  const rows = status => [{key:"setup",site:null,status,until:status === "snoozed" ? iso(Date.now()+3*86400e3) : null,updated_at:iso(Date.now())},
+    {key:urgentCard.key,site:urgentCard.site,status:"dismissed",until:null,updated_at:iso(Date.now())}];
   await go("#/");
-  S.view.__today.all = true;                      // every card in the page, not only the first 5
-  await go("#/");
-  assert.ok(app().querySelector('article[data-key="setup"]'), "the setup card is on Today before it is dismissed");
   assert.deepEqual(counts(), [String(need), String(need), `${need} things need you.`, `${need} need you`]);
   for (const status of ["dismissed", "snoozed"]) {
     S.st.action_state = rows(status);
     await go("#/");
     globalThis.renderChrome();
-    assert.equal(app().querySelector('article[data-key="setup"]'), null, `${status}: the setup card left Today`);
-    assert.ok(app().querySelector(`article[data-key="${urgent.key}"]`), `${status}: an urgent card is never hidden`);
-    assert.deepEqual(counts(), [String(need - 1), String(need - 1), `${need - 1} things need you.`, `${need - 1} need you`], status);
+    const visible = AM.visibleNeeds(AM.build(S.summary,S.st,Date.now()),all);
+    assert.ok(!visible.some(c => c.key === "setup"), "setup no longer in owner inbox");
+    assert.ok(visible.some(c => c.key === urgent.key), "urgent evidence never hidden");
+    assert.deepEqual(counts(), [String(need-1),String(need-1),`${need-1} things need you.`,`${need-1} need you`], status);
+    assert.ok(app().querySelectorAll(".cc-decision").length <= 3);
   }
-  // Dismissed from Today itself: the card's Evidence sheet carries Snooze and Dismiss (by key, through /api/action).
   S.st.action_state = [];
-  await go("#/");
   NET.override["POST /api/action"] = actionServer;
   try {
     clearSheets();
-    await button("Evidence", app().querySelector('article[data-key="setup"]')).click(); await settle();
+    await go("#/actions?key=setup");
+    await settle();
+    assert.ok(lastSheet().querySelector('[data-evidence="setup"]'), "setup remains accessible in Decisions");
     const before = posts("/api/action").length;
-    await button("Dismiss", lastSheet()).click(); await settle();
-    assert.deepEqual(posts("/api/action").slice(before).map((c) => c.body), [{ key: "setup", site: null, action: "dismiss" }]);
-    assert.equal(app().querySelector('article[data-key="setup"]'), null);
-    assert.deepEqual(counts(), [String(need - 1), String(need - 1), `${need - 1} things need you.`, `${need - 1} need you`]);
+    await button("Dismiss", lastSheet()).click();
+    await settle();
+    assert.deepEqual(posts("/api/action").slice(before).map(c => c.body), [{key:"setup",site:null,action:"dismiss"}]);
     clearSheets();
+    await go("#/");
+    globalThis.renderChrome();
+    assert.deepEqual(counts(), [String(need-1),String(need-1),`${need-1} things need you.`,`${need-1} need you`]);
   } finally { delete NET.override["POST /api/action"]; }
 });
 

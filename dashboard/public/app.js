@@ -455,6 +455,7 @@ function renderChrome() {
   };
   badge("b-today", b.today);
   badge("b-approvals", b.approvals);
+  badge("b-primary-decisions", b.today);
   badge("b-alerts", b.alerts);
   // Soft, not red, when every open alert is a routine page change that Today folds under "Worth a look".
   const alertsBadge = document.getElementById("b-alerts");
@@ -1155,7 +1156,8 @@ function viewResults() {
 async function viewGrowth(params) {
   if (!S.summary) return noData();
   const sites = S.summary.sites.filter((s) => !isPaused(s.site));
-  const intro = h("div", { class: "stack" }, pageTitle("Growth"),
+  const intro = h("div", { class: "stack" }, pageTitle("Growth engine"),
+    h("div", { class: "row" }, h("a", { class: "btn", href: "#/plan" }, "Prioritized plan"), h("a", { class: "btn", href: "#/recovery" }, "Recovery"), h("a", { class: "btn", href: "#/revival" }, "Lost traffic"), h("a", { class: "btn", href: "#/crawl" }, "Crawler health")),
     h("p", { class: "muted", text: "Rankings and clicks, not only indexation: the searches your pages already appear for on Bing and Google, and where one specific change " +
       "is most likely to pay. Gains are estimated per 4 weeks from each site's own click-through by position. They are estimates, not promises: the engines decide." }));
   const v = (S.view.__growth ||= { site: "", kind: "", shown: SHOW_STEP });
@@ -2590,13 +2592,17 @@ function viewSites() {
       h("div", {}, ...TOOLS.map(([href, title, sub]) => listRow(href, "s-busy", title, [h("span", { text: sub })])))));
 }
 function viewActivity(params) {
-  const v = (S.view.__activity ||= { tab: "runs" });
+  const v = (S.view.__activity ||= { tab: "results" });
   const tabs = [["runs", "Runs", 0], ["alerts", "Alerts", IndexGuide.openAlerts(S.st).length], ["results", "Results", 0], ["overview", "Analytics", 0]];
   const asked = params.get("tab");
   const tab = tabs.some((t) => t[0] === asked) ? asked : v.tab;
   v.tab = tab;
   const empty = new URLSearchParams();
-  return hub(tabs, tab, "activity", () => ({ runs: viewRuns, alerts: viewAlerts, results: viewResults, overview: viewOverview })[tab](empty));
+  const content = hub(tabs, tab, "activity", () => ({ runs: viewRuns, alerts: viewAlerts, results: viewResults, overview: viewOverview })[tab](empty));
+  return h("div", { class: "stack" }, pageTitle("Autopilot & results"),
+    h("div", { class: "row" }, h("a", { class: "btn", href: "#/settings" }, "Autopilot settings"),
+      h("a", { class: "btn", href: "#/connections" }, "Connections"),
+      h("a", { class: "btn", href: "#/settings?section=notifications" }, "Notifications")), content);
 }
 
 /* ------------------------------------------------------------------ Pages: every URL that needs a look (#/pages)
@@ -2800,7 +2806,7 @@ function routeOf(hash) {
   return { route: route || "", arg: rest.join("/"), params: new URLSearchParams(query || "") };
 }
 const ROUTES = {
-  "": { title: "Today", view: () => (typeof viewToday === "function" ? viewToday() : noData()) },
+  "": { title: "Command center", view: () => (typeof viewToday === "function" ? viewToday() : noData()) },
   "actions": { title: "Actions", view: (p) => (typeof viewActions === "function" ? viewActions(p) : noData()) },
   "approvals": { title: "Approvals", view: viewApprovals },
   "prune": { title: "Prune queue", view: (p) => viewPrune(p) },

@@ -186,3 +186,13 @@ test("no NaN or undefined anywhere, also with sparse data", () => {
   assert.deepEqual(errors, [], "no panel threw");
   assert.match(t, /noindex: Googlebot came back within 7 days/);
 });
+
+test("a drifting forecast says so; ok or too little history adds nothing", () => {
+  const why = "forecast skill fell from +0.120 to +0.030 (median of daily evaluations)";
+  const drift = text(plan({ ...MODEL, forecast: { ...MODEL.forecast, skill: 0.03, drift: { state: "drift", why } } }));
+  assert.match(drift, /Warning: forecast skill fell from \+0\.120 to \+0\.030 \(median of daily evaluations\)\./);
+  for (const state of ["ok", "insufficient"]) {
+    const t = text(plan({ ...MODEL, forecast: { ...MODEL.forecast, skill: 0.03, drift: { state, why: "x" } } }));
+    assert.doesNotMatch(t, /Warning:/);
+  }
+});
