@@ -315,9 +315,15 @@ class guard:
         log(f"[locks] observe: enforce would not save {self.url}: {why}")
 
     def __enter__(self):
+        if self.m != "off" and not self.url:
+            # No URL identity: the lock cannot name the page, so another engine could be saving it right now.
+            self._refuse("the save names no page address (URL identity is required to take the lock)")
+            return self
         if self.lk is None:
-            if self.m == "enforce" and self.url and not _settings()[0]:
-                raise Refused("shared write lock: enforce is on but no lock store is configured; nothing was saved")
+            if self.m == "enforce":
+                why = ("no lock store is configured" if not _settings()[0]
+                       else "the lock store setting is not usable (github://owner/repo@branch or file:///dir)")
+                raise Refused(f"shared write lock: enforce is on but {why}; nothing was saved")
             return self
         rev = revision(self.expect) if self.expect is not None else ""
         self.lock = self.lk.acquire(self.url, list(SCOPES), revision=rev,

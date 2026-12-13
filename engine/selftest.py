@@ -320,6 +320,14 @@ def reaudited(db):
 
 
 def main():
+    """The selftest acts only on its own fake sites: it opens a local runner context (engine/runner.py fails closed
+    without one while coordination is enforced, as it is here)."""
+    from . import runner
+    with runner.local_context("selftest: private fixtures only"):
+        return _main()
+
+
+def _main():
     util.utf8_stdout()
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()

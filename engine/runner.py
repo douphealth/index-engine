@@ -156,9 +156,37 @@ def take(dash, settings, ttl_s=TTL_S):
 
 
 def writes_blocked():
-    """Why this process must not change a site, submit or spend inspection quota now; None when it may. A process
-    that never took a lease (tests, read-only tools, an older call path) is not blocked here."""
-    return CURRENT.blocked() if CURRENT is not None else None
+    """Why this process must not change a site, submit or spend inspection quota now; None when it may.
+
+    Fail closed: a process that never took a lease has no runner context, so it may not write, unless coordination
+    is explicitly off (INDEX_ENGINE_COORDINATION=off: the unit tests, CI and the PC updater's test run, and the
+    owner's documented escape hatch) or it opened a local context on purpose (local_context(), e.g. the selftest
+    against its own fake sites). Every engine command that writes (run, tick) takes the lease first."""
+    if CURRENT is not None:
+        return CURRENT.blocked()
+    from . import coordination
+    if coordination.mode() == "off":
+        return None
+    return "this process holds no runner lease (no runner context): run it through `indexengine.py run` or `tick`"
+
+
+class local_context:
+    """with runner.local_context("why"): writes allowed in this process as the only runner (a legacy lease), for
+    tools that act on their own private fixtures (the selftest). Restores whatever was CURRENT before."""
+
+    def __init__(self, why):
+        self.why, self.prev = why, None
+
+    def __enter__(self):
+        global CURRENT
+        self.prev = CURRENT
+        CURRENT = Lease(True, legacy=True, why=self.why)
+        return CURRENT
+
+    def __exit__(self, *exc):
+        global CURRENT
+        CURRENT = self.prev
+        return False
 
 
 def release():
