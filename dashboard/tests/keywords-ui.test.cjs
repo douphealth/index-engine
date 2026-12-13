@@ -177,9 +177,10 @@ test("a broken item is one muted line, not a broken page", () => {
   assert.equal(errors.length, 1);
 });
 
-test("index.html loads keywords-ui.js in its slot, deferred", () => {
-  const lines = pub("index.html").split(/\r?\n/);
-  assert.equal(lines.filter((l) => l === '<script src="/keywords-ui.js" defer></script>').length, 1);
-  const i = lines.indexOf('<script src="/keywords-ui.js" defer></script>');
-  assert.ok(i > lines.indexOf('<script src="/panels.js" defer></script>') && i < lines.indexOf('<script src="/app.js" defer></script>'));
+test("index.html leaves keywords-ui.js to panels.js, which loads it after the first paint", () => {
+  const html = pub("index.html");
+  assert.equal(html.indexOf('<script src="/keywords-ui.js"'), -1);
+  assert.equal(html.indexOf("<!-- slot:keywords-ui -->"), -1);
+  const src = pub("panels.js");
+  assert.equal(src.split('"/keywords-ui.js"').length - 1, 1, "listed once in IEPanels.MODULES");
 });

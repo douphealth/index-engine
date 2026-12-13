@@ -2886,12 +2886,14 @@ document.getElementById("logout").addEventListener("click", async () => {
   location.replace("/login");
 });
 window.addEventListener("hashchange", render);
+// The area modules arrive after the first paint (panels.js): draw a view again that asked for a slot before they had.
+window.addEventListener("ie-panels-ready", () => { render(); });
 // Back to the page after a while (or back online): refresh at once instead of waiting for the next poll.
 document.addEventListener("visibilitychange", () => { if (!document.hidden && (S.loadError || Date.now() - S.loadedAt > 60000)) refresh(); });
 window.addEventListener("online", () => refresh());
 setInterval(poll, POLL_MS);
 
-loadAll().then(render).catch((e) => {
+loadAll().then(render).then(() => { if (globalThis.IEPanels && IEPanels.ensure) setTimeout(IEPanels.ensure, 0); }).catch((e) => {
   S.loadError = e.message;
   document.getElementById("app").replaceChildren(h("div", { class: "card empty-state" }, h("div", { class: "es-t", text: "Could not load the dashboard" }),
     h("div", { class: "small", text: e.message }),

@@ -13,12 +13,41 @@
 // Panels of a slot render in id order. One that throws shows a single muted line and never breaks the view.
 // registerCard(kind, fn) draws a Growth opportunity of that kind; registerKind(kind, label, explanation) names it.
 // No DOM access here at load: every node is built through ctx.h when a view is drawn.
+//
+// Lazy loading (2026-12-13): the area modules are not in index.html. ensure() adds them once (in order, after the first
+// paint, or as soon as a view asks for a slot); a slot drawn before they arrived is remembered, and when they have all
+// loaded the event "ie-panels-ready" tells app.js to draw that view once more. The Today screen needs none of them.
 (function () {
   "use strict";
   const SLOTS = Object.freeze(["growth", "site", "siteRow", "urlDetail", "plan", "results"]);
   const panels = new Map(SLOTS.map((s) => [s, new Map()]));
   const cards = new Map();
   const kinds = new Map();
+  const MODULES = Object.freeze(["/diagnosis-ui.js", "/aeo-ui.js", "/keywords-ui.js", "/value-ui.js", "/learning-ui.js"]);
+  let loading = null, ready = false, missed = false;
+
+  function ensure() {
+    if (ready) return Promise.resolve(true);
+    if (loading) return loading;
+    if (typeof document === "undefined" || !document.createElement) return Promise.resolve(false);
+    loading = Promise.all(MODULES.map((src) => new Promise((resolve) => {
+      const el = document.createElement("script");
+      el.src = src;
+      el.async = false;                       // executed in list order, like the deferred tags they replace
+      el.onload = () => resolve(true);
+      el.onerror = () => { try { console.error(`[panels] ${src} did not load`); } catch { /* no console */ } resolve(false); };
+      document.head.appendChild(el);
+    }))).then((all) => {
+      ready = true;
+      if (missed && typeof dispatchEvent === "function" && typeof CustomEvent === "function") {
+        dispatchEvent(new CustomEvent("ie-panels-ready", { detail: { loaded: all.filter(Boolean).length } }));
+      }
+      missed = false;
+      return all.every(Boolean);
+    });
+    return loading;
+  }
+  const want = () => { if (!ready) { missed = true; ensure(); } };
 
   const failed = (ctx, id, err) => {
     try { console.error(`[panels] ${id} could not be shown`, err); } catch { /* no console */ }
@@ -42,6 +71,7 @@
   function render(slot, ctx) {
     const list = panels.get(slot);
     if (!list) return [];
+    if (!list.size) want();
     const out = [];
     for (const id of [...list.keys()].sort()) {
       try {
@@ -62,7 +92,7 @@
 
   function card(kind, item, ctx) {
     const fn = cards.get(kind);
-    if (!fn) return null;
+    if (!fn) { want(); return null; }
     try {
       return fn(item, ctx) || null;
     } catch (err) {
@@ -75,7 +105,8 @@
     kinds.set(kind, [label, typeof explanation === "string" ? explanation : ""]);
   }
 
-  const kindLabel = (kind) => (kinds.has(kind) ? [...kinds.get(kind)] : null);
+  const kindLabel = (kind) => { if (!kinds.has(kind)) { want(); return null; } return [...kinds.get(kind)]; };
+  const isReady = () => ready;
 
-  globalThis.IEPanels = Object.freeze({ SLOTS, register, render, registerCard, card, registerKind, kindLabel });
+  globalThis.IEPanels = Object.freeze({ SLOTS, MODULES, register, render, registerCard, card, registerKind, kindLabel, ensure, isReady });
 })();
