@@ -133,6 +133,21 @@ def main():
             return context, page
 
         context, page = open_context(viewport={'width': 1440, 'height': 1000})
+        page.goto(ORIGIN + '/#/')
+        expect(page.locator('#app .cc-heading h1')).to_have_text('Command center')
+        expect(page.locator('#app .cc-kpi')).to_have_count(4)
+        expect(page.locator('#primary-tabs a')).to_have_count(5)
+        assert not page.locator('.cc-tool-directory').evaluate('(d) => d.open')
+        assert page.locator('#app .cc-decision').count() <= 3
+        assert page.locator('#app .cc-mission').count() <= 3
+        assert not page.locator('#app .cc-fold').first.evaluate('(d) => d.open')
+        assert not any(r.startswith('/api/activity') for r in reads), reads
+        assert not errors, errors
+        for width in (375, 768, 1440):
+            page.set_viewport_size({'width': width, 'height': 850})
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth + 2'), str(width)
+        page.set_viewport_size({'width': 1440, 'height': 1000})
+        checks.append('command center: 5 workspaces, bounded priorities, evidence KPIs, collapsed tools and no initial activity request')
         page.goto(ORIGIN + '/workspace')
         page.wait_for_url('**/#/pages')
         checks.append('/workspace redirects to #/pages')

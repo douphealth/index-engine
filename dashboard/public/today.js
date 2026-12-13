@@ -4,6 +4,49 @@
 "use strict";
 
 const TodayModel = {
+  /** Owner-facing snapshot. Never turn missing analytics into zero or add different reporting windows. */
+  commandCenter(summary, state, cards, priorities, now) {
+    const all = Array.isArray(summary && summary.sites) ? summary.sites.filter(s => s && s.site) : [];
+    const disabled = new Set((state && state.settings && state.settings.sites_disabled || {}).value || []);
+    const sites = all.filter(s => !disabled.has(s.site));
+    const valid = n => typeof n === "number" && Number.isFinite(n) && n >= 0;
+    const freshness = IndexGuide.dataFreshness(summary, now);
+    const totals = IndexGuide.portfolioTotals(summary, { state });
+    const checked = sites.filter(s => s.counts && typeof s.counts === "object" &&
+      IndexGuide.KNOWN.some(k => valid(s.counts[k]) && s.counts[k] > 0));
+    // Report the latest complete 28-day window shared by reporting sites. Never sum unmatched dates.
+    const windows = new Map();
+    for (const s of sites) {
+      const t = (s.traffic || {}).google;
+      if (!t || !valid(t.clicks_now) || t.days_reported_now !== 28 ||
+          typeof t.end !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(t.end) ||
+          !Number.isFinite(Date.parse(t.end)) || Date.parse(t.end) > now) continue;
+      if (!windows.has(t.end)) windows.set(t.end, []);
+      windows.get(t.end).push(t);
+    }
+    const ends = [...windows.keys()].sort().reverse();
+    const end = ends[0] || null, series = end ? windows.get(end) : [];
+    const clicks = series.length ? series.reduce((n, t) => n + t.clicks_now, 0) : null;
+    const comparable = series.length > 0 && series.every(t => t.days_reported_prev === 28 && valid(t.clicks_prev));
+    const prev = comparable ? series.reduce((n,t) => n + t.clicks_prev, 0) : null;
+    const ai = sites.filter(s => {
+      const a = s.ai_access;
+      const age = a ? now - Date.parse(a.checked_at || "") : NaN;
+      return Number.isFinite(age) && age >= -300000 && age <= 48 * 3600000 && Array.isArray(a.search_blocked);
+    });
+    const required = (cards || []).filter(c => !c.optional);
+    const routine = (cards || []).filter(c => c.optional);
+    const decisionKeys = new Set(required.map(c => c.key));
+    const growthKinds = new Set(["opportunities", "engine_gap", "content", "broken", "conflicts", "ai", "sitemap", "schema", "templates", "finding"]);
+    const missions = (priorities || []).filter(p => growthKinds.has(p.kind) && !decisionKeys.has(p.key) &&
+      typeof p.href === "string" && p.href.startsWith("#/")).slice(0, 3);
+    return { freshness, sites: sites.length, checked: checked.length, indexed: checked.length ? totals.indexed : null,
+      known: checked.length ? totals.known : null, broken: sites.some(s => s.counts && valid(s.urls)) ? totals.broken : null,
+      clicks, previousClicks: prev, trafficEnd: end, trafficSites: series.length,
+      aiChecked: ai.length, aiBlocked: ai.length ? ai.filter(s => s.ai_access.search_blocked.length > 0).length : null,
+      required, routine, missions };
+  },
+
   /** What the engine did in the last `days`, in the shape of GET /api/activity, rebuilt from the /api/state payload
       (approval queues and the run history) for a dashboard that does not serve that endpoint yet. */
   activityFromState(state, days, now) {
@@ -368,19 +411,83 @@ const TodayUI = (() => {
 
   function todayNeeds(cards) {
     const v = S.view.__today;
-    const need = cards.filter((c) => !c.optional), optional = cards.filter((c) => c.optional && !c.look), look = cards.filter((c) => c.look);
-    const shown = v.all ? need : need.slice(0, 5);
-    return h("section", { class: "needs", "aria-labelledby": "needs-h" },
-      h("div", { class: "sec-head" }, h("h2", { id: "needs-h", text: "Needs you" }),
-        need.length ? h("span", { class: `chip ${need.some((c) => c.severity === "bad") ? "s-bad" : "s-warn"}`, text: String(need.length) }) : null),
-      need.length ? shown.map(todayCard)
-        : h("div", { class: "card empty-state" }, h("span", { class: "es-icon", "aria-hidden": "true" }, todayIcon("check")),
-          h("div", { class: "es-t", text: "Nothing needs you." }), h("div", { class: "small", text: "The engine keeps going." })),
-      need.length > 5 && !v.all ? (typeof ActionsUI === "object" ? h("a", { class: "btn", href: "#/actions" }, `Show all ${need.length} in Actions`)
-        : h("button", { class: "btn", type: "button", onclick: () => { v.all = true; render(); } }, `Show all ${need.length}`)) : null,
-      todayNudge(),
-      optional.length ? [h("div", { class: "sec-head", style: { marginTop: "8px" } }, h("h2", { text: "When you have a minute" })), ...optional.map(todayCard)] : null,
-      look.length ? todayLook(look) : null);
+    const need = cards.filter(c => !c.optional);
+    const shown = need.slice(0, 3);
+    return h("section", { class: "card cc-decisions", "aria-labelledby": "needs-h" },
+      h("div", { class: "cc-section-head" }, h("div", {}, h("span", { class: "cc-eyebrow", text: "Owner inbox" }),
+        h("h2", { id: "needs-h", text: need.length ? `${need.length} decisions need you` : "Nothing needs you" })),
+        h("a", { class: "btn small", href: "#/actions" }, "All decisions")),
+      need.length ? h("p", { class: "muted small cc-copy", text: "Review only the highest-priority items. Existing approvals and safety rules remain in force." }) :
+        h("p", { class: "muted small cc-copy", text: "No required decisions in the latest report. Check engine status above." }),
+      ...shown.map(c => {
+        const d = h("details", { class: "cc-decision", open: v.decisionOpen && v.decisionOpen[c.key] || null });
+        const content = h("div", { class: "cc-expanded" });
+        const fill = () => {
+          v.decisionOpen ||= {};
+          v.decisionOpen[c.key] = d.open;
+          if (d.open && !content.childNodes.length) content.append(todayCard(c));
+        };
+        d.append(h("summary", {}, h("span", { class: `dot s-${c.severity}`, "aria-hidden": "true" }),
+          h("span", { class: "cc-decision-text" }, h("b", { text: c.title }),
+            h("small", { text: c.why || "Open evidence and the next action." })),
+          h("span", { class: "cc-review", text: "Review" })), content);
+        d.addEventListener("toggle", fill);
+        if (d.open) fill();
+        return d;
+      }),
+      need.length > shown.length ? h("p", { class: "small muted cc-copy" }, `${need.length - shown.length} more in `,
+        h("a", { href: "#/actions" }, "Decisions")) : null);
+  }
+
+  function ccFold(title, key, build) {
+    const v = S.view.__today;
+    v.folds ||= {};
+    const d = h("details", { class: "card cc-fold", open: v.folds[key] || null });
+    const content = h("div", { class: "cc-fold-content" });
+    d.append(h("summary", {}, h("span", { text: title }), h("span", { class: "cc-review", text: "Details" })), content);
+    const fill = () => {
+      v.folds[key] = d.open;
+      if (d.open && !content.childNodes.length) content.append(...[].concat(build()).filter(Boolean));
+    };
+    d.addEventListener("toggle", fill);
+    if (d.open) fill();
+    return d;
+  }
+
+  function ccMetrics(m) {
+    const num = n => n === null ? "—" : fmt(n);
+    const covered = (n, all) => `${n} of ${all} enabled sites`;
+    const coverage = m.known ? m.indexed / m.known : null;
+    const delta = m.previousClicks === null ? null : m.clicks - m.previousClicks;
+    const tile = (label, val, sub, href, detail) => h("a", { class: "card cc-kpi", href },
+      h("span", { class: "cc-kpi-label", text: label }), h("strong", { class: "cc-kpi-value", text: val }),
+      h("span", { class: "cc-kpi-sub", text: sub }), detail || null);
+    return h("section", { class: "cc-metrics", "aria-label": "Measured outcomes" },
+      tile("Google indexed", num(m.indexed), m.known === null ? "No verified index observations" :
+        `${fmt(m.known)} checked URLs · ${covered(m.checked, m.sites)}`, "#/overview",
+        coverage === null ? null : h("div", { class: "cc-progress", role: "progressbar", "aria-label": "Indexed share of checked URLs",
+          "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(Math.round(100 * coverage)) },
+          h("span", { style: { width: `${100 * coverage}%` } }))),
+      tile("Google organic clicks · 28d", num(m.clicks), m.trafficEnd ? `To ${m.trafficEnd} · ${covered(m.trafficSites, m.sites)}` :
+        "No complete 28-day window", "#/revival", delta === null ? null :
+        h("span", { class: `cc-delta ${delta > 0 ? "good" : delta < 0 ? "bad" : ""}`,
+          text: `${delta > 0 ? "+" : ""}${fmt(delta)} vs preceding 28d` })),
+      tile("Broken URLs", num(m.broken), "Reported fetch errors / 4xx / 5xx", "#/fixes"),
+      tile("AI search access blocks", num(m.aiBlocked), m.aiChecked ? `${covered(m.aiChecked, m.sites)} checked · not citations` :
+        "No fresh crawler access evidence", "#/growth"));
+  }
+
+  function ccMissions(m) {
+    return h("section", { class: "card cc-missions", "aria-labelledby": "cc-missions-h" },
+      h("div", { class: "cc-section-head" }, h("div", {}, h("span", { class: "cc-eyebrow", text: "Growth plan" }),
+        h("h2", { id: "cc-missions-h", text: "Next growth priorities" })), h("a", { href: "#/plan", class: "btn small" }, "Full plan")),
+      h("p", { class: "muted small cc-copy", text: "Evidence-ranked recommendations, not completed actions or guaranteed gains." }),
+      m.missions.length ? m.missions.map((p, i) => h("a", { class: "cc-mission", href: p.href },
+        h("span", { class: "cc-rank", text: String(i + 1).padStart(2, "0") }),
+        h("span", { class: "cc-mission-body" }, h("b", { text: p.title }),
+          h("small", { text: p.site || p.label || "Portfolio" })),
+        h("span", { class: "cc-review", text: "Open" }))) :
+        h("p", { class: "muted small cc-copy", text: "No distinct growth recommendation in the current evidence." }));
   }
 
   /** One line offering phone notifications, until this phone is subscribed (or the owner says not now). */
@@ -451,7 +558,7 @@ const TodayUI = (() => {
         h("div", { class: "empty-state" }, h("div", { class: "es-t", text: "No results uploaded yet." }), h("div", { class: "small", text: "They appear after the engine's first run." })));
     }
     const rows = IndexGuide.siteHealth(S.summary, S.st, now, { tables: S.sites });
-    const shown = v.sitesAll ? rows : rows.slice(0, 8);
+    const shown = v.sitesAll ? rows : rows.slice(0, 3);
     const chev = () => svg("svg", { class: "chev", viewBox: "0 0 20 20", "aria-hidden": "true" }, svg("path", { d: "m8 5 5 5-5 5", fill: "none", stroke: "currentColor", "stroke-width": "1.8", "stroke-linecap": "round" }));
     const spark = (points) => {
       const p = TodayModel.sparkPath(points);
@@ -461,14 +568,14 @@ const TodayUI = (() => {
     };
     const toneOf = { bad: "s-bad", warn: "s-warn", ok: "s-ok", new: "s-none", paused: "s-none" };
     return h("section", { class: "card sites", "aria-labelledby": "sites-h" },
-      h("div", { class: "sec-head" }, h("h2", { id: "sites-h", text: "Sites" }), h("span", { class: "muted small", text: "worst first" })),
+      h("div", { class: "sec-head" }, h("h2", { id: "sites-h", text: "Websites to watch" }), h("span", { class: "muted small", text: "Highest risk first" })),
       h("div", {}, ...shown.map((r) => h("a", { class: "list-row", href: r.next.href || `#/site/${encodeURIComponent(r.site)}`,
         "aria-label": `${r.site}: ${r.chip}. Next: ${r.next.label}` },
         h("span", { class: `dot s-${r.state}`, "aria-hidden": "true" }),
         h("span", { class: "lr-main" }, h("span", { class: "lr-title", text: r.site }),
           h("span", { class: "lr-sub" }, h("span", { class: `chip ${toneOf[r.state]}`, text: r.chip }), h("span", { text: r.next.label }))),
         spark(r.spark), chev()))),
-      rows.length > shown.length ? h("div", { class: "pager" }, h("button", { class: "btn", type: "button", onclick: () => { v.sitesAll = true; render(); } }, `Show all ${rows.length} sites`)) : null,
+      rows.length > shown.length ? h("div", { class: "pager" }, h("a", { class: "btn", href: "#/sites" }, `All ${rows.length} websites`)) : null,
       h("div", { class: "foot", text: "Each row opens its next step. The line is clicks on Google and Bing: the last two 28-day periods, or the last 28 days where the daily series is loaded." }));
   }
 
@@ -519,9 +626,25 @@ const TodayUI = (() => {
     // What the owner dismissed or snoozed in Actions (or from a card's Evidence here) leaves Today and its counts too.
     const cards = v.model ? ActionModel.visibleNeeds(v.model, all) : all;
     const vd = IndexGuide.verdict(S.summary, S.st, now, cards);
-    return h("div", { class: "today" }, todayVerdict(vd, now),
-      h("div", { class: "today-col" }, todayNeeds(cards)),
-      h("div", { class: "today-col" }, todayDid(), todaySites(cards, now), todayHow()));
+    const priorities = IndexGuide.priorities(S.summary, S.st, now);
+    const m = TodayModel.commandCenter(S.summary, S.st, cards, priorities, now);
+    const header = h("div", { class: "cc-heading" }, h("div", {}, h("span", { class: "cc-eyebrow", text: "Index Engine / Growth OS" }),
+      h("h1", { text: "Command center" }), h("p", { text: "Your portfolio at a glance. Act only where needed." })),
+      h("div", { class: "cc-heading-actions" }, h("span", { class: `chip ${m.freshness.fresh ? "s-ok" : "s-warn"}`, text: m.freshness.text }),
+        h("a", { class: "btn", href: "#/settings" }, "Autopilot settings")));
+    return h("div", { class: "cc-home" }, header, todayVerdict(vd, now), ccMetrics(m),
+      h("div", { class: "cc-columns" },
+        h("div", { class: "cc-stack" }, todayNeeds(cards), ccMissions(m)),
+        h("div", { class: "cc-stack" }, todaySites(cards, now),
+          h("section", { class: "card cc-results" }, h("span", { class: "cc-eyebrow", text: "Evidence" }),
+            h("h2", { text: "Autopilot & results" }), h("p", { class: "muted small cc-copy", text: "Review measured outcomes separately from activity. Attribution requires adequate evidence." }),
+            h("div", { class: "cc-result-links" }, h("a", { class: "btn primary", href: "#/results" }, "Measured results"),
+              h("a", { class: "btn", href: "#/runs" }, "Run health"))))),
+      ccFold("Recent activity & automation policy", "activity", () => [todayDid(), todayHow(), todayNudge()]),
+      m.routine.length ? ccFold(`Optional follow-ups (${m.routine.length})`, "routine", () => {
+        const optional = m.routine.filter(c => !c.look), look = m.routine.filter(c => c.look);
+        return [...optional.map(todayCard), look.length ? todayLook(look) : null];
+      }) : null);
   }
 
   /** A placeholder with the page's shape, shown while data loads. */

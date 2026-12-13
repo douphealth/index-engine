@@ -646,3 +646,81 @@ dialog.jump-dlg { padding: 0; width: min(600px, calc(100vw - 24px)); margin-top:
   .ac-row-btns .btn { min-height: var(--tap); }
 }
 @media (pointer: coarse) { .ac-filters select, .ac-row-btns .btn { min-height: var(--tap); } }
+
+/* Growth OS: original dark analytics-inspired palette; shared theme preferences remain intact.
+   A small command center, five workspace links, and progressively disclosed existing tools. */
+:root { --cc-accent: #4338ca; --cc-panel: var(--card); }
+:root[data-theme="dark"] {
+  --bg: #0c0b10; --side: #111016; --card: #18171f; --soft: #22212c; --line: #302f3d;
+  --fg: #f0edf8; --muted: #a7a5b6; --accent: #b6a8ff; --accent-fg: #161022;
+  --cc-accent: #a99aff; --cc-panel: #18171f;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0c0b10; --side: #111016; --card: #18171f; --soft: #22212c; --line: #302f3d;
+    --fg: #f0edf8; --muted: #a7a5b6; --accent: #b6a8ff; --accent-fg: #161022;
+    --cc-accent: #a99aff; --cc-panel: #18171f;
+  }
+}
+.cc-workspaces { display: grid; gap: 5px; padding: 6px 1px; }
+.cc-workspaces a { display: flex; align-items: center; gap: 11px; min-height: 46px; padding: 10px 12px;
+  color: var(--muted); font-weight: 600; font-size: 13px; border-radius: 12px; text-decoration: none; }
+.cc-workspaces a span:first-of-type { flex: 1; min-width: 0; }
+.cc-workspaces a .ico { width: 19px; height: 19px; flex: none; }
+.cc-workspaces a:hover { color: var(--fg); background: var(--soft); }
+.cc-workspaces a.on { color: var(--accent); background: color-mix(in srgb, var(--accent) 13%, var(--card)); }
+.cc-workspaces .badge:empty { display: none; }
+.cc-tool-directory { border-top: 1px solid var(--line); padding-top: 10px; }
+.cc-tool-directory > summary { cursor: pointer; color: var(--muted); font-size: 12px; padding: 10px 8px; }
+.cc-tool-directory nav.tabs { margin-top: 4px; }
+.side-foot { margin-top: auto; }
+.cc-home { max-width: 1240px; margin: 0 auto; display: grid; gap: 20px; min-width: 0; }
+.cc-heading { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+.cc-heading h1 { font-size: clamp(24px, 3vw, 34px); font-weight: 680; letter-spacing: -.035em; line-height: 1.15; margin: 5px 0; }
+.cc-heading p { color: var(--muted); margin: 0; font-size: 14px; }
+.cc-heading-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.cc-eyebrow { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .095em; font-weight: 650; }
+.cc-home .verdict { border-radius: 16px; }
+.cc-home .verdict-text { font-size: 18px; }
+.cc-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.cc-kpi { display: flex; flex-direction: column; min-width: 0; gap: 8px; padding: 16px; border-radius: 16px; color: var(--fg); text-decoration: none; }
+.cc-kpi:hover { border-color: var(--cc-accent); text-decoration: none; }
+.cc-kpi-label { color: var(--muted); font-size: 12px; font-weight: 600; }
+.cc-kpi-value { font-size: clamp(25px, 3vw, 36px); letter-spacing: -.055em; font-variant-numeric: tabular-nums; line-height: 1.1; }
+.cc-kpi-sub { color: var(--muted); font-size: 11px; line-height: 1.5; }
+.cc-progress { height: 7px; border-radius: 99px; overflow: hidden; background: var(--soft); margin-top: auto; }
+.cc-progress > span { display: block; height: 100%; background: var(--cc-accent); border-radius: inherit; }
+.cc-delta { font-size: 12px; font-weight: 600; }
+.cc-columns { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); align-items: start; gap: 16px; }
+.cc-stack { display: grid; gap: 16px; min-width: 0; }
+.cc-home .card { border-radius: 16px; }
+.cc-section-head { display: flex; justify-content: space-between; gap: 8px; align-items: center; flex-wrap: wrap; }
+.cc-section-head h2, .cc-results h2 { margin: 4px 0; font-size: 17px; }
+.cc-copy { margin: 6px 0 14px; line-height: 1.5; }
+.cc-decision, .cc-mission { border-top: 1px solid var(--line); min-width: 0; }
+.cc-decision summary, .cc-mission { display: flex; align-items: center; gap: 12px; padding: 13px 0; color: var(--fg); text-decoration: none; min-height: 56px; }
+.cc-decision summary { cursor: pointer; list-style: none; }
+.cc-decision summary::-webkit-details-marker { display: none; }
+.cc-decision summary:hover, .cc-mission:hover { color: var(--cc-accent); text-decoration: none; }
+.cc-decision-text, .cc-mission-body { display: grid; gap: 4px; min-width: 0; flex: 1; }
+.cc-decision-text b, .cc-mission-body b { font-size: 13px; font-weight: 650; line-height: 1.45; }
+.cc-decision-text small, .cc-mission-body small { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.cc-decision-text small { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.cc-review { color: var(--accent); font-size: 11px; font-weight: 600; flex: none; }
+.cc-decision[open] .cc-review { color: var(--muted); }
+.cc-expanded { margin: 0 0 12px; }
+.cc-rank { display: grid; place-items: center; width: 33px; height: 33px; border-radius: 10px; background: var(--soft); color: var(--accent); font-size: 12px; flex: none; }
+.cc-result-links { display: flex; gap: 8px; flex-wrap: wrap; }
+.cc-fold > summary { display: flex; align-items: center; justify-content: space-between; min-height: 42px; cursor: pointer; font-size: 13px; font-weight: 650; list-style: none; }
+.cc-fold > summary::-webkit-details-marker { display: none; }
+.cc-fold-content { display: grid; gap: 12px; margin-top: 10px; }
+.cc-fold:not([open]) .cc-fold-content { display: none; }
+@media (max-width: 1150px) { .cc-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 850px) { .cc-columns { grid-template-columns: minmax(0, 1fr); } .cc-home { gap: 14px; } }
+@media (max-width: 480px) {
+  .cc-kpi { padding: 12px; gap: 5px; } .cc-metrics { gap: 8px; }
+  .cc-home .card { padding: 12px; } .cc-heading h1 { font-size: 26px; }
+  .cc-decision summary, .cc-mission { gap: 8px; }
+  .cc-review { font-size: 10px; } .cc-heading-actions { width: 100%; }
+  .cc-home .verdict-chips .btn { margin-left: 0; }
+}

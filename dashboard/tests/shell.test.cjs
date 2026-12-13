@@ -15,10 +15,13 @@ test("the phone tab bar has the five sections, with the Today and Actions badges
   const bar = html.match(/<nav class="tabbar" id="tabbar"[^>]*>([\s\S]*?)<\/nav>/);
   assert.ok(bar, "index.html has <nav id='tabbar'>");
   const tabs = [...bar[1].matchAll(/<a href="([^"]+)" data-tab="([a-z]+)">/g)].map((m) => [m[1], m[2]]);
-  assert.deepEqual(tabs, [["#/", "today"], ["#/actions", "actions"], ["#/sites", "sites"], ["#/activity", "activity"], ["#/settings", "settings"]]);
-  assert.match(bar[1], /data-tab="actions">[\s\S]*?<span>Actions<\/span><span class="badge soft" id="b-approvals">/, "the waiting count sits on Actions");
+  assert.deepEqual(tabs, [["#/", "today"], ["#/sites", "sites"], ["#/growth", "growth"], ["#/actions", "actions"], ["#/activity", "activity"]]);
+  assert.match(bar[1], /data-tab="actions">[\s\S]*?<span>Decisions<\/span><span class="badge soft" id="b-approvals">/, "the waiting count sits on Actions");
   assert.ok(bar[1].includes('id="b-today"') && bar[1].includes('id="b-approvals"'));
-  assert.deepEqual(tabs.map(([href]) => href), [M.GROUPS[0].hub, ...M.GROUPS.slice(1).map((g) => g.hub)]);
+  assert.deepEqual(tabs, M.WORKSPACES.map(g => [g.href, g.key]));
+  const desktop = html.match(/<nav class="cc-workspaces" id="primary-tabs"[^>]*>([\s\S]*?)<\/nav>/)[1];
+  assert.deepEqual([...desktop.matchAll(/<a href="([^"]+)" data-workspace="([a-z]+)">/g)].map(m => [m[1], m[2]]), tabs);
+  assert.match(html, /<details class="cc-tool-directory"><summary>All tools &amp; settings<\/summary>/);
 });
 
 test("the side menu has the same five groups, and links exactly the pages they list", () => {
@@ -49,9 +52,9 @@ test("every old route stays reachable from the menu, and the new ones are there"
 
 test("each route lights up its tab and its menu entry", () => {
   const cases = { "": "today", actions: "actions", prune: "actions", cleanups: "actions", links: "actions", requests: "actions", fixes: "actions", approvals: "actions",
-    sites: "sites", site: "sites", pages: "sites", growth: "sites", recovery: "sites", revival: "sites", crawl: "sites", plan: "sites",
+    sites: "sites", site: "sites", pages: "sites", growth: "growth", recovery: "growth", revival: "growth", crawl: "growth", plan: "growth",
     activity: "activity", runs: "activity", alerts: "activity", results: "activity", overview: "activity",
-    settings: "settings", connections: "settings", "no-such-page": "today" };
+    settings: "activity", connections: "activity", "no-such-page": "today" };
   for (const [route, tab] of Object.entries(cases)) assert.equal(M.tabFor(route), tab, route);
   const r = M.routeOf("#/prune?site=mysticaldigits.com");
   assert.deepEqual([r.route, r.params.get("site")], ["prune", "mysticaldigits.com"]);

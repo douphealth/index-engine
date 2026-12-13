@@ -35,6 +35,14 @@
       <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="m13.5 13.5 3.5 3.5"/></svg>
       <span>Search or jump to…</span><kbd>Ctrl K</kbd>
     </button>
+    <nav class="cc-workspaces" id="primary-tabs" aria-label="Primary workspaces">
+      <a href="#/" data-workspace="today"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 9.5 10 3l7 6.5V17h-4.5v-5h-5v5H3z"/></svg><span>Command center</span></a>
+      <a href="#/sites" data-workspace="sites"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 10a7 7 0 1 0 14 0 7 7 0 1 0-14 0M3 10h14M10 3c3 4 3 10 0 14M10 3c-3 4-3 10 0 14"/></svg><span>Websites</span></a>
+      <a href="#/growth" data-workspace="growth"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 15l4.5-5 3.5 3L17 5M12.5 5H17v4.5"/></svg><span>Growth engine</span></a>
+      <a href="#/actions" data-workspace="actions"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 11.5 5.5 4h9l2.5 7.5V16H3zM3 11.5h4l1 2h4l1-2h4"/></svg><span>Decisions</span><span class="badge soft" id="b-primary-decisions"></span></a>
+      <a href="#/activity" data-workspace="activity"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 10.5h3l2-5 4 9 2-4h3"/></svg><span>Autopilot &amp; results</span></a>
+    </nav>
+    <details class="cc-tool-directory"><summary>All tools &amp; settings</summary>
     <nav class="tabs" id="tabs">
       <section class="nav-group" data-g="today">
         <button class="nav-label" type="button" aria-expanded="true" aria-controls="ng-today"><span>Today</span><svg class="chev" viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg></button>
@@ -83,6 +91,7 @@
         </div>
       </section>
     </nav>
+    </details>
     <div class="side-status" id="side-status" aria-live="polite"></div>
     <div class="side-foot">
       <button class="btn ghost" id="theme-btn" type="button" title="Switch between light, dark and your system's setting">Theme: auto</button>
@@ -95,7 +104,7 @@
       <button class="btn icon" id="menu-btn" type="button" aria-label="Open navigation" aria-controls="side" aria-expanded="false">
         <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5.5h14M3 10h14M3 14.5h14"/></svg>
       </button>
-      <div class="page-title" id="page-title">Today</div>
+      <div class="page-title" id="page-title">Command center</div>
       <span class="spacer"></span>
       <button class="btn icon" id="jump-btn-top" type="button" aria-label="Search or jump to a page, a website or an action" title="Search or jump (Ctrl K)">
         <svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="m13.5 13.5 3.5 3.5"/></svg>
@@ -113,12 +122,12 @@
   </div>
 </div>
 
-<nav class="tabbar" id="tabbar" aria-label="Sections">
-  <a href="#/" data-tab="today"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 9.5 10 3l7 6.5V17h-4.5v-4.5h-5V17H3z"/></svg><span>Today</span><span class="badge" id="b-today"></span></a>
-  <a href="#/actions" data-tab="actions"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 11.5 5.5 4h9l2.5 7.5V16H3z"/><path d="M3 11.5h4l1 2h4l1-2h4"/></svg><span>Actions</span><span class="badge soft" id="b-approvals"></span></a>
-  <a href="#/sites" data-tab="sites"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M3 10h14M10 3c2 2.2 2.8 4.6 2.8 7S12 14.8 10 17c-2-2.2-2.8-4.6-2.8-7S8 5.2 10 3z"/></svg><span>Sites</span></a>
-  <a href="#/activity" data-tab="activity"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 10.5h3l2-5 4 9 2-4h3"/></svg><span>Activity</span></a>
-  <a href="#/settings" data-tab="settings"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6h7M15 6h1M4 14h1M9 14h7"/><circle cx="13" cy="6" r="2"/><circle cx="7" cy="14" r="2"/></svg><span>Settings</span></a>
+<nav class="tabbar" id="tabbar" aria-label="Primary workspaces">
+  <a href="#/" data-tab="today"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 9.5 10 3l7 6.5V17h-4.5v-5h-5v5H3z"/></svg><span>Home</span><span class="badge" id="b-today"></span></a>
+  <a href="#/sites" data-tab="sites"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 10a7 7 0 1 0 14 0 7 7 0 1 0-14 0M3 10h14M10 3c3 4 3 10 0 14M10 3c-3 4-3 10 0 14"/></svg><span>Sites</span></a>
+  <a href="#/growth" data-tab="growth"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 15l4.5-5 3.5 3L17 5M12.5 5H17v4.5"/></svg><span>Growth</span></a>
+  <a href="#/actions" data-tab="actions"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 11.5 5.5 4h9l2.5 7.5V16H3zM3 11.5h4l1 2h4l1-2h4"/></svg><span>Decisions</span><span class="badge soft" id="b-approvals"></span></a>
+  <a href="#/activity" data-tab="activity"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 10.5h3l2-5 4 9 2-4h3"/></svg><span>Results</span></a>
 </nav>
 
 <dialog id="run-dlg">

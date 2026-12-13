@@ -3,7 +3,9 @@
 // ShellModel is plain data and functions (tested in tests/shell.test.cjs); everything under it touches the page.
 
 const ShellModel = {
-  /* The five sections, the same on a phone (tab bar) and a desk (side menu): [label, href, data-r, search words]. */
+  // Primary workspaces are deliberately separate from the complete tool index and its old deep links.
+  WORKSPACES: [{"key":"today","href":"#/","label":"Command center","short":"Home"},{"key":"sites","href":"#/sites","label":"Websites","short":"Sites"},{"key":"growth","href":"#/growth","label":"Growth engine","short":"Growth"},{"key":"actions","href":"#/actions","label":"Decisions","short":"Decisions"},{"key":"activity","href":"#/activity","label":"Autopilot & results","short":"Results"}],
+  /* Complete tool directory (all old routes): [label, href, data-r, search words]. */
   GROUPS: [
     { key: "today", label: "Today", hub: "#/", items: [["Today", "#/", "", "home needs you status what the engine did overview"]] },
     { key: "actions", label: "Actions", hub: "#/actions", items: [
@@ -35,9 +37,9 @@ const ShellModel = {
   HUBS: [["Approvals", "#/approvals", "inbox waiting queues"], ["Activity", "#/activity", "what the engine did history"]],
   /* Which tab a route belongs to (anything the router does not know is Today). */
   TAB_OF: { "": "today", actions: "actions", approvals: "actions", prune: "actions", cleanups: "actions", links: "actions", requests: "actions", fixes: "actions",
-    sites: "sites", site: "sites", pages: "sites", growth: "sites", recovery: "sites", revival: "sites", crawl: "sites", plan: "sites",
+    sites: "sites", site: "sites", pages: "sites", growth: "growth", recovery: "growth", revival: "growth", crawl: "growth", plan: "growth",
     activity: "activity", runs: "activity", alerts: "activity", results: "activity", overview: "activity",
-    settings: "settings", connections: "settings", notifications: "settings" },
+    settings: "activity", connections: "activity", notifications: "activity" },
   SITE_PAGES: [["overview", "site"], ["growth", "growth"], ["links", "links"], ["cleanups", "cleanups"], ["recovery", "recovery"], ["revival", "revival"],
     ["plan", "plan"], ["pages", "pages"], ["requests", "requests"], ["prune queue", "prune"], ["crawlers", "crawl"]],
 
@@ -152,6 +154,7 @@ if (typeof document !== "undefined") (() => {
     const { route, params } = ShellModel.routeOf(location.hash);
     const tab = ShellModel.tabFor(route), entry = ShellModel.sideFor(route, params);
     mark(document.querySelectorAll("#tabbar a"), (a) => a.dataset.tab === tab);
+    mark(document.querySelectorAll("#primary-tabs a"), (a) => a.dataset.workspace === tab);
     mark(document.querySelectorAll("#tabs a"), (a) => a.dataset.r === entry);
     paintGroups();
   };
