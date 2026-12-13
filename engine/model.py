@@ -14,6 +14,7 @@ import hashlib
 import importlib.util
 import json
 import math
+import sqlite3
 from collections import defaultdict
 from urllib.parse import urlsplit
 
@@ -206,6 +207,60 @@ def frame(db, link_sources=None):
                     "title": r["title"] or "", "lastmod": r["lastmod"], "last_crawl": r["last_crawl"],
                     "ignored": "IGNORED" in flags, "raw": raw})
     return out
+
+
+# Point-in-time features (temporal-leakage repair, 2026-12-13). frame() reads every page's inputs as they are TODAY;
+# an out-of-time evaluation that fits and scores with them sees words, flags, sitemap membership, internal links,
+# graph position and Bing demand from after the cut (Bing impressions in particular accrue after a page is indexed).
+# snapshot_features() records these inputs whenever they change (one row per page per change, so the table stays
+# small inside the encrypted state snapshot), and features_asof() returns them as they were known before a day.
+# site_rate (rebuilt per split), inl_indexed (inl_indexed_as_of), the crawl signals (signals_asof), depth (the URL)
+# and age (deterministic from the publish date) are rebuilt as of the cut elsewhere and are not stored here.
+PIT_KEYS = ("words", "near_dup", "thin", "trust", "bing_impr", "bing_click", "in_sitemap", "is_post", "inl_all",
+            "inl_body", "pagerank", "click_depth")
+# A page with no snapshot before the cut: these inputs are mostly CAUSED by being indexed, so their present value is
+# never used for it; they read as "no evidence" (0). The others keep today's value (slow-moving, and flagged in the
+# evaluation's point-in-time coverage).
+PIT_NEUTRAL = {"bing_impr": 0, "bing_click": 0}
+_FEATURE_HIST = """CREATE TABLE IF NOT EXISTS feature_hist(url TEXT NOT NULL, day TEXT NOT NULL, data TEXT NOT NULL,
+                   PRIMARY KEY(url, day))"""
+
+
+def snapshot_features(db, recs, day=None):
+    """Record each scored page's point-in-time inputs when they differ from its last recorded ones. -> rows written."""
+    day = _day(day)
+    db.execute(_FEATURE_HIST)
+    last = {r[0]: r[1] for r in db.execute(
+        "SELECT f.url, f.data FROM feature_hist f JOIN (SELECT url, MAX(day) AS d FROM feature_hist GROUP BY url) m "
+        "ON m.url = f.url AND m.d = f.day")}
+    rows = []
+    for r in recs:
+        data = json.dumps({k: r["raw"].get(k) for k in PIT_KEYS}, sort_keys=True, separators=(",", ":"))
+        if last.get(r["url"]) != data:
+            rows.append((r["url"], day, data))
+    if rows:
+        db.executemany("INSERT OR REPLACE INTO feature_hist(url, day, data) VALUES(?,?,?)", rows)
+    return len(rows)
+
+
+def features_asof(db, cut):
+    """{url: {PIT_KEYS...}} as last recorded strictly before the day of `cut` (nothing on or after it is read)."""
+    day = _day(cut)
+    try:
+        cur = db.execute(
+            "SELECT f.url, f.data FROM feature_hist f JOIN (SELECT url, MAX(day) AS d FROM feature_hist WHERE day < ? "
+            "GROUP BY url) m ON m.url = f.url AND m.d = f.day", (day,))
+    except sqlite3.OperationalError:
+        return {}
+    return {u: json.loads(d) for u, d in cur}
+
+
+def pit_raw(raw, url, feats):
+    """A frame() raw dict with its time-varying inputs as of the cut (feats from features_asof)."""
+    got = feats.get(url)
+    if got is not None:
+        return dict(raw, **{k: v for k, v in got.items() if v is not None})
+    return dict(raw, **PIT_NEUTRAL)
 
 
 def _day(cut):
@@ -768,6 +823,10 @@ def score(db, request_rate=0.1, max_actions=80, per_site=12, skip_urls=(), no_re
     applied, search, found = _applied_targets(db), _last_search(db), _anchor_found(db)
     sources = {}
     recs = frame(db, link_sources=sources)
+    try:                                             # point-in-time inputs for future out-of-time evaluations
+        snapshot_features(db, recs, now)
+    except sqlite3.Error as e:
+        log(f"[model] feature snapshot not recorded ({type(e).__name__}); evaluations fall back to neutral inputs")
     live_name, live, cal = _live_model(db, recs, now, sources)
     del sources                                      # the link sets were only for the shadow test
     spec = spec_of(live_name)
