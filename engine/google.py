@@ -390,6 +390,7 @@ def inspect_due(db, client, props, max_per_site=None, include_taxonomy=False, on
         return {"at": now_iso(), "attempted": 0, "answered": 0, "transient_errors": 0, "retried_ok": 0, "left": 0}
     day = pacific_day()
     queues, budget = {}, {}
+    portfolio_coord.load_seen(db)                 # which siblings are expected to publish for which domains
     if only_urls is None:
         try:
             portfolio_coord.prefetch(props)       # every site's sibling claims in parallel, not 3 reads per site in turn

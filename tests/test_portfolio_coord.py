@@ -70,9 +70,11 @@ class Export(unittest.TestCase):
         self.assertEqual(json.loads(pc.dump(doc))["claims"], [])
 
 
-def sibling_file(domain, claims, usage=None, schema="portfolio-coord/1"):
-    return json.dumps({"schema": schema, "repo": "douphealth/aeo-optimization", "domain": domain,
-                       "covers": ["inspect"], "usage": usage or {}, "claims": claims})
+def sibling_file(domain, claims, usage=None, schema="portfolio-coord/1", updated=None, **kw):
+    d = {"schema": schema, "repo": "douphealth/aeo-optimization", "domain": domain, "updated": updated or NOW.date().isoformat(),
+         "covers": ["inspect"], "usage": usage or {}, "claims": claims}
+    d.update(kw)
+    return json.dumps({k: v for k, v in d.items() if v is not None})
 
 
 class Import(unittest.TestCase):
@@ -182,6 +184,59 @@ class Import(unittest.TestCase):
     def test_exact_key_matches_the_siblings(self):
         self.assertEqual(pc.exact_key("HTTPS://WWW.A.example/p/?x=1#f"), "https://www.a.example/p/?x=1")
         self.assertNotEqual(pc.exact_key("https://a.example/p"), pc.exact_key("https://a.example/p/"))
+
+
+
+
+class Hardening(unittest.TestCase):
+    """Missing, malformed or future timestamps, incomplete coverage and absent expected publishers make a sibling
+    unknown (its spend held back, nothing skipped for it) instead of silently "nothing spent"."""
+
+    def setUp(self):
+        pc.reset_cache()
+        self.addCleanup(pc.reset_cache)
+        p = mock.patch.object(pc, "log")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def parse(self, **kw):
+        return pc.parse(sibling_file(S, [{"kind": "inspect", "url": U("a"), "day": NOW.date().isoformat()}], **kw),
+                        "douphealth/aeo-optimization", S, now=NOW)
+
+    def test_timestamps(self):
+        self.assertIsNotNone(self.parse())
+        self.assertIsNone(self.parse(updated="garbage-date"))
+        self.assertIsNone(self.parse(updated="2099-01-01"))
+        self.assertIsNone(pc.parse(json.dumps({"schema": "portfolio-coord/1", "domain": S, "claims": []}),
+                                   "douphealth/aeo-optimization", S, now=NOW))          # no `updated` at all
+
+    def test_a_future_claim_is_ignored(self):
+        got = pc.parse(sibling_file(S, [{"kind": "inspect", "url": U("a"), "day": "2099-01-01"},
+                                        {"kind": "inspect", "url": U("b"), "day": "20xx-01-01"}]),
+                       "douphealth/aeo-optimization", S, now=NOW)
+        self.assertEqual(got["inspect"], {})
+
+    def test_incomplete_coverage_is_unknown(self):
+        self.assertIsNone(self.parse(acts=["inspect", "edit"], covers=["edit"]))
+        self.assertIsNotNone(self.parse(acts=["edit"], covers=["edit"]))     # it does not inspect: nothing missing
+
+    def test_an_expected_publisher_whose_file_disappears_is_unknown(self):
+        db = new_db()
+        ok = sibling_file(S, [], usage={"inspect": {NOW.date().isoformat(): 5}})
+        files = {"douphealth/aeo-optimization": ok}
+
+        def fetch(url):
+            for repo, text in files.items():
+                if f"/{repo}/" in url:
+                    return 200, text
+            return 404, ""
+        self.assertEqual(pc.filter_inspections(db, S, [U("a")], fetch=fetch, now=NOW)[1], 5)
+        pc.reset_cache()                                    # a new process: the memory comes from the database
+        files.clear()
+        self.assertEqual(pc.filter_inspections(db, S, [U("a")], fetch=fetch, now=NOW)[1], pc.UNKNOWN_HOLDBACK)
+        pc.reset_cache()
+        new = new_db()                                      # never seen publishing: a 404 is "nothing to coordinate"
+        self.assertEqual(pc.filter_inspections(new, S, [U("a")], fetch=fetch, now=NOW)[1], 0)
 
 
 if __name__ == "__main__":
