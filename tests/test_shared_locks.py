@@ -152,14 +152,14 @@ class Update(Base):
     def client(self):
         c = wp.WPClient.__new__(wp.WPClient)
         c.raw = mock.Mock(return_value=("old", "2026-12-11T00:00:00"))
-        c._call = mock.Mock(return_value={"id": 5})
+        c._call = mock.Mock(side_effect=lambda method, path, **kw: {"id": 5, "content": {"raw": kw["json"]["content"]}})
         c.helper_features = mock.Mock(return_value=frozenset())
         return c
 
     def test_update_saves_under_the_lock_and_refuses_in_enforce_when_held(self):
         self.env("enforce")
         c = self.client()
-        self.assertEqual(c.update(5, "posts", "new", expect="old", url=URL), {"id": 5})
+        self.assertEqual(c.update(5, "posts", "new", expect="old", url=URL), {"id": 5, "content": {"raw": "new"}})
         self.ace_holds()
         with self.assertRaises(wp.WriteConflict) as cm:          # callers already skip and retry a WriteConflict
             c.update(5, "posts", "newer", expect="old", url=URL)

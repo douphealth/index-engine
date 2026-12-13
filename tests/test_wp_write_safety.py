@@ -40,7 +40,7 @@ def client(helper=None):
     c.site, c.base, c.ok = S, f"https://{S}", True
     c.s = MagicMock()
     c.s.get.return_value = Resp(200, {"version": 4, "features": helper}) if helper is not None else Resp(404)
-    c.s.request.return_value = Resp(200, {"id": 7})
+    c.s.request.side_effect = lambda method, url, **kw: Resp(200, {"id": 7, "content": {"raw": kw["json"]["content"]}})
     return c
 
 
