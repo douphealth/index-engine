@@ -99,7 +99,7 @@ test("index.html loads panels.js just before guide.js; the area modules are lazy
 });
 
 test("app.js asks each slot once, always behind the IEPanels guard", () => {
-  const src = pub("app.js");
+  const src = pub("app.js") + pub("routes.js");          // the views moved to routes.js keep their slots
   for (const slot of SLOTS) {
     assert.equal(src.split(`globalThis.IEPanels ? IEPanels.render("${slot}", `).length - 1, 1, slot);
   }
