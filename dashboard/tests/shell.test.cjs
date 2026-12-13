@@ -84,7 +84,7 @@ test("the page keeps to the content security policy and loads its scripts in ord
     assert.equal(/\sstyle=/.test(page), false, "style attribute");
     assert.equal(/\son[a-z]+=/.test(page), false, "inline event handler");
   }
-  const at = (f) => html.indexOf(`src="/${f}"`);
+  const at = (f) => { const re = new RegExp(`src="/${f.replaceAll(".", "\\.")}(?:\\?[^"]*)?"`); const m = re.exec(html); assert.ok(m, `Missing script: ${f}`); return m.index; };
   assert.ok(at("theme.js") < at("app.js"), "the theme is applied before the app draws");
   assert.ok(at("guide.js") < at("app.js") && at("ops.js") < at("app.js"));
   assert.ok(at("app.js") < at("today.js") && at("today.js") < at("notify.js") && at("notify.js") < at("shell.js"), "today.js and notify.js load after app.js");
