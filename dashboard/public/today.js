@@ -7,7 +7,8 @@ const TodayModel = {
   /** Owner-facing snapshot. Never turn missing analytics into zero or add different reporting windows. */
   commandCenter(summary, state, cards, priorities, now) {
     const all = Array.isArray(summary && summary.sites) ? summary.sites.filter(s => s && s.site) : [];
-    const disabled = new Set((state && state.settings && state.settings.sites_disabled || {}).value || []);
+    const disabledNow = (state && state.settings && state.settings.sites_disabled || {}).value;
+    const disabled = new Set(Array.isArray(disabledNow) ? disabledNow : all.filter(s => s.disabled === true).map(s => s.site));
     const sites = all.filter(s => !disabled.has(s.site));
     const valid = n => typeof n === "number" && Number.isFinite(n) && n >= 0;
     const freshness = IndexGuide.dataFreshness(summary, now);
@@ -415,12 +416,12 @@ const TodayUI = (() => {
     const shown = need.slice(0, 3);
     return h("section", { class: "card cc-decisions", "aria-labelledby": "needs-h" },
       h("div", { class: "cc-section-head" }, h("div", {}, h("span", { class: "cc-eyebrow", text: "Owner inbox" }),
-        h("h2", { id: "needs-h", text: need.length ? `${need.length} decisions need you` : "Nothing needs you" })),
-        h("a", { class: "btn small", href: "#/actions" }, "All decisions")),
+        h("h2", { id: "needs-h", "data-count": String(need.length), text: need.length ? `${need.length} decisions need you` : "Nothing needs you" })),
+        h("a", { class: "btn small", href: "#/actions?status=proposed&kind=&site=&sort=priority" }, "All decisions")),
       need.length ? h("p", { class: "muted small cc-copy", text: "Review only the highest-priority items. Existing approvals and safety rules remain in force." }) :
         h("p", { class: "muted small cc-copy", text: "No required decisions in the latest report. Check engine status above." }),
       ...shown.map(c => {
-        const d = h("details", { class: "cc-decision", open: v.decisionOpen && v.decisionOpen[c.key] || null });
+        const d = h("details", { class: "cc-decision", "data-key": c.key, open: v.decisionOpen && v.decisionOpen[c.key] || null });
         const content = h("div", { class: "cc-expanded" });
         const fill = () => {
           v.decisionOpen ||= {};
@@ -436,13 +437,13 @@ const TodayUI = (() => {
         return d;
       }),
       need.length > shown.length ? h("p", { class: "small muted cc-copy" }, `${need.length - shown.length} more in `,
-        h("a", { href: "#/actions" }, "Decisions")) : null);
+        h("a", { href: "#/actions?status=proposed&kind=&site=&sort=priority" }, "Decisions")) : null);
   }
 
   function ccFold(title, key, build) {
     const v = S.view.__today;
     v.folds ||= {};
-    const d = h("details", { class: "card cc-fold", open: v.folds[key] || null });
+    const d = h("details", { class: "card cc-fold", "data-fold": key, open: v.folds[key] || null });
     const content = h("div", { class: "cc-fold-content" });
     d.append(h("summary", {}, h("span", { text: title }), h("span", { class: "cc-review", text: "Details" })), content);
     const fill = () => {
@@ -626,7 +627,14 @@ const TodayUI = (() => {
     // What the owner dismissed or snoozed in Actions (or from a card's Evidence here) leaves Today and its counts too.
     const cards = v.model ? ActionModel.visibleNeeds(v.model, all) : all;
     const vd = IndexGuide.verdict(S.summary, S.st, now, cards);
-    const priorities = IndexGuide.priorities(S.summary, S.st, now);
+    // Do not surface dismissed/snoozed recommendations again in the growth panel.
+    // Exclude the whole owner inbox, including priorities that were grouped under one decision.
+    const inboxKeys = new Set(all.map(c => c.key));
+    const priorities = IndexGuide.priorities(S.summary, S.st, now).filter(p => {
+      if (inboxKeys.has(p.key)) return false;
+      const decision = v.model && ActionModel.cardFor(v.model, p);
+      return !decision || !decision.hidden;
+    });
     const m = TodayModel.commandCenter(S.summary, S.st, cards, priorities, now);
     const header = h("div", { class: "cc-heading" }, h("div", {}, h("span", { class: "cc-eyebrow", text: "Index Engine / Growth OS" }),
       h("h1", { text: "Command center" }), h("p", { text: "Your portfolio at a glance. Act only where needed." })),

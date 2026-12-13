@@ -166,7 +166,49 @@ class Import(unittest.TestCase):
         with mock.patch.object(pc, "_http_get", side_effect=AssertionError("served from the cache")), \
                 mock.patch.dict("os.environ", {"INDEX_ENGINE_COORDINATION": "enforce"}):
             self.assertEqual(pc.filter_inspections(new_db(), S, [U("a")], now=NOW), ([U("a")], 0))
-            self.assertEqual(pc.prefetch(sites), 0)                 # all cached: nothing read again
+            self.assertEqual(pc.prefetch(sites, now=NOW), 0)        # all cached: nothing read again
+
+    def test_prefetch_with_a_real_publisher_does_not_deadlock(self):
+        fetch = self.fetcher({"douphealth/aeo-optimization": sibling_file(S, [], usage={
+            "inspect": {NOW.date().isoformat(): 57}})})
+        original = pc._view
+
+        def check_lock(dom, got, today):
+            self.assertFalse(pc._lock.locked(), "_view re-enters the cache lock")
+            return original(dom, got, today)
+
+        with mock.patch.object(pc, "_view", side_effect=check_lock):
+            self.assertEqual(pc.prefetch([S], fetch=fetch, now=NOW), 1)
+        with mock.patch.object(pc, "_http_get", side_effect=AssertionError("use cache")), \
+                mock.patch.dict("os.environ", {"INDEX_ENGINE_COORDINATION": "enforce"}):
+            self.assertEqual(pc.sibling_spend(S, now=NOW), 57)
+
+    def test_yesterdays_claims_reserve_todays_unknown_spend(self):
+        fetch = self.fetcher({"douphealth/aeo-optimization": sibling_file(S, [
+            {"kind": "inspect", "url": U("a"), "day": at(1)[:10]}], updated=at(1)[:10],
+            usage={"inspect": {at(1)[:10]: 200}})})
+        view = pc.sibling_view(S, fetch=fetch, now=NOW)
+        self.assertEqual(view["inspected"], {U("a"): at(1)[:10]})
+        self.assertEqual(pc._spend(view), pc.UNKNOWN_HOLDBACK)
+
+    def test_bad_usage_shape_is_unknown_and_does_not_crash_prefetch(self):
+        for usage in ({"inspect": 1}, {"inspect": {NOW.date().isoformat(): True}},
+                      {"inspect": {NOW.date().isoformat(): -1}},
+                      {"inspect": {"invalid": 5}}):
+            raw = sibling_file(S, [], usage=usage)
+            self.assertIsNone(pc.parse(raw, "douphealth/aeo-optimization", S, now=NOW))
+            fetch = self.fetcher({"douphealth/aeo-optimization": raw})
+            self.assertEqual(pc.sibling_spend(S, fetch=fetch, now=NOW), pc.UNKNOWN_HOLDBACK)
+
+    def test_cache_never_carries_quota_across_utc_midnight(self):
+        doc = sibling_file(S, [], usage={"inspect": {NOW.date().isoformat(): 57}})
+        fetch = self.fetcher({"douphealth/aeo-optimization": doc})
+        pc.prefetch([S], fetch=fetch, now=NOW)
+        with mock.patch.object(pc, "_http_get", side_effect=fetch) as get, \
+                mock.patch.dict("os.environ", {"INDEX_ENGINE_COORDINATION": "enforce"}):
+            self.assertEqual(pc.sibling_spend(S, now=NOW), 57)
+            self.assertEqual(pc.sibling_spend(S, now=NOW + dt.timedelta(days=1)), pc.UNKNOWN_HOLDBACK)
+            self.assertEqual(get.call_count, len(pc.SIBLINGS))
 
     def test_spent_budget_leaves_siblings_unknown_and_skips_nothing(self):
         claim = [{"kind": "inspect", "url": U("a"), "day": at(1)[:10]}]

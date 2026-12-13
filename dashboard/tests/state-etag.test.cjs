@@ -177,19 +177,19 @@ test("good news older than 7 days comes back acknowledged; urgent alerts never a
 
 test("the engine closes alerts that cleared; they leave the open list and the counts", async () => {
   const db = database(); try {
-    const at = "2026-11-26T12:57:00+00:00";
+    const at = iso(4 * DAY), resolvedAt = iso(DAY);
     await postTo(db, "engine/alerts", { alerts: [
       { engine_id: 279, at, site: "tenderatlas.shop", kind: "site_unavailable", severity: "high", message: "down" },
       { engine_id: 280, at, site: "tenderatlas.shop", kind: "fetch_errors", severity: "warn", message: "errors" },
     ] });
     assert.equal((await status(db)).body.counts.alerts_high, 1);
     const r = await postTo(db, "engine/alerts", { alerts: [], resolved: [
-      { engine_id: 279, at, resolved_at: "2026-11-29T10:00:00+00:00", reason: "2,500 fetches answered 200 since" },
-      { engine_id: 999, at, resolved_at: "2026-11-29T10:00:00+00:00", reason: "unknown alert" },
+      { engine_id: 279, at, resolved_at: resolvedAt, reason: "2,500 fetches answered 200 since" },
+      { engine_id: 999, at, resolved_at: resolvedAt, reason: "unknown alert" },
     ] });
     assert.equal(r.body.resolved, 1);
     const row = db.sql.prepare("SELECT resolved_at, resolved_reason, acked FROM alerts WHERE engine_key = ?").get(`279@${at}`);
-    assert.equal(row.resolved_at, "2026-11-29T10:00:00+00:00");
+    assert.equal(row.resolved_at, resolvedAt);
     assert.equal(row.resolved_reason, "2,500 fetches answered 200 since");
     assert.equal(row.acked, 0);
     assert.equal((await status(db)).body.counts.alerts_high, 0);

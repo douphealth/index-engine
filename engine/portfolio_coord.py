@@ -51,7 +51,7 @@ _SEEN_KEY = "__coord_seen__"
 UTC = dt.timezone.utc
 
 _lock = threading.Lock()
-_cache = {}                     # domain -> (monotonic time, view)
+_cache = {}                     # domain -> (monotonic time, UTC day, view)
 _spent = {"t0": None}                # start of this process's window of sibling reads
 _seen = {}                      # "repo|domain" -> last day a trusted file was read (persisted by save_seen)
 
@@ -197,7 +197,7 @@ def parse(text, repo, domain, now=None):
     dom = _dom(domain)
     if not isinstance(doc, dict) or doc.get("schema") != SCHEMA or _dom(str(doc.get("domain") or "")) != dom:
         return None
-    if doc.get("repo") not in (None, repo):            # a file that names another engine is not this sibling's word
+    if doc.get("repo") != repo:                        # require an identified publisher
         return None
     t = now or dt.datetime.now(UTC)
     oldest = (t - dt.timedelta(days=MAX_FILE_AGE_DAYS)).date().isoformat()
@@ -206,18 +206,37 @@ def parse(text, repo, domain, now=None):
     if not _is_day(upd) or upd[:10] < oldest or upd[:10] > latest:
         return None                                     # missing, stale or future: says nothing about today
     acts, covers = doc.get("acts"), doc.get("covers")
-    if isinstance(acts, list) and "inspect" in acts and isinstance(covers, list) and "inspect" not in covers:
-        return None                                     # it inspects but does not claim all of it: incomplete
+    if acts is not None and (not isinstance(acts, list) or not all(isinstance(a, str) for a in acts)):
+        return None
+    if not isinstance(covers, list) or not all(isinstance(a, str) for a in covers):
+        return None
+    if (acts is None or "inspect" in acts) and "inspect" not in covers:
+        return None
+    claims = doc.get("claims")
+    if not isinstance(claims, list):
+        return None
+    usage = doc.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    for kind, days in usage.items():
+        if not isinstance(kind, str) or not isinstance(days, dict):
+            return None
+        if any(not isinstance(day, str) or len(day) != 10 or not _is_day(day) or day > latest
+               or type(n) is not int or n < 0 for day, n in days.items()):
+            return None
     seen = {}
-    for c in doc.get("claims") or []:
+    for c in claims:
         if not isinstance(c, dict) or c.get("kind") != "inspect" or c.get("exact") is False:
             continue
         url, day = str(c.get("url") or ""), str(c.get("day") or "")[:10]
-        if url and _is_day(day) and day <= latest and _owns(dom, url):
-            k = exact_key(url)
-            seen[k] = max(seen.get(k, ""), day)
-    usage = doc.get("usage") if isinstance(doc.get("usage"), dict) else {}
-    return {"inspect": seen, "usage": usage}
+        try:
+            if url and _is_day(day) and day <= latest and urlsplit(url).scheme.lower() in ("http", "https") and _owns(dom, url):
+                k = exact_key(url)
+                seen[k] = max(seen.get(k, ""), day)
+        except ValueError:
+            continue
+    return {"inspect": seen, "usage": usage, "updated": upd[:10],
+            "inspector": acts is None or "inspect" in acts or "inspect" in covers}
 
 
 def _is_day(s):
@@ -272,7 +291,8 @@ def _fetch_all(pairs, fetch):
 def _expected(repo, dom, today):
     """True when this sibling published a trusted file for the domain within EXPECT_DAYS (this process's memory,
     loaded from and saved to the database by load_seen/save_seen)."""
-    last = _seen.get(f"{repo}|{dom}")
+    with _lock:
+        last = _seen.get(f"{repo}|{dom}")
     if not last:
         return False
     try:
@@ -302,6 +322,9 @@ def _view(dom, got, today):
         n = (parsed["usage"].get("inspect") or {}).get(today)
         if isinstance(n, int) and n > 0:
             view["used_today"][repo] = n
+        if parsed["inspector"] and parsed["updated"] != today:
+            # Yesterday's claims are useful, but they do not prove today's spend.
+            view["unknown"].append(repo)
     return view
 
 
@@ -311,20 +334,22 @@ def prefetch(domains, fetch=None, now=None):
     from . import coordination
     if fetch is None and coordination.mode() == "off":
         return 0
+    today = (now or dt.datetime.now(UTC)).date().isoformat()
     doms = []
     with _lock:
         for d in domains:
             dom = _dom(d)
             hit = _cache.get(dom)
-            if dom not in doms and not (hit and time.monotonic() - hit[0] < CACHE_S and fetch is None):
+            if dom not in doms and not (hit and hit[1] == today and time.monotonic() - hit[0] < CACHE_S and fetch is None):
                 doms.append(dom)
     if not doms:
         return 0
-    today = (now or dt.datetime.now(UTC)).date().isoformat()
     got = _fetch_all([(r, d) for d in doms for r in SIBLINGS], fetch or _http_get)
+    # _view records trusted publishers under _lock; never call it while holding that non-reentrant lock.
+    views = {dom: _view(dom, got, today) for dom in doms}
     with _lock:
-        for dom in doms:
-            _cache[dom] = (time.monotonic(), _view(dom, got, today))
+        for dom, view in views.items():
+            _cache[dom] = (time.monotonic(), today, view)
     return len(doms)
 
 
@@ -334,14 +359,14 @@ def sibling_view(domain, fetch=None, now=None):
     dom = _dom(domain)
     if fetch is None and coordination.mode() == "off":
         return {"inspected": {}, "used_today": {}, "unknown": list(SIBLINGS), "off": True}
+    today = (now or dt.datetime.now(UTC)).date().isoformat()
     with _lock:
         hit = _cache.get(dom)
-        if hit and time.monotonic() - hit[0] < CACHE_S and fetch is None:
-            return hit[1]
-    today = (now or dt.datetime.now(UTC)).date().isoformat()
+        if hit and hit[1] == today and time.monotonic() - hit[0] < CACHE_S and fetch is None:
+            return hit[2]
     view = _view(dom, _fetch_all([(r, dom) for r in SIBLINGS], fetch or _http_get), today)
     with _lock:
-        _cache[dom] = (time.monotonic(), view)
+        _cache[dom] = (time.monotonic(), today, view)
     return view
 
 

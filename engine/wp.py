@@ -138,8 +138,9 @@ class WriteUnverified(RuntimeError):
 
 
 def _same(a, b):
-    """Stored content equal to what was sent, ignoring whitespace and line-ending normalisation WordPress may apply."""
-    return "".join(str(a or "").split()) == "".join(str(b or "").split())
+    """Compare content without erasing significant internal whitespace (words, pre, code, shortcodes)."""
+    return (str(a or "").replace("\r\n", "\n").replace("\r", "\n").strip() ==
+            str(b or "").replace("\r\n", "\n").replace("\r", "\n").strip())
 
 
 class WPClient:
@@ -340,31 +341,61 @@ class WPClient:
                 if blocked:
                     raise sharedlocks.Refused(f"{blocked}; nothing was saved")
                 out = self._call("POST", f"{typ}/{pid}", json=body)
-                self._verify(pid, typ, raw, expect, out, keep_modified)
+                self._verify(pid, typ, raw, expect, out, keep_modified, guard=g)
                 return out
         except sharedlocks.Refused as e:
             raise LockRefused(str(e)) from None
 
-    def _verify(self, pid, typ, sent, before, out, keep_modified):
-        """Post-write verification. WordPress answers an update with the stored post (context=edit); when the stored
-        content is not what was sent, the save is taken back to `before`, but only while the post still holds exactly
-        what this save stored (compare-and-swap on content): a change someone made after it is never overwritten.
-        An answer without content.raw (an older WordPress, a proxy) is not verified here; the callers re-read."""
-        stored = ((out or {}).get("content") or {}).get("raw") if isinstance(out, dict) else None
-        if stored is None or _same(stored, sent):
+    def _verify(self, pid, typ, sent, before, out, keep_modified, guard=None):
+        """Verify the stored content. A missing edit-context response requires a read, not a success assumption.
+        A known filtered save can be restored only while the same content and write authority still hold.
+        This is a client-side check; it does not replace a server-side atomic compare-and-swap.
+        """
+        from . import runner
+        content = out.get("content") if isinstance(out, dict) else None
+        stored = content.get("raw") if isinstance(content, dict) else None
+        if not isinstance(stored, str):
+            # Without a receipt a divergent read-back cannot be attributed to our write.
+            try:
+                now, _ = self.raw(pid, typ)
+            except Exception as e:
+                raise WriteUnverified(f"{typ}/{pid}: save response omitted raw content and read-back failed "
+                                      f"({type(e).__name__}); reconcile before retrying", rolled_back=False) from e
+            if isinstance(now, str) and _same(now, sent):
+                return
+            raise WriteUnverified(f"{typ}/{pid}: save response omitted raw content and read-back differs; "
+                                  "left untouched pending reconciliation", rolled_back=False)
+        if _same(stored, sent):
             return
         if before is None:
-            raise WriteUnverified(f"{typ}/{pid}: WordPress stored different content than was sent; nothing to restore "
-                                  "it from", rolled_back=False)
-        now, _ = self.raw(pid, typ)
-        if now != stored:
-            raise WriteUnverified(f"{typ}/{pid}: WordPress stored different content than was sent and the post changed "
-                                  "again since; left as it is", rolled_back=False)
-        body = {"content": before}
-        if keep_modified and "keep_modified" in self.helper_features():
-            body["aeo_keep_modified"] = True
-        back = self._call("POST", f"{typ}/{pid}", json=body)
-        ok = _same(((back or {}).get("content") or {}).get("raw", before), before)
-        log(f"[wp] {typ}/{pid}: stored content differed from what was sent; rolled back ({'verified' if ok else 'UNVERIFIED'})")
-        raise WriteUnverified(f"{typ}/{pid}: WordPress stored different content than was sent; the save was rolled back",
-                              rolled_back=ok)
+            raise WriteUnverified(f"{typ}/{pid}: WordPress stored different content; no base to restore",
+                                  rolled_back=False)
+        try:
+            now, _ = self.raw(pid, typ)
+            if now != stored:
+                raise WriteUnverified(f"{typ}/{pid}: WordPress stored different content and changed again; "
+                                      "left untouched", rolled_back=False)
+            if guard is not None:
+                guard.check()
+            blocked = runner.writes_blocked()
+            if blocked:
+                raise WriteUnverified(f"{typ}/{pid}: cannot roll back after loss of write authority: {blocked}",
+                                      rolled_back=False)
+            body = {"content": before}
+            if keep_modified and "keep_modified" in self.helper_features():
+                body["aeo_keep_modified"] = True
+            back = self._call("POST", f"{typ}/{pid}", json=body)
+            back_content = back.get("content") if isinstance(back, dict) else None
+            restored = back_content.get("raw") if isinstance(back_content, dict) else None
+            if not isinstance(restored, str):
+                restored, _ = self.raw(pid, typ)
+            ok = isinstance(restored, str) and _same(restored, before)
+        except WriteUnverified:
+            raise
+        except Exception as e:
+            raise WriteUnverified(f"{typ}/{pid}: rollback could not be verified ({type(e).__name__}); "
+                                  "reconcile before retrying", rolled_back=False) from e
+        log(f"[wp] {typ}/{pid}: stored content differed from what was sent; rolled back "
+            f"({'verified' if ok else 'UNVERIFIED'})")
+        raise WriteUnverified(f"{typ}/{pid}: WordPress stored different content; "
+                              f"rollback {'verified' if ok else 'unverified'}", rolled_back=ok)

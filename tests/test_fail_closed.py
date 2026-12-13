@@ -162,6 +162,55 @@ class WordPressWrites(unittest.TestCase):
         self.assertEqual(f.body, "<p>their edit</p>")
         self.assertEqual(len(f.posts), 1)
 
+    def test_missing_receipt_is_read_back_and_not_assumed_successful(self):
+        f = FakeWP("<p>old</p>")
+        c = f.client()
+        call = c._call
+
+        def proxy(method, path, params=None, json=None):
+            out = call(method, path, params=params, json=json)
+            return {"id": 1} if method == "POST" else out
+
+        c._call = proxy
+        with runner.local_context("t"):
+            c.update(1, "posts", "<p>new</p>", expect="<p>old</p>", url=self.URL)
+        self.assertEqual(f.body, "<p>new</p>")
+        self.assertEqual(len(f.posts), 1)
+
+    def test_missing_receipt_with_different_content_is_not_rolled_back_blindly(self):
+        f = FakeWP("<p>old</p>", filt=lambda c: "<p>another edit</p>")
+        c = f.client()
+        call = c._call
+
+        def proxy(method, path, params=None, json=None):
+            out = call(method, path, params=params, json=json)
+            return {"id": 1} if method == "POST" else out
+
+        c._call = proxy
+        with runner.local_context("t"), self.assertRaises(wp.WriteUnverified) as e:
+            c.update(1, "posts", "<p>new</p>", expect="<p>old</p>", url=self.URL)
+        self.assertFalse(e.exception.rolled_back)
+        self.assertEqual(f.body, "<p>another edit</p>")
+        self.assertEqual(len(f.posts), 1)
+
+    def test_rollback_stops_if_runner_loses_lease(self):
+        f = FakeWP("<p>old</p>", filt=lambda c: c.replace("do not", "donot"))
+        c = f.client()
+        call = c._call
+
+        def lose_after_save(method, path, params=None, json=None):
+            out = call(method, path, params=params, json=json)
+            if method == "POST":
+                runner.CURRENT = runner.Lease(False, why="lease lost")
+            return out
+
+        c._call = lose_after_save
+        with runner.local_context("t"), self.assertRaises(wp.WriteUnverified) as e:
+            c.update(1, "posts", "<p>do not</p>", expect="<p>old</p>", url=self.URL)
+        self.assertFalse(e.exception.rolled_back)
+        self.assertEqual(len(f.posts), 1)
+        self.assertFalse(wp._same("<p>do not</p>", "<p>donot</p>"))
+
     def test_whitespace_normalisation_is_not_a_mismatch(self):
         f = FakeWP("<p>old</p>", filt=lambda c: c.replace("\r\n", "\n").strip())
         with runner.local_context("t"):

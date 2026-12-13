@@ -1,7 +1,10 @@
 "use strict";
 const test = require("node:test"), assert = require("node:assert/strict");
 require("../public/guide.js");
-const M = require("../public/today.js");
+// Evaluate the browser script in an isolated VM, like the app-view suite. No module loader
+// or other test's globals can change which model the test is exercising.
+const fs = require("node:fs"), vm = require("node:vm"), path = require("node:path");
+const M = vm.runInThisContext(fs.readFileSync(path.join(__dirname, "../public/today.js"), "utf8") + "\n;TodayModel;", {filename:"today.js"});
 const now = Date.parse("2026-12-13T10:00:00Z");
 const traffic = (end, clicks, previous, days = 28) => ({google: {
   end, clicks_now: clicks, clicks_prev: previous, days_reported_now: days, days_reported_prev: 28

@@ -742,6 +742,40 @@ def forecast_quality(skill):
     return f"about the same as {FLAT}"
 
 
+DRIFT_RECENT, DRIFT_REF = 7, 21          # evaluations: the last week against the three weeks before it
+DRIFT_DROP = 0.05                         # skill points the recent median may fall below the reference median
+
+
+def drift(db, live_name):
+    """Has the live model's out-of-time forecast skill (1 - Brier / flat-guess Brier, one value per daily evaluation)
+    fallen? -> {"state": "ok" | "drift" | "insufficient", "recent", "reference", "n_recent", "n_reference", "why"}.
+    drift: the median of the last DRIFT_RECENT evaluations is DRIFT_DROP below the median of the DRIFT_REF before them,
+    or it no longer beats the flat guess while it did before. Medians, so one odd day does not trip it. A drift never
+    changes the model by itself: the shadow test's promotion rule stays the only way a spec changes."""
+    try:
+        rows = db.execute(
+            "SELECT l.evaluated_at, l.brier AS b, base.brier AS bb FROM model_eval l JOIN model_eval base "
+            "ON base.evaluated_at = l.evaluated_at AND base.role = 'baseline' AND base.cut = l.cut "
+            "WHERE l.role = 'live' AND l.spec = ? AND l.brier IS NOT NULL AND base.brier > 0 "
+            "ORDER BY l.evaluated_at DESC LIMIT ?", (live_name, DRIFT_RECENT + DRIFT_REF)).fetchall()
+    except Exception:
+        rows = []
+    skills = [1 - r[1] / r[2] for r in rows]
+    recent, ref = skills[:DRIFT_RECENT], skills[DRIFT_RECENT:]
+    out = {"state": "insufficient", "recent": None, "reference": None, "n_recent": len(recent), "n_reference": len(ref),
+           "why": None}
+    if len(recent) < DRIFT_RECENT or len(ref) < DRIFT_RECENT:
+        out["why"] = f"needs {DRIFT_RECENT} recent and {DRIFT_RECENT}+ earlier daily evaluations"
+        return out
+    r, f = float(np.median(recent)), float(np.median(ref))
+    out.update(recent=round(r, 4), reference=round(f, 4), state="ok")
+    if r < f - DRIFT_DROP:
+        out.update(state="drift", why=f"forecast skill fell from {f:+.3f} to {r:+.3f} (median of daily evaluations)")
+    elif r <= 0 < f - 0.02:
+        out.update(state="drift", why=f"no longer beats {FLAT} (skill {r:+.3f}, was {f:+.3f})")
+    return out
+
+
 def _eval_rows(db, live_name):
     """(forecast, shadow) for meta from the stored daily evaluations, so both stay visible on days without one."""
     from .modeleval import ONE_SITE, _r
@@ -761,7 +795,7 @@ def _eval_rows(db, live_name):
         forecast = {"evaluated_at": row["evaluated_at"], "cut": row["cut"], "n": row["n_test"], "indexed": row["test_indexed"],
                     "brier": row["brier"], "ece": row["ece"], "auc": row["auc"], "auc_within_site": row["auc_within"],
                     "transition_auc": row["transition_auc"], "base_rate_brier": b,
-                    "skill": _r(1 - row["brier"] / b) if b else None}
+                    "skill": _r(1 - row["brier"] / b) if b else None, "drift": drift(db, live_name)}
     shadow = [{"name": c["spec"], "registered_at": c["registered_at"], "cut": c["cut"], "decision": c["decision"],
                "reason": c["reason"], "brier": c["brier"], "ece": c["ece"], "auc": c["auc"], "auc_within_site": c["auc_within"],
                "diff": c["diff"], "lo": c["diff_lo"], "hi": c["diff_hi"], "n": c["n_test"], "indexed": c["test_indexed"],
