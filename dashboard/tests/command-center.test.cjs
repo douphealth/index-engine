@@ -60,3 +60,13 @@ test("decision inbox and missions are distinct, bounded and based on real intern
   assert.deepEqual(m.routine.map(c=>c.key),["optional"]);
   assert.deepEqual(m.missions.map(p=>p.key),["1","2","3"]);
 });
+
+
+test("analytics charts preserve missing data, zero clicks and honest index coverage", () => {
+  assert.deepEqual(M.visualMetrics({clicks:null,previousClicks:10,indexed:null,known:null}),
+    {clicks:null,previous:null,currentWidth:null,previousWidth:null,delta:null,indexed:null});
+  const v=M.visualMetrics({clicks:0,previousClicks:20,indexed:30,known:60});
+  assert.equal(v.currentWidth,0); assert.equal(v.previousWidth,100); assert.equal(v.delta,-20); assert.equal(v.indexed.share,.5);
+  assert.equal(M.visualMetrics({clicks:4,previousClicks:null,indexed:12,known:10}).indexed,null);
+  assert.equal(M.visualMetrics({clicks:4,previousClicks:null}).previousWidth,null);
+});

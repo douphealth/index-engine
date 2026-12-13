@@ -136,6 +136,13 @@ def main():
         page.goto(ORIGIN + '/#/')
         expect(page.locator('#app .cc-heading h1')).to_have_text('Command center')
         expect(page.locator('#app .cc-kpi')).to_have_count(4)
+        expect(page.locator('#app .os-analytics')).to_be_visible()
+        expect(page.locator('#app .os-ring')).to_be_visible()
+        assert page.locator('html').get_attribute('data-theme') == 'dark'
+        page.screenshot(path=str(OUTPUT / 'growth-os-command-center-desktop.png'), full_page=True)
+        page.set_viewport_size({'width': 375, 'height': 850})
+        page.screenshot(path=str(OUTPUT / 'growth-os-command-center-mobile.png'), full_page=True)
+        page.set_viewport_size({'width': 1440, 'height': 1000})
         expect(page.locator('#primary-tabs a')).to_have_count(5)
         assert not page.locator('.cc-tool-directory').evaluate('(d) => d.open')
         assert page.locator('#app .cc-decision').count() <= 3

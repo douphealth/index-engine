@@ -181,11 +181,11 @@ if (typeof document !== "undefined") (() => {
 
   /* ---------------------------------------------------------------- theme */
   const themeBtn = $("theme-btn");
-  const savedTheme = () => { try { return localStorage.getItem("ie-theme") || "auto"; } catch { return "auto"; } };
+  const savedTheme = () => { try { return localStorage.getItem("ie-theme") || "dark"; } catch { return "dark"; } };
   const showTheme = (t) => { themeBtn.textContent = `Theme: ${t}`; };
   const setTheme = (t) => {
     if (t === "auto") document.documentElement.removeAttribute("data-theme"); else document.documentElement.setAttribute("data-theme", t);
-    try { if (t === "auto") localStorage.removeItem("ie-theme"); else localStorage.setItem("ie-theme", t); } catch { /* a preference only */ }
+    try { localStorage.setItem("ie-theme", t); } catch { /* a preference only */ }
     showTheme(t);
     if (typeof toast === "function") toast(`Theme: ${t}`);
   };

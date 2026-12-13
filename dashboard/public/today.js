@@ -48,6 +48,19 @@ const TodayModel = {
       required, routine, missions };
   },
 
+  /** Visual comparison uses only comparable measured windows; unknown values stay unknown. */
+  visualMetrics(m) {
+    const valid = n => typeof n === "number" && Number.isFinite(n) && n >= 0;
+    const clicks = valid(m.clicks) ? m.clicks : null;
+    const previous = clicks !== null && valid(m.previousClicks) ? m.previousClicks : null;
+    const max = Math.max(1, clicks || 0, previous || 0);
+    const indexed = valid(m.indexed) && valid(m.known) && m.known > 0 && m.indexed <= m.known
+      ? { count: m.indexed, total: m.known, share: m.indexed / m.known } : null;
+    return { clicks, previous, currentWidth: clicks === null ? null : 100 * clicks / max,
+      previousWidth: previous === null ? null : 100 * previous / max,
+      delta: previous === null ? null : clicks - previous, indexed };
+  },
+
   /** What the engine did in the last `days`, in the shape of GET /api/activity, rebuilt from the /api/state payload
       (approval queues and the run history) for a dashboard that does not serve that endpoint yet. */
   activityFromState(state, days, now) {
@@ -478,6 +491,37 @@ const TodayUI = (() => {
         "No fresh crawler access evidence", "#/growth"));
   }
 
+  function ccAnalytics(m) {
+    const v = TodayModel.visualMetrics(m);
+    const bar = (label, n, width, current) => h("div", { class: "os-bar-row" },
+      h("div", { class: "os-bar-label" }, h("span", { text: label }), h("b", { text: n === null ? "Unavailable" : fmt(n) })),
+      h("div", { class: "os-bar-track", "aria-hidden": "true" },
+        width === null ? null : h("span", { class: current ? "os-bar-current" : "os-bar-previous", style: { width: width + "%" } })));
+    const ring = v.indexed;
+    const pct = ring ? Math.round(ring.share * 100) : null;
+    return h("section", { class: "card os-analytics", "aria-label": "Search performance and index coverage" },
+      h("div", { class: "cc-section-head" },
+        h("div", {}, h("span", { class: "cc-eyebrow", text: "Portfolio analytics" }), h("h2", { text: "Search performance" })),
+        h("a", { class: "btn small", href: "#/overview" }, "Analytics")),
+      h("div", { class: "os-analytics-grid" },
+        h("div", { class: "os-traffic" },
+          h("div", { class: "os-traffic-head" }, h("span", { class: "muted small", text: "Google organic clicks" }),
+            h("span", { class: "os-period", text: "28 days" })),
+          h("div", { class: "os-traffic-total" }, h("strong", { text: v.clicks === null ? "—" : fmt(v.clicks) }),
+            v.delta === null ? null : h("span", { class: "os-change " + (v.delta > 0 ? "good" : v.delta < 0 ? "bad" : ""), text: (v.delta > 0 ? "+" : "") + fmt(v.delta) + " clicks" })),
+          v.clicks === null ? h("p", { class: "muted small", text: "No complete reporting window yet." }) :
+            h("div", { class: "os-bars" }, bar("Current 28 days", v.clicks, v.currentWidth, true),
+              bar("Previous 28 days", v.previous, v.previousWidth, false)),
+          h("p", { class: "os-note", text: m.trafficEnd ? "Through " + m.trafficEnd + " · " + m.trafficSites + " of " + m.sites + " enabled websites" : "Awaiting comparable Search Console evidence" })),
+        h("div", { class: "os-index" },
+          h("span", { class: "muted small", text: "Index coverage" }),
+          h("div", { class: "os-ring", style: { background: ring ? "conic-gradient(var(--os-violet) " + (ring.share * 100) + "%, var(--soft) 0)" : "var(--soft)" },
+            role: "img", "aria-label": ring ? pct + "% of known URLs indexed" : "Index coverage unavailable" },
+            h("div", { class: "os-ring-inner" }, h("strong", { text: pct === null ? "—" : pct + "%" }), h("span", { text: "Indexed" }))),
+          h("div", { class: "os-index-count", text: ring ? fmt(ring.count) + " / " + fmt(ring.total) + " known URLs" : "No verified coverage" }),
+          h("a", { href: "#/overview", class: "os-text-link" }, "Inspect coverage →"))));
+  }
+
   function ccMissions(m) {
     return h("section", { class: "card cc-missions", "aria-labelledby": "cc-missions-h" },
       h("div", { class: "cc-section-head" }, h("div", {}, h("span", { class: "cc-eyebrow", text: "Growth plan" }),
@@ -636,14 +680,14 @@ const TodayUI = (() => {
       return !decision || !decision.hidden;
     });
     const m = TodayModel.commandCenter(S.summary, S.st, cards, priorities, now);
-    const header = h("div", { class: "cc-heading" }, h("div", {}, h("span", { class: "cc-eyebrow", text: "Index Engine / Growth OS" }),
-      h("h1", { text: "Command center" }), h("p", { text: "Your portfolio at a glance. Act only where needed." })),
+    const header = h("div", { class: "cc-heading" }, h("div", {}, h("span", { class: "cc-eyebrow", text: "INDEX ENGINE / GROWTH OS 2" }),
+      h("h1", { text: "Command center" }), h("p", { text: "Search performance, autonomous work and decisions in one place." })),
       h("div", { class: "cc-heading-actions" }, h("span", { class: `chip ${m.freshness.fresh ? "s-ok" : "s-warn"}`, text: m.freshness.text }),
-        h("a", { class: "btn", href: "#/settings" }, "Autopilot settings")));
+        h("a", { class: "btn primary", href: "#/settings" }, "Autopilot settings")));
     return h("div", { class: "cc-home" }, header, todayVerdict(vd, now), ccMetrics(m),
       h("div", { class: "cc-columns" },
-        h("div", { class: "cc-stack" }, todayNeeds(cards), ccMissions(m)),
-        h("div", { class: "cc-stack" }, todaySites(cards, now),
+        h("div", { class: "cc-stack" }, ccAnalytics(m), ccMissions(m)),
+        h("div", { class: "cc-stack" }, todayNeeds(cards), todaySites(cards, now),
           h("section", { class: "card cc-results" }, h("span", { class: "cc-eyebrow", text: "Evidence" }),
             h("h2", { text: "Autopilot & results" }), h("p", { class: "muted small cc-copy", text: "Review measured outcomes separately from activity. Attribution requires adequate evidence." }),
             h("div", { class: "cc-result-links" }, h("a", { class: "btn primary", href: "#/results" }, "Measured results"),
