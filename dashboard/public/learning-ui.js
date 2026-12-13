@@ -44,8 +44,9 @@
     if (!f || !num(f.skill) || !num(f.n)) return "Not checked against later verdicts yet.";
     const head = `Checked against ${fmt(f.n)} pages Google judged after ${day(f.cut) || "the last check"}: `;
     const x = Math.round(f.skill * 100);
-    if (f.skill <= 0) return `${head}no better than ${FLAT}${x < 0 ? `, ${-x}% worse` : ""}.`;
-    return `${head}${x}% better than ${FLAT}.`;
+    const drift = f.drift && f.drift.state === "drift" && typeof f.drift.why === "string" ? ` Warning: ${f.drift.why}.` : "";
+    if (f.skill <= 0) return `${head}no better than ${FLAT}${x < 0 ? `, ${-x}% worse` : ""}.${drift}`;
+    return `${head}${x}% better than ${FLAT}.${drift}`;
   }
 
   function candidateLine(c) {
