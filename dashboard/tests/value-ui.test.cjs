@@ -191,10 +191,10 @@ test("an item with money but a missing currency is never shown as money", () => 
   assert.deepEqual(all(out, (n) => n["data-list"]).map((n) => n["data-list"]), ["clicks"], "a malformed currency key draws no list");
 });
 
-test("index.html loads value-ui.js after panels.js and before app.js", () => {
+test("index.html leaves value-ui.js to panels.js, which loads it after the first paint", () => {
   const html = pub("index.html");
-  const at = (s) => html.indexOf(s);
-  assert.ok(at('<script src="/value-ui.js" defer></script>') > at('<script src="/panels.js" defer></script>'));
-  assert.ok(at('<script src="/value-ui.js" defer></script>') < at('<script src="/app.js" defer></script>'));
-  assert.equal(at("<!-- slot:value-ui -->"), -1);
+  assert.equal(html.indexOf('<script src="/value-ui.js"'), -1);
+  assert.equal(html.indexOf("<!-- slot:value-ui -->"), -1);
+  const src = pub("panels.js");
+  assert.equal(src.split('"/value-ui.js"').length - 1, 1, "listed once in IEPanels.MODULES");
 });

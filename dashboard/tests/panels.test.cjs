@@ -80,28 +80,22 @@ test("opportunity cards and kind labels", () => {
 });
 
 /* ------------------------------------------------------------------ the page: slot lines and guarded calls */
-test("index.html loads panels.js just before guide.js and keeps one slot per area module, open or filled, apart", () => {
+test("index.html loads panels.js just before guide.js; the area modules are lazy (IEPanels.MODULES, in order)", () => {
   const html = pub("index.html");
   const lines = html.split(/\r?\n/);
   const at = (needle) => lines.findIndex((l) => l === needle);
   const panels = at('<script src="/panels.js" defer></script>');
   assert.ok(panels > 0, "the panels.js tag, deferred");
   assert.equal(lines[panels + 1], '<script src="/guide.js" defer></script>');
-  const app = at('<script src="/app.js" defer></script>');
-  let open = 0;
+  const src = pub("panels.js");
+  let last = -1;
   for (const area of AREAS) {
-    // Open: the slot line F placed. Filled: the area package replaced it with its deferred script tag, in the same place.
-    const slot = `<!-- slot:${area}-ui -->`, tag = `<script src="/${area}-ui.js" defer></script>`;
-    const count = lines.filter((l) => l === slot).length + lines.filter((l) => l === tag).length;
-    assert.equal(count, 1, `${area}: one slot line or one script tag`);
-    const line = lines.includes(slot) ? slot : tag;
-    if (line === slot) open += 1;
-    const i = at(line);
-    assert.ok(i > panels && i < app, `${line} sits after panels.js and before app.js, so a module registers before the first view`);
-    assert.equal(lines[i - 1], "", `${line} has a blank line before it`);
-    assert.equal(lines[i + 1], "", `${line} has a blank line after it`);
+    assert.equal(html.indexOf(`<script src="/${area}-ui.js"`), -1, `${area}: not in index.html`);
+    const i = src.indexOf(`"/${area}-ui.js"`);
+    assert.ok(i > last, `${area}: listed in IEPanels.MODULES, in order`);
+    last = i;
   }
-  assert.equal((html.match(/<!-- slot:/g) || []).length, open, "no other slot lines");
+  assert.equal((html.match(/<!-- slot:/g) || []).length, 0, "no slot lines");
 });
 
 test("app.js asks each slot once, always behind the IEPanels guard", () => {
@@ -208,3 +202,4 @@ test("every slot draws its panels where the contract says, with the contract's c
     delete B.NET.override[`GET /api/data/site/${SITE}`];
   }
 });
+

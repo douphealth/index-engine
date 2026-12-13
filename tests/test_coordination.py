@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 import indexengine
-from engine import config, coordination, interventions
+from engine import runner, config, coordination, interventions
 from test_equity_v3 import S, U, new_db
 
 UTC = dt.timezone.utc
@@ -110,10 +110,30 @@ class ApplyTests(Folder):
         items = [{"id": "a", "site": S, "source": U("busy"), "status": "approved"},
                  {"id": "b", "site": S, "source": U("free"), "status": "approved"}]
         args = indexengine.build_parser().parse_args(["run"])
-        with mock.patch.object(indexengine, "wp_clients", return_value={}):
+        with mock.patch.object(indexengine, "wp_clients", return_value={}), runner.local_context("test"):
             indexengine._apply(Module, self.db, items, {}, args, lambda *a: None)
         self.assertEqual(seen, {"items": [U("free")], "leased": ["index-engine"]})
         self.assertIsNone(coordination.holder(U("free")))                       # released after the batch
+
+    def test_without_a_runner_context_nothing_is_applied(self):
+        """Fail closed: coordination enforced and no runner lease in this process -> no change reaches the module."""
+        seen = {}
+
+        class Module:
+            __name__ = "engine.links"
+
+            @staticmethod
+            def apply(db, items, settings, clients, report_, undo_only=False):
+                seen.setdefault("calls", []).append((undo_only, [it["source"] for it in items]))
+                return set()
+
+        self.assertIsNone(runner.CURRENT)
+        self.assertIn("no runner lease", runner.writes_blocked())
+        items = [{"id": "b", "site": S, "source": U("free"), "status": "approved"}]
+        args = indexengine.build_parser().parse_args(["run"])
+        with mock.patch.object(indexengine, "wp_clients", return_value={}):
+            indexengine._apply(Module, self.db, items, {}, args, lambda *a: None)
+        self.assertEqual(seen, {})
 
 
 class ContractTests(unittest.TestCase):

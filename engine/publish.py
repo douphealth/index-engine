@@ -450,8 +450,12 @@ class Upload:
         if self.generation is None or not self.versioned or not self.groups:
             return {}
         try:
-            self.dash.commit(self.generation, self.groups)
-            return {k: True for k in self.groups}
+            result = self.dash.commit(self.generation, self.groups)
+            stale = set(result.get("stale") or []) if isinstance(result, dict) else set()
+            if stale:
+                log(f"[dashboard] {len(stale)} site(s) not committed: the dashboard already holds a newer generation "
+                    f"({', '.join(sorted(stale))[:160]})")
+            return {k: k not in stale for k in self.groups}
         except Exception as e:
             log(f"[dashboard] commit of this upload failed, the dashboard keeps the previous version: {str(e)[:160]}")
             self.failed.append("commit")

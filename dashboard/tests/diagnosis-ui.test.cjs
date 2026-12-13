@@ -181,13 +181,12 @@ test("a failed fetch is one muted line", async () => {
   assert.equal(text(nodes[nodes.length - 1]), "Evidence could not be loaded. Reload the page to try again.");
 });
 
-test("index.html loads the module deferred, in the guide.js form, in its own slot line", () => {
-  const lines = pub("index.html").split(/\r?\n/);
-  const i = lines.indexOf('<script src="/diagnosis-ui.js" defer></script>');
-  assert.ok(i > lines.indexOf('<script src="/panels.js" defer></script>') && i < lines.indexOf('<script src="/app.js" defer></script>'));
-  assert.equal(lines[i - 1], "");
-  assert.equal(lines[i + 1], "");
-  assert.equal(lines.filter((l) => l === "<!-- slot:diagnosis-ui -->").length, 0);
+test("index.html leaves diagnosis-ui.js to panels.js, which loads it after the first paint", () => {
+  const html = pub("index.html");
+  assert.equal(html.indexOf('<script src="/diagnosis-ui.js"'), -1);
+  assert.equal(html.indexOf("<!-- slot:diagnosis-ui -->"), -1);
+  const src = pub("panels.js");
+  assert.equal(src.split('"/diagnosis-ui.js"').length - 1, 1, "listed once in IEPanels.MODULES");
 });
 
 /* ------------------------------------------------------------------ inside app.js (the app-views stand-in browser) */

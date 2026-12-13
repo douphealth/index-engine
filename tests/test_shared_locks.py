@@ -142,6 +142,13 @@ class Guard(Base):
 
 
 class Update(Base):
+    def setUp(self):
+        super().setUp()
+        from engine import runner           # a save needs a runner context (runner.writes_blocked fails closed)
+        ctx = runner.local_context("test")
+        ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
+
     def client(self):
         c = wp.WPClient.__new__(wp.WPClient)
         c.raw = mock.Mock(return_value=("old", "2026-12-11T00:00:00"))

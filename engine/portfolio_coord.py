@@ -45,11 +45,15 @@ CACHE_S = 600
 FETCH_WORKERS = 8
 UNKNOWN_HOLDBACK = 100           # inspection calls held back per sibling whose spend is unknown today
 MAX_FILE_AGE_DAYS = 7           # a sibling file older than this is unknown, not "nothing spent"
+MAX_SKEW_DAYS = 1               # a date later than tomorrow (UTC) is never trusted
+EXPECT_DAYS = 14                # a sibling that published for a domain within this many days is expected to keep doing so
+_SEEN_KEY = "__coord_seen__"
 UTC = dt.timezone.utc
 
 _lock = threading.Lock()
 _cache = {}                     # domain -> (monotonic time, view)
 _spent = {"t0": None}                # start of this process's window of sibling reads
+_seen = {}                      # "repo|domain" -> last day a trusted file was read (persisted by save_seen)
 
 
 def exact_key(url):
@@ -183,28 +187,45 @@ def publish(db, dash, sites, now=None, force=False):
 
 # ---------------------------------------------------------------- import
 
-def parse(text, repo, domain):
-    """A sibling's file -> {"inspect": {exact_key: day}, "usage": {kind: {day: n}}} or None when it is not ours."""
+def parse(text, repo, domain, now=None):
+    """A sibling's file -> {"inspect": {exact_key: day}, "usage": {kind: {day: n}}} or None when it cannot be trusted
+    as this sibling's current word for the domain (wrong schema, domain or repo; no, malformed, stale or future
+    `updated`; an `inspect` act the file does not say it covers). None makes the sibling unknown: its spend is held
+    back, nothing is skipped for it. A claim dated after tomorrow (UTC) is a clock or data error and is ignored, so it
+    cannot keep a URL "recently inspected" forever."""
     doc = json.loads(text)
     dom = _dom(domain)
     if not isinstance(doc, dict) or doc.get("schema") != SCHEMA or _dom(str(doc.get("domain") or "")) != dom:
         return None
     if doc.get("repo") not in (None, repo):            # a file that names another engine is not this sibling's word
         return None
-    upd = str(doc.get("updated") or "")[:10]
-    oldest = (dt.datetime.now(UTC) - dt.timedelta(days=MAX_FILE_AGE_DAYS)).date().isoformat()
-    if upd and upd < oldest:
-        return None                                     # stale: its usage and claims say nothing about today
+    t = now or dt.datetime.now(UTC)
+    oldest = (t - dt.timedelta(days=MAX_FILE_AGE_DAYS)).date().isoformat()
+    latest = (t + dt.timedelta(days=MAX_SKEW_DAYS)).date().isoformat()
+    upd = str(doc.get("updated") or "")
+    if not _is_day(upd) or upd[:10] < oldest or upd[:10] > latest:
+        return None                                     # missing, stale or future: says nothing about today
+    acts, covers = doc.get("acts"), doc.get("covers")
+    if isinstance(acts, list) and "inspect" in acts and isinstance(covers, list) and "inspect" not in covers:
+        return None                                     # it inspects but does not claim all of it: incomplete
     seen = {}
     for c in doc.get("claims") or []:
         if not isinstance(c, dict) or c.get("kind") != "inspect" or c.get("exact") is False:
             continue
         url, day = str(c.get("url") or ""), str(c.get("day") or "")[:10]
-        if url and len(day) == 10 and _owns(dom, url):
+        if url and _is_day(day) and day <= latest and _owns(dom, url):
             k = exact_key(url)
             seen[k] = max(seen.get(k, ""), day)
     usage = doc.get("usage") if isinstance(doc.get("usage"), dict) else {}
     return {"inspect": seen, "usage": usage}
+
+
+def _is_day(s):
+    try:
+        dt.date.fromisoformat(s[:10])
+        return len(s) >= 10
+    except (TypeError, ValueError):
+        return False
 
 
 def _http_get(url):
@@ -248,19 +269,34 @@ def _fetch_all(pairs, fetch):
     return out
 
 
+def _expected(repo, dom, today):
+    """True when this sibling published a trusted file for the domain within EXPECT_DAYS (this process's memory,
+    loaded from and saved to the database by load_seen/save_seen)."""
+    last = _seen.get(f"{repo}|{dom}")
+    if not last:
+        return False
+    try:
+        return (dt.date.fromisoformat(today) - dt.date.fromisoformat(last)).days <= EXPECT_DAYS
+    except ValueError:
+        return False
+
+
 def _view(dom, got, today):
     view = {"inspected": {}, "used_today": {}, "unknown": []}
     for repo in SIBLINGS:
         status, text = got.get((repo, dom), (None, ""))
-        if status == 404:
+        if status == 404 and not _expected(repo, dom, today):
             continue                    # this sibling publishes no claims for the site: nothing to coordinate with
         try:
-            parsed = parse(text, repo, dom) if status == 200 else None
-        except ValueError:
+            parsed = parse(text, repo, dom, now=dt.datetime.fromisoformat(today).replace(tzinfo=UTC)) \
+                if status == 200 else None
+        except (ValueError, TypeError):
             parsed = None
         if parsed is None:
-            view["unknown"].append(repo)
+            view["unknown"].append(repo)    # unreadable, untrusted, or an expected publisher whose file vanished
             continue
+        with _lock:
+            _seen[f"{repo}|{dom}"] = max(_seen.get(f"{repo}|{dom}", ""), today)
         for k, day in parsed["inspect"].items():
             view["inspected"][k] = max(view["inspected"].get(k, ""), day)
         n = (parsed["usage"].get("inspect") or {}).get(today)
@@ -331,8 +367,10 @@ def filter_inspections(db, site, cands, fetch=None, now=None):
     old (so this engine's own evidence never goes stale because of a sibling)."""
     if not cands:
         return cands, 0
+    load_seen(db)
     try:
         view = sibling_view(site, fetch=fetch, now=now)
+        save_seen(db)
     except Exception as e:
         log(f"[coord] {site}: sibling claims not read ({type(e).__name__}); nothing skipped")
         return cands, UNKNOWN_HOLDBACK * len(SIBLINGS)
@@ -361,7 +399,32 @@ def filter_inspections(db, site, cands, fetch=None, now=None):
     return kept, used
 
 
+def load_seen(db):
+    """Merge the database's memory of which siblings publish for which domains into this process."""
+    from . import store
+    try:
+        got = store.get_meta(db, _SEEN_KEY) or {}
+    except Exception:
+        return
+    with _lock:
+        for k, v in got.items():
+            if isinstance(k, str) and isinstance(v, str) and _is_day(v):
+                _seen[k] = max(_seen.get(k, ""), v[:10])
+
+
+def save_seen(db):
+    from . import store
+    with _lock:
+        snap = dict(_seen)
+    if snap:
+        try:
+            store.set_meta(db, _SEEN_KEY, **snap)
+        except Exception as e:
+            log(f"[coord] sibling publisher memory not saved ({type(e).__name__})")
+
+
 def reset_cache():
     with _lock:
         _cache.clear()
+        _seen.clear()
     _spent["t0"] = None

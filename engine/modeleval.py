@@ -27,7 +27,7 @@ import numpy as np
 
 from . import config, model
 from .google import state_of
-from .util import days_since, parse_ts
+from .util import days_since, log, parse_ts
 
 BINS = 10
 AUC_SLACK = 0.01
@@ -349,12 +349,21 @@ class Spec:
         """Does the spec use features that must be read as of the cut (model.ASOF_EXTRAS)?"""
         return bool(model.ASOF_EXTRAS & set(self.extra))
 
-    def X(self, rows, inl, asof=None):
-        """asof: model.signals_asof() at the cut, for a spec that uses those features (else today's frame values)."""
+    def X(self, rows, inl, asof=None, pit=None):
+        """asof: model.signals_asof() at the cut, for a spec that uses those features (else today's frame values).
+        pit: {"cut": the cut, "feats": model.features_asof(cut)}: the out-of-time evaluation's point-in-time view. Every
+        row's time-varying inputs are then read as recorded before the cut (model.pit_raw), and its age is the age at
+        the moment it is predicted for: the verdict day for a training row, the cut for a test row (never today)."""
         out = []
+        cut = _ts(pit["cut"]) if pit else None
         for row in rows:
             r, at = row[0], row[2]
             raw = r["raw"]
+            if pit is not None:
+                raw = model.pit_raw(raw, r["url"], pit["feats"])
+                if not self.age:
+                    when = min(_ts(at), cut) if at else cut
+                    raw = dict(raw, age=max(0.0, raw["age"] - (days_since(when) or 0.0)))
             if self.age:
                 raw = dict(raw, age=max(0.0, raw["age"] - (days_since(at) or 0.0)))
             if inl is not None:
@@ -378,13 +387,13 @@ def _prep(spec, X, rate):
     return model.refresh_inter(X, spec.inter)      # products of site_rate follow the rate actually used
 
 
-def fit_and_score(spec, train, test, inl=None, asof=None):
+def fit_and_score(spec, train, test, inl=None, asof=None, pit=None):
     """Fit on the training rows (site_rate leave-one-out) and score the test rows: a test page that is also a training
     page keeps its leave-one-out rate (as model.frame does in production); a new page gets the training counts.
     Returns (raw odds, or out-of-fold calibrated for the diagnostic "platt" | "isotonic" specs; the fitted model)."""
     ytr = np.array([y for _, y, _ in train])
     s_tr = np.array([r["site"] for r, _, _ in train])
-    Xtr = _prep(spec, spec.X(train, inl, asof), _rates(s_tr, ytr, s_tr, ytr))
+    Xtr = _prep(spec, spec.X(train, inl, asof, pit), _rates(s_tr, ytr, s_tr, ytr))
     m = model.fit_spec(Xtr, ytr, spec.kind, spec.names())
     own = {r["url"]: y for r, y, _ in train}
     counts = model._site_counts(s_tr, ytr)
@@ -395,7 +404,7 @@ def fit_and_score(spec, train, test, inl=None, asof=None):
         if r["url"] in own:
             i, n = i - own[r["url"]], n - 1
         rate.append(model._site_rate(i, n))
-    p = model.predict(m, _prep(spec, spec.X(test, inl, asof), np.array(rate))) if test else np.zeros(0)
+    p = model.predict(m, _prep(spec, spec.X(test, inl, asof, pit), np.array(rate))) if test else np.zeros(0)
     if spec.calib in ("platt", "isotonic"):
         p = calibrate(spec, train, Xtr, ytr, s_tr, p)
     return p, m
@@ -471,6 +480,22 @@ class _Data:
         self.db, self.lab, self.hist, self.sources = db, lab, hist, link_sources
         self.impr = impressions(db)
         self._pairs, self._inl, self._split, self._raw, self._cal, self._asof = None, {}, {}, {}, {}, {}
+        self._pit = {}
+
+    def pit(self, cut):
+        """The point-in-time view at the cut (Spec.X): inputs recorded before its day."""
+        day = model._day(cut)
+        if day not in self._pit:
+            self._pit[day] = {"cut": cut, "feats": model.features_asof(self.db, day)}
+        return self._pit[day]
+
+    def pit_coverage(self, cut, end=None):
+        """Share of the split's rows whose time-varying inputs were recorded before the cut (the rest use neutral
+        Bing inputs and today's slow-moving inputs). 0.0 until feature snapshots have accumulated."""
+        train, test = self.split(cut, end)
+        rows = train + test
+        feats = self.pit(cut)["feats"]
+        return round(sum(1 for r in rows if r[0]["url"] in feats) / len(rows), 3) if rows else 0.0
 
     def inl(self, cut):
         if cut not in self._inl:
@@ -498,7 +523,7 @@ class _Data:
         if key not in self._raw:
             train, test = self.split(cut, end)
             asof = self.asof(cut) if spec.asof() else None
-            self._raw[key] = (fit_and_score(spec.raw(), train, test, self.inl(cut), asof)[0] if train and test
+            self._raw[key] = (fit_and_score(spec.raw(), train, test, self.inl(cut), asof, self.pit(cut))[0] if train and test
                               else np.zeros(len(test)))
         return self._raw[key]
 
@@ -644,6 +669,9 @@ def daily(db, lab, live_name, specs, now=None, B=2000, since=None, link_sources=
     # 1. the live model's forecast of the last week
     train, test = data.split(week_ago, end)
     live_m = None
+    if train or test:
+        log(f"[model] out-of-time evaluation at {week_ago}: point-in-time input coverage "
+            f"{data.pit_coverage(week_ago, end):.0%} (pages without a snapshot before the cut read Bing demand as none)")
     if train and test:
         p, _ = _scored(data, live, week_ago, end, live=True)
         y = np.array([r[1] for r in test])

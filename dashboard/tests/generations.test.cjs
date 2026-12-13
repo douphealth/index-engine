@@ -100,3 +100,56 @@ test("old versioned values no version references are collected; the current and 
   for (const ref of Object.values(g0.keys)) assert.equal(env.DATA.entries[ref], undefined);
   for (const ref of [...Object.values(g1.keys), ...Object.values(g2.keys)]) assert.ok(env.DATA.entries[ref], ref);
 });
+
+// 2026-12-13: stale generations, missing committed values and the version actually served.
+async function readRes(env, part, at) {
+  const { onRequestGet } = await data();
+  const q = new URLSearchParams();
+  if (part) q.set("part", part);
+  if (at) q.set("at", at);
+  return onRequestGet({ env, params: { path: ["site", "a.com"] }, request: new Request(`https://example.test/api/data/site/a.com?${q}`) });
+}
+
+test("a late commit of an older generation never rolls a site back; the same generation again is idempotent", async () => {
+  const env = { DATA: kv() };
+  const g2 = await upload(env, GEN2, "v2");
+  assert.equal((await commitSites(env, GEN2, { "site:a.com": { at: "v2", keys: g2.keys } })).status, 200);
+  const g1 = await upload(env, GEN1, "v1");                             // the PC comes back with an older run
+  const r = await commitSites(env, GEN1, { "site:a.com": { at: "v1", keys: g1.keys } });
+  assert.equal(r.status, 409);
+  assert.deepEqual(r.body.stale, ["site:a.com"]);
+  assert.equal((await read(env)).generated_at, "v2");
+  const again = await commitSites(env, GEN2, { "site:a.com": { at: "v2", keys: g2.keys } });
+  assert.equal(again.status, 200);
+  const m = await env.DATA.get("manifest", "json");
+  assert.equal(m.prev["site:a.com"], undefined);                        // a re-commit does not push v2 into prev
+});
+
+test("a committed value that is not readable is served from the other committed version, never the plain key", async () => {
+  const env = { DATA: kv() };
+  await put(env, "site:a.com", JSON.stringify({ generated_at: "ancient" }));   // a pre-generation plain upload
+  const g1 = await upload(env, GEN1, "v1");
+  await commitSites(env, GEN1, { "site:a.com": { at: "v1", keys: g1.keys } });
+  const g2 = await upload(env, GEN2, "v2");
+  await commitSites(env, GEN2, { "site:a.com": { at: "v2", keys: g2.keys } });
+  delete env.DATA.entries[g2.keys["site:a.com"]];                       // not propagated yet
+  const res = await readRes(env);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("X-Table-At"), "v1");
+  assert.equal((await res.json()).generated_at, "v1");
+  delete env.DATA.entries[g1.keys["site:a.com"]];
+  const gone = await readRes(env);
+  assert.equal(gone.status, 503);                                       // retry, rather than "ancient"
+  assert.equal(gone.headers.get("Retry-After"), "30");
+});
+
+test("every site read names the version it served", async () => {
+  const env = { DATA: kv() };
+  const g1 = await upload(env, GEN1, "v1");
+  await commitSites(env, GEN1, { "site:a.com": { at: "v1", keys: g1.keys } });
+  const g2 = await upload(env, GEN2, "v2");
+  await commitSites(env, GEN2, { "site:a.com": { at: "v2", keys: g2.keys } });
+  assert.equal((await readRes(env, "prune", "v1")).headers.get("X-Table-At"), "v1");
+  assert.equal((await readRes(env, "prune", "v9")).headers.get("X-Table-At"), "v2");   // unknown version: current, labelled
+  assert.equal((await readRes(env, null, null)).headers.get("X-Generation"), GEN2);
+});

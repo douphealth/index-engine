@@ -128,6 +128,20 @@ class LockRefused(WriteConflict):
     """Another engine holds the page's shared write lock, or the lock store cannot be reached (enforce mode only)."""
 
 
+class WriteUnverified(RuntimeError):
+    """WordPress accepted the save but stored something other than what was sent (a content filter, a plugin). The
+    save was taken back when nobody had changed the post since (rolled_back=True); otherwise it was left alone."""
+
+    def __init__(self, msg, rolled_back):
+        super().__init__(msg)
+        self.rolled_back = rolled_back
+
+
+def _same(a, b):
+    """Stored content equal to what was sent, ignoring whitespace and line-ending normalisation WordPress may apply."""
+    return "".join(str(a or "").split()) == "".join(str(b or "").split())
+
+
 class WPClient:
     def __init__(self, site, base=None, creds=None):
         self.site = site
@@ -198,6 +212,9 @@ class WPClient:
 
     def raw(self, pid, typ):
         d = self._call("GET", f"{typ}/{pid}", params={"context": "edit", "_fields": "id,content,modified_gmt,link"})
+        if not hasattr(self, "_links"):
+            self._links = {}
+        self._links[(typ, pid)] = d.get("link")         # URL identity for the next update() of this post
         return d["content"]["raw"], d.get("modified_gmt")
 
     def corpus(self, after=None, per_page=50):
@@ -295,15 +312,25 @@ class WPClient:
         engine's helper is installed and says so). For changes that are not content changes (one internal link, its
         undo): Google asks for a page's date to move only with a substantial change, and SEO plugins copy the modified
         date into the sitemap lastmod and dateModified."""
-        from . import runner, sharedlocks
+        from . import coordination, runner, sharedlocks
         blocked = runner.writes_blocked()
         if blocked:                         # the fence at the write boundary: a runner that lost its lease saves nothing
             raise LockRefused(f"{typ}/{pid}: {blocked}; nothing was saved")
+        if expect is None and coordination.mode() != "off":
+            # Without the content it was made from, a save cannot tell whether it would overwrite someone else's change.
+            raise WriteConflict(f"{typ}/{pid}: no base content to compare against (expect); nothing was saved")
         try:
             with sharedlocks.guard(url, expect) as g:
                 if expect is not None:
                     now, _ = self.raw(pid, typ)
+                    link = getattr(self, "_links", {}).get((typ, pid))
+                    if url and link and not same_page(norm(link), url):
+                        raise WriteConflict(f"{typ}/{pid} is {link}, not {url}: the post id no longer names that page; "
+                                            "nothing was saved")
                     if now != expect:
+                        if _same(now, raw):     # an earlier attempt landed (its answer was lost): nothing to send
+                            log(f"[wp] {typ}/{pid}: already holds this change; not saved again (idempotent)")
+                            return {"id": pid, "idempotent": True, "content": {"raw": now}}
                         raise WriteConflict(f"{typ}/{pid} changed since it was read; nothing was saved")
                 body = {"content": raw}
                 if keep_modified and "keep_modified" in self.helper_features():
@@ -312,6 +339,32 @@ class WPClient:
                 blocked = runner.writes_blocked()
                 if blocked:
                     raise sharedlocks.Refused(f"{blocked}; nothing was saved")
-                return self._call("POST", f"{typ}/{pid}", json=body)
+                out = self._call("POST", f"{typ}/{pid}", json=body)
+                self._verify(pid, typ, raw, expect, out, keep_modified)
+                return out
         except sharedlocks.Refused as e:
             raise LockRefused(str(e)) from None
+
+    def _verify(self, pid, typ, sent, before, out, keep_modified):
+        """Post-write verification. WordPress answers an update with the stored post (context=edit); when the stored
+        content is not what was sent, the save is taken back to `before`, but only while the post still holds exactly
+        what this save stored (compare-and-swap on content): a change someone made after it is never overwritten.
+        An answer without content.raw (an older WordPress, a proxy) is not verified here; the callers re-read."""
+        stored = ((out or {}).get("content") or {}).get("raw") if isinstance(out, dict) else None
+        if stored is None or _same(stored, sent):
+            return
+        if before is None:
+            raise WriteUnverified(f"{typ}/{pid}: WordPress stored different content than was sent; nothing to restore "
+                                  "it from", rolled_back=False)
+        now, _ = self.raw(pid, typ)
+        if now != stored:
+            raise WriteUnverified(f"{typ}/{pid}: WordPress stored different content than was sent and the post changed "
+                                  "again since; left as it is", rolled_back=False)
+        body = {"content": before}
+        if keep_modified and "keep_modified" in self.helper_features():
+            body["aeo_keep_modified"] = True
+        back = self._call("POST", f"{typ}/{pid}", json=body)
+        ok = _same(((back or {}).get("content") or {}).get("raw", before), before)
+        log(f"[wp] {typ}/{pid}: stored content differed from what was sent; rolled back ({'verified' if ok else 'UNVERIFIED'})")
+        raise WriteUnverified(f"{typ}/{pid}: WordPress stored different content than was sent; the save was rolled back",
+                              rolled_back=ok)
