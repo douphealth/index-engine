@@ -9,8 +9,21 @@ const DOMAIN_RE = /^[a-z0-9.-]{3,80}$/;
 export const onRequestGet = handle(async ({ request, env }) => {
   const domain = new URL(request.url).searchParams.get("domain");
   if (domain === null) {
-    const { keys } = await env.DATA.list({ prefix: "coord:" });
-    return json({ domains: keys.map((k) => k.name.slice(6)).filter((d) => DOMAIN_RE.test(d)) });
+    const domains = new Set();
+    let cursor;
+    do {
+      const page = await env.DATA.list({ prefix: "coord:", ...(cursor ? { cursor } : {}) });
+      for (const k of page.keys || []) {
+        const d = k.name.slice(6);
+        if (DOMAIN_RE.test(d)) domains.add(d);
+      }
+      const next = page.list_complete === false ? page.cursor : undefined;
+      if (page.list_complete === false && (!next || next === cursor)) {
+        throw new HttpError(503, "coordination listing incomplete");
+      }
+      cursor = next;
+    } while (cursor);
+    return json({ domains: [...domains].sort() });
   }
   if (!DOMAIN_RE.test(domain)) throw new HttpError(400, "invalid domain");
   const body = await env.DATA.get(`coord:${domain}`);
