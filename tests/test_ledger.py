@@ -388,6 +388,23 @@ class RecalibrationTests(LedgerCase):
         got = results.calibration(None, exp={"link": exp}, led=led)
         self.assertEqual((got["source"]["index"], got["index"]), ("ledger", results._multiplier(0.2, 20)))
 
+    def test_missing_outcomes_are_reported_by_arm_and_block_randomized_calibration(self):
+        t0 = NOW - dt.timedelta(days=60)
+        for i in range(20):
+            self.enrol(i, "treat", t0, indexed=i < 15)
+            self.link(f"m{i}", page(i), when(3, t0))
+        for i in range(100, 120):
+            self.enrol(i, "hold", t0, indexed=i < 105)
+        for i in range(120, 130):
+            self.db.execute("INSERT INTO experiment VALUES(?,?,?,?,?,?)",
+                            ("link", SITE, page(i), "hold", t0.isoformat(), "crawled"))
+        exp = holdout.summary(self.db, now=NOW)["link"]
+        self.assertEqual(exp["observation"]["matured"], {"treat": 20, "hold": 30})
+        self.assertEqual(exp["observation"]["unobserved"], {"treat": 0, "hold": 10})
+        self.assertEqual(exp["observation"]["coverage"], {"treat": 1.0, "hold": 0.6667})
+        self.assertFalse(exp["ready"])
+        self.assertIsNotNone(exp["observation"]["itt_missing_bounds"])
+
     def test_a_page_changed_before_enrolment_is_in_neither_arm(self):
         t0 = NOW - dt.timedelta(days=60)
         self.enrol(1, "treat", t0, indexed=True)

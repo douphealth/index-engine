@@ -41,6 +41,8 @@ HOLD_DAYS = 31
 OUTCOME_DAYS = 30
 MIN_ARM = 15                   # pages measured in the smaller arm before the result counts
 MIN_COMPLIANCE = 0.2           # treat-minus-hold share of pages that got the change, below which no CACE is given
+MIN_OUTCOME_COVERAGE = 0.80    # conservative initial policy; validate on real experiment histories
+MAX_COVERAGE_GAP = 0.10        # differential observation between arms can bias complete-case outcomes
 BOOT = 2000
 NOT_INDEXED = ("crawled", "discovered", "unknown")
 
@@ -147,6 +149,28 @@ def effects(treat, hold, key, B=BOOT):
     return itt_ci, round(float(itt / comp), 3), ci, why
 
 
+def observation_quality(t, h, mature_t, mature_h):
+    """Complete-case coverage and worst-case ITT bounds without treating missing URLs as unindexed."""
+    nt, nh = len(t), len(h)
+    it, ih = sum(y for y, _ in t), sum(y for y, _ in h)
+    observed = {"treat": nt / mature_t if mature_t else None, "hold": nh / mature_h if mature_h else None}
+    bounds = None
+    reason = None
+    if not mature_t or not mature_h:
+        reason = "both arms need mature outcomes"
+    else:
+        bounds = [round(it / mature_t - (ih + mature_h - nh) / mature_h, 4),
+                  round((it + mature_t - nt) / mature_t - ih / mature_h, 4)]
+        if min(observed.values()) < MIN_OUTCOME_COVERAGE:
+            reason = "outcome observation coverage is too low"
+        elif abs(observed["treat"] - observed["hold"]) > MAX_COVERAGE_GAP + 1e-12:
+            reason = "outcome observation coverage differs across arms"
+    return {"matured": {"treat": mature_t, "hold": mature_h},
+            "unobserved": {"treat": mature_t - nt, "hold": mature_h - nh},
+            "coverage": {a: round(v, 4) if v is not None else None for a, v in observed.items()},
+            "itt_missing_bounds": bounds, "ready": reason is None, "reason": reason}
+
+
 def summary(db, now=None):
     """{kind: {...}} per kind of change: pages enrolled per arm, pages left out because they were changed before they
     were enrolled, compliance per arm, and once measurable the share indexed per arm (at the first inspection after the
@@ -162,7 +186,8 @@ def summary(db, now=None):
     out, pairs = {}, defaultdict(lambda: {"treat": [], "hold": []})
     for r in rows:
         k = out.setdefault(r["kind"], {"enrolled": {"treat": 0, "hold": 0}, "next": None, "excluded_pretreated": 0,
-                                       "unobserved": 0, "_comp": {"treat": [0, 0], "hold": [0, 0]}})
+                                       "unobserved": 0, "_comp": {"treat": [0, 0], "hold": [0, 0]},
+                                       "_mature": {"treat": 0, "hold": 0}})
         k["enrolled"][r["arm"]] += 1
         since = parse_ts(r["since"])
         if not since:
@@ -181,6 +206,7 @@ def summary(db, now=None):
         if due > now:
             k["next"] = min(k["next"] or due.date().isoformat(), due.date().isoformat())
             continue
+        k["_mature"][r["arm"]] += 1
         seen = hist.first_after(r["url"], end, due)
         if seen is None:
             k["unobserved"] += 1                        # Google did not look in the days after: not counted
@@ -198,7 +224,11 @@ def summary(db, now=None):
         k["compliance_measured"] = {a: round(sum(g for _, g in v) / len(v), 3) if v else None
                                     for a, v in (("treat", t), ("hold", h))}
         k["itt_ci"], k["cace"], k["cace_ci"], k["cace_reason"] = effects(t, h, f"holdout|{kind}")
-        k["ready"] = min(nt, nh) >= MIN_ARM and k["cace"] is not None and k["cace_reason"] is None
+        mature = k.pop("_mature")
+        k["observation"] = observation_quality(t, h, mature["treat"], mature["hold"])
+        k["ready"] = (min(nt, nh) >= MIN_ARM and k["cace"] is not None and k["cace_reason"] is None
+                      and k["observation"]["ready"])
     out["_meta"] = {"pct": config.HOLDOUT_PCT, "hold_days": HOLD_DAYS, "outcome_days": OUTCOME_DAYS, "min_arm": MIN_ARM,
-                    "min_compliance": MIN_COMPLIANCE, "at": now_iso()}
+                    "min_compliance": MIN_COMPLIANCE, "min_outcome_coverage": MIN_OUTCOME_COVERAGE,
+                    "max_coverage_gap": MAX_COVERAGE_GAP, "at": now_iso()}
     return out
