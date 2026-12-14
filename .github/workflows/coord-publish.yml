@@ -2,8 +2,7 @@ name: Publish coordination claims
 
 # This engine's portfolio-coord/1 claims (engine/portfolio_coord.py), copied from the dashboard into data/coord/ so
 # the sibling engines can read them (douphealth/aeo-optimization reads data/coord/<domain>.json from main).
-# Until the owner adds the secrets DASHBOARD_URL and ENGINE_TOKEN (docs/hosted-runner.md, step 1) each run ends green
-# with a warning annotation and commits nothing; a dashboard that refuses or answers nothing valid fails the run.
+# Unconfigured, empty and partial publications are explicitly unhealthy; valid partial updates are committed first.
 # Commits touch data/coord/ only: CI and the dashboard deploy ignore them, and the engine adopts them without tests
 # (engine/update.py DATA_ONLY).
 
@@ -19,6 +18,7 @@ permissions:
 
 jobs:
   publish:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -47,4 +47,10 @@ jobs:
             git push origin HEAD:main && exit 0
             git pull --rebase --quiet origin main
           done
+          exit 1
+
+      - name: Require complete coordination evidence
+        if: steps.copy.outputs.status != 'ok'
+        run: |
+          echo "::error::Coordination incomplete; check copy step and docs/hosted-runner.md stage 1."
           exit 1

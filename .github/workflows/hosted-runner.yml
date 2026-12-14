@@ -37,6 +37,7 @@ jobs:
       INDEX_ENGINE_LOCKS_URL: ${{ secrets.INDEX_ENGINE_LOCKS_URL }}       # optional: the shared write lock store
       INDEX_ENGINE_LOCKS_TOKEN: ${{ secrets.INDEX_ENGINE_LOCKS_TOKEN }}
       INDEX_ENGINE_KEEP_LEASE: "1"       # the tick leaves the lease to the snapshot step; the last step releases it
+      INDEX_ENGINE_COORD_EXPECTED: ${{ vars.INDEX_ENGINE_COORD_EXPECTED }}
       PYTHONUNBUFFERED: "1"
     defaults:
       run:
@@ -60,6 +61,9 @@ jobs:
           ENGINE_TOKEN: ${{ secrets.ENGINE_TOKEN }}
           WP_CREDENTIALS_JSON: ${{ secrets.WP_CREDENTIALS_JSON }}
           INDEXNOW_KEYS_JSON: ${{ secrets.INDEXNOW_KEYS_JSON }}
+          CF_ANALYTICS_TOKEN: ${{ secrets.CF_ANALYTICS_TOKEN }}
+          DATAFORSEO_LOGIN: ${{ secrets.DATAFORSEO_LOGIN }}
+          DATAFORSEO_PASSWORD: ${{ secrets.DATAFORSEO_PASSWORD }}
         run: |
           umask 077
           test -n "$GSC_BING" && test -n "$DASHBOARD_URL" && test -n "$ENGINE_TOKEN" && test -n "$INDEX_ENGINE_BACKUP_KEY" \
@@ -79,7 +83,21 @@ jobs:
               (d / "credentials.txt").write_text(text, encoding="utf-8")
           EOF
           fi
+          if [ -n "$CF_ANALYTICS_TOKEN" ]; then
+            printf '%s' "$CF_ANALYTICS_TOKEN" > ../Index-Engine-Cloudflare-Analytics-Token.txt
+          fi
+          if [ -n "$DATAFORSEO_LOGIN" ] || [ -n "$DATAFORSEO_PASSWORD" ]; then
+            test -n "$DATAFORSEO_LOGIN" && test -n "$DATAFORSEO_PASSWORD" || { echo "::error::DataForSEO requires both credential secrets"; exit 1; }
+            printf '%s\n%s\n' "$DATAFORSEO_LOGIN" "$DATAFORSEO_PASSWORD" > ../Index-Engine-DataforSEO.txt
+          fi
           mkdir -p ../Index-Engine-Interventions out state
+          {
+            echo "### Hosted runner capabilities (configuration only; not connectivity tests)"
+            for name in WP_CREDENTIALS_JSON INDEXNOW_KEYS_JSON CF_ANALYTICS_TOKEN DATAFORSEO_LOGIN; do
+              if [ -n "${!name}" ]; then echo "- $name: configured"; else echo "- $name: not configured"; fi
+            done
+            echo "- Shared external-intervention and revenue feeds: not provisioned"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Take the runner lease (ends the job when another runner holds it)
         id: lease

@@ -18,14 +18,16 @@ Outcomes (exit code, and `status=` / `changed=` in $GITHUB_OUTPUT when the workf
 import datetime as dt
 import json
 import os
+import re
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
 
 SCHEMA = "portfolio-coord/1"
 REPO = "douphealth/index-engine"
-DOMAIN_CHARS = set("abcdefghijklmnopqrstuvwxyz0123456789.-")
+DOMAIN_RE = re.compile(r"^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 KINDS = {"bing", "indexnow", "inspect", "edit"}
 MAX_AGE_DAYS = 2            # the runner uploads at most every 6 h when something changed, and daily at the least
 MAX_SKEW_DAYS = 1           # a date later than tomorrow (UTC) is a clock or data error, never trusted
@@ -55,21 +57,41 @@ def valid(doc, domain, today=None):
         return f"stale: updated {upd}, older than {MAX_AGE_DAYS} days"
     if not isinstance(doc.get("claims"), list):
         return "claims is not a list"
-    usage = doc.get("usage", {})
-    if not isinstance(usage, dict) or any(not isinstance(v, dict) or any(not isinstance(n, int) or n < 0 for n in v.values())
-                                          for v in usage.values()):
+    for field in ("acts", "covers"):
+        value = doc.get(field)
+        if not isinstance(value, list) or not all(isinstance(k, str) for k in value) or set(value) != KINDS:
+            return "incomplete capability coverage"
+    usage = doc.get("usage")
+    latest = today + dt.timedelta(days=MAX_SKEW_DAYS)
+    if not isinstance(usage, dict):
         return "usage is not {kind: {day: count}}"
+    for kind, counts in usage.items():
+        if kind not in KINDS or not isinstance(counts, dict):
+            return "invalid usage kind"
+        for day, n in counts.items():
+            stamp = _day(day)
+            if not isinstance(day, str) or len(day) != 10 or stamp is None or stamp > latest or type(n) is not int or n < 0:
+                return "invalid usage day or count"
     for c in doc["claims"]:
         if not isinstance(c, dict) or c.get("kind") not in KINDS:
-            return f"bad claim {str(c)[:80]}"
+            return "bad claim kind or shape"
         d = _day(c.get("day"))
         if d is None or len(str(c.get("day"))) != 10:
-            return f"bad claim day {str(c)[:80]}"
+            return "bad claim day"
         if d > today + dt.timedelta(days=MAX_SKEW_DAYS):
             return f"claim dated in the future ({d})"
-        host = (str(c.get("url") or "").split("/") + ["", "", ""])[2].lower().removeprefix("www.")
+        raw = c.get("url")
+        if not isinstance(raw, str) or any(ch.isspace() or ord(ch) < 32 for ch in raw) or "?" in raw or "#" in raw:
+            return "claim is not a public canonical URL"
+        try:
+            p = urlsplit(raw)
+            host = (p.hostname or "").lower().removeprefix("www.")
+            if p.scheme not in ("http", "https") or p.username is not None or p.password is not None or p.port is not None:
+                return "claim is not a public canonical URL"
+        except ValueError:
+            return "claim has an invalid URL"
         if not (host == domain or host.endswith("." + domain)):
-            return f"claim for another host {host}"
+            return "claim for another host"
     return None
 
 
@@ -94,8 +116,14 @@ def main(out_dir, today=None, session=None):
               "(docs/hosted-runner.md, stage 1). Nothing was fetched or committed.")
         _output(status="unconfigured", changed=0)
         return 0
-    if not url.startswith("https://") and not url.startswith("http://127.0.0.1"):
-        print("::error::DASHBOARD_URL must be an https:// address")
+    try:
+        p = urlsplit(url)
+        secure = bool(p.hostname and not p.username and not p.password and not p.query and not p.fragment
+                      and p.path in ("", "/") and (p.scheme == "https" or (p.scheme == "http" and p.hostname == "127.0.0.1")))
+    except ValueError:
+        secure = False
+    if not secure:
+        print("::error::DASHBOARD_URL must be a clean https:// origin")
         _output(status="failed", changed=0)
         return 1
     s = session or requests.Session()
@@ -116,8 +144,8 @@ def main(out_dir, today=None, session=None):
     out.mkdir(parents=True, exist_ok=True)
     written, kept, good = 0, [], 0
     for domain in domains:
-        if not isinstance(domain, str) or not domain or set(domain) - DOMAIN_CHARS:
-            kept.append(f"{str(domain)[:40]!r} (not a domain)")
+        if not isinstance(domain, str) or not DOMAIN_RE.fullmatch(domain):
+            kept.append("invalid domain (not a domain name)")
             continue
         try:
             g = s.get(f"{url}/api/engine/coord", params={"domain": domain}, timeout=60)
@@ -148,7 +176,7 @@ def main(out_dir, today=None, session=None):
         print("::error::coord-publish: no listed domain could be published")
         _output(status="failed", changed=written)
         return 1
-    _output(status="partial" if kept else "ok", changed=written)
+    _output(status="partial" if kept else "ok" if domains else "empty", changed=written)
     return 0
 
 
