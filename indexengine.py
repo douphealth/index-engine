@@ -1893,18 +1893,17 @@ def lease_cmd(args):
                                               "fence": int(os.environ.get("INDEX_ENGINE_RUNNER_FENCE") or 0)})
         print(json.dumps({"status": status, "ok": bool((body or {}).get("ok"))}))
         return 0
-    status, body = dash.lease("acquire", {"runner_id": runner.runner_id(), "kind": runner.runner_kind(),
-                                          "ttl_s": int(args.ttl or runner.TTL_S)})
+    status, body = runner.lease_request(dash, int(args.ttl or runner.TTL_S))
     held = status == 200 and (body or {}).get("ok")
     lease = (body or {}).get("lease") or {}
     env_file = os.environ.get("GITHUB_ENV")
-    if env_file:            # a hosted job's later steps send this fence (statebackup.lineage, lease --release)
+    if env_file and held:   # preserve the original fence on failure; never relabel restored state
         with open(env_file, "a", encoding="utf-8") as f:
-            f.write(f"INDEX_ENGINE_RUNNER_FENCE={int(lease.get('fence') or 0) if held else 0}\n")
+            f.write(f"INDEX_ENGINE_RUNNER_FENCE={int(lease.get('fence') or 0)}\n")
     print(json.dumps({"status": status, "held": bool(held), "fence": lease.get("fence"),
                       "previous": (body or {}).get("previous") if held else None,
                       "why": None if held else (body or {}).get("why")}))
-    return 0 if held else 75
+    return 0 if held else 75 if status == 409 else 2
 
 
 def build_parser():
