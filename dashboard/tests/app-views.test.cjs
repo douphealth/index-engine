@@ -199,6 +199,7 @@ freshData();
 vm.runInThisContext(pub("workspace-model.js"), { filename: "workspace-model.js" });
 vm.runInThisContext(pub("ops.js"), { filename: "ops.js" });
 vm.runInThisContext(pub("app.js"), { filename: "app.js" });
+vm.runInThisContext(pub("routes.js"), { filename: "routes.js" });      // as after the first paint (app.js loadRoutes)
 vm.runInThisContext(pub("today.js"), { filename: "today.js" });
 vm.runInThisContext(pub("actions-model.js"), { filename: "actions-model.js" });
 vm.runInThisContext(pub("actions.js"), { filename: "actions.js" });
@@ -550,7 +551,7 @@ test("the portfolio numbers agree on Analytics, Runs and Sites with a paused sit
 test("copy: irregular plurals, no AUC outside its disclosure, keyboard-reachable crawl rows", async () => {
   assert.equal(A.plural(2, "search", "searches"), "2 searches");
   assert.equal(A.plural(1, "search", "searches"), "1 search");
-  assert.ok(!/searchs/.test(pub("app.js")));
+  assert.ok(!/searchs/.test(pub("app.js") + pub("routes.js")));
   await reload((summary) => {
     summary.model = { n: 900, indexed: 300, auc: 0.81, drivers: [{ feature: "inl_indexed", direction: "lowers" }, { feature: "thin", direction: "lowers" }] };
     summary.actions = [{ site: "frenchyfab.com", url: "https://frenchyfab.com/z/", title: "Z", action: "add_links", bucket: "UNKNOWN_TO_GOOGLE", p_now: 0.1, p_after: 0.4, anchor_status: "no_anchor",

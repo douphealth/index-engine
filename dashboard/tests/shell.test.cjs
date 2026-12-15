@@ -7,7 +7,7 @@ const fs = require("node:fs"), vm = require("node:vm"), path = require("node:pat
 const pub = (f) => fs.readFileSync(path.join(__dirname, "../public", f), "utf8");
 vm.runInThisContext(pub("shell.js") + "\n;globalThis.ShellModel = ShellModel;");
 const M = globalThis.ShellModel;
-const html = pub("index.html"), app = pub("app.js");
+const html = pub("index.html"), app = pub("app.js") + pub("routes.js");   // views live in both
 const SITES = ["micegoneguide.com", "gearuptofit.com", "gearuptogrow.com", "tenderatlas.shop"];
 const labels = (text, sites = SITES) => M.match(M.entries(sites), text).map((e) => e.label);
 
