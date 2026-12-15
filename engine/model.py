@@ -838,6 +838,45 @@ def _live_model(db, recs, now, link_sources=None):
     return name, live, cal
 
 
+def _eligible_simulations(r, donors):
+    """The original policy's eligible counterfactuals, in the original order."""
+    cannibal = "CANNIBAL" in r["flags"]
+    for a in ("add_links", "differentiate", "expand", "fix_trust"):
+        if cannibal and a in ("add_links", "expand"):
+            continue
+        if a == "add_links" and donors.get(r["url"]) == []:
+            continue
+        if a == "differentiate" and not r["raw"]["near_dup"]:
+            continue
+        if a == "expand" and not (r["raw"]["thin"] or r["raw"]["words"] < 600):
+            continue
+        if a == "fix_trust" and not r["raw"]["trust"]:
+            continue
+        yield a
+
+
+def _simulated_odds(records, donors, skip_urls, inter, extra, odds, batch_size=256):
+    """Bounded batched inference instead of one estimator call per possible intervention.
+
+    Keep record/action ordering, eligibility and calibrated probabilities unchanged; no full-portfolio
+    counterfactual matrix is retained. Yield a mapping for every input record, including skipped records.
+    """
+    for start in range(0, len(records), batch_size):
+        batch = records[start:start + batch_size]
+        rows, positions = [], []
+        out = [{} for _ in batch]
+        for i, r in enumerate(batch):
+            if r["bucket"] in POS or r["ignored"] or r["url"] in skip_urls:
+                continue
+            for a in _eligible_simulations(r, donors):
+                rows.append(vector(simulate(r["raw"], a, donors.get(r["url"])), inter, extra))
+                positions.append((i, a))
+        if rows:
+            for (i, a), p in zip(positions, odds(rows)):
+                out[i][a] = float(p)
+        yield from out
+
+
 def score(db, request_rate=0.1, max_actions=80, per_site=12, skip_urls=(), no_request_sites=(), calibration=None, now=None):
     """Train, write odds/why into triage, and return (model meta, best actions, {action: {url: gain}} for
     "request" and "add_links" on every candidate page,
@@ -883,26 +922,16 @@ def score(db, request_rate=0.1, max_actions=80, per_site=12, skip_urls=(), no_re
         P = np.array([r["raw"]["site_rate"] for r in recs])
     actions, request_gain, link_gain = [], {}, {}
     whys = explain_many(m, X)
-    for r, x, p, why in zip(recs, X, P, whys):
+    counterfactuals = (_simulated_odds(recs, donors, skip_urls, inter, extra, odds) if usable
+                       else ({} for _ in recs))
+    for r, p, why, simulated in zip(recs, P, whys, counterfactuals):
         db.execute("UPDATE triage SET odds=?, why=? WHERE url=?", (round(float(p), 4), json.dumps(why), r["url"]))
         if r["bucket"] in POS or r["ignored"] or r["url"] in skip_urls:
             continue
         weight = 1 + math.log1p(max(0.0, r["value"]))
         opts = []
-        cannibal = "CANNIBAL" in r["flags"]           # engine/cannibal.py: a merge decision, not link or expansion work
-        for a in ("add_links", "differentiate", "expand", "fix_trust"):
-            if cannibal and a in ("add_links", "expand"):
-                continue
-            if a == "add_links" and donors.get(r["url"]) == []:
-                continue                             # no page on its subject could link to it: links cannot help here
-            if a == "differentiate" and not r["raw"]["near_dup"]:
-                continue
-            if a == "expand" and not (r["raw"]["thin"] or r["raw"]["words"] < 600):
-                continue
-            if a == "fix_trust" and not r["raw"]["trust"]:
-                continue
-            after = (float(odds([vector(simulate(r["raw"], a, donors.get(r["url"])), inter, extra)])[0]) if usable
-                     else min(0.99, p + FALLBACK_RISE[a] * (1 - p)))
+        for a in _eligible_simulations(r, donors):
+            after = simulated[a] if usable else min(0.99, p + FALLBACK_RISE[a] * (1 - p))
             if after - p > 0.01:
                 opts.append((a, after))
                 if a == "add_links":
@@ -918,7 +947,10 @@ def score(db, request_rate=0.1, max_actions=80, per_site=12, skip_urls=(), no_re
             gain = weight * (after - float(p)) * (link_scale if a == "add_links" else 1.0)
             act = {"site": r["site"], "url": r["url"], "title": r["title"], "bucket": r["bucket"], "action": a,
                    "label": ACTIONS[a], "p_now": round(float(p), 3), "p_after": round(after, 3),
-                   "gain": round(gain, 4)}
+                   "gain": round(gain, 4),
+                   "estimate_basis": ("request_heuristic" if a == "request" else
+                                      "model_counterfactual" if usable else "heuristic_fallback"),
+                   "causal": False}
             if a == "add_links":
                 act.update(anchor_status=anchor_status(r["url"], r["site"], applied, search, found), sources=[])
             actions.append(act)

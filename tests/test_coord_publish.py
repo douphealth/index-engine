@@ -120,9 +120,9 @@ class CoordPublishTest(unittest.TestCase):
         self.assertEqual(self.run_main(ENV, Session(["gearuptofit.com"], {"gearuptofit.com": Resp(500, "x")})), 1)
         self.assertEqual(self.outputs()["status"], "failed")
 
-    def test_an_empty_listing_is_ok_and_writes_nothing(self):
+    def test_an_empty_listing_is_explicitly_incomplete_and_writes_nothing(self):
         self.assertEqual(self.run_main(ENV, Session([], {})), 0)
-        self.assertEqual(self.outputs(), {"status": "ok", "changed": "0"})
+        self.assertEqual(self.outputs(), {"status": "empty", "changed": "0"})
 
     def test_plain_http_dashboard_is_refused(self):
         self.assertEqual(self.run_main({"DASHBOARD_URL": "http://dash.example", "ENGINE_TOKEN": "t"}), 1)
@@ -130,6 +130,7 @@ class CoordPublishTest(unittest.TestCase):
     def test_the_workflow_skips_the_commit_unless_files_changed(self):
         wf = (ROOT / ".github" / "workflows" / "coord-publish.yml").read_text()
         self.assertIn("id: copy", wf)
+        self.assertIn("if: steps.copy.outputs.status != 'ok'", wf)
         self.assertIn("if: steps.copy.outputs.changed != '' && steps.copy.outputs.changed != '0'", wf)
 
 

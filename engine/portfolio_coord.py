@@ -23,6 +23,8 @@ nothing at all unless coordination is enforced (tests and read-only tools run wi
 import datetime as dt
 import hashlib
 import json
+import os
+from functools import lru_cache
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -47,6 +49,12 @@ UNKNOWN_HOLDBACK = 100           # inspection calls held back per sibling whose 
 MAX_FILE_AGE_DAYS = 7           # a sibling file older than this is unknown, not "nothing spent"
 MAX_SKEW_DAYS = 1               # a date later than tomorrow (UTC) is never trusted
 EXPECT_DAYS = 14                # a sibling that published for a domain within this many days is expected to keep doing so
+# Verified AEO claim inventory from main/data/coord on 2026-12-14.
+_EXPECTED_AEO = frozenset({
+    "affiliatemarketingforsuccess.com", "efficientgptprompts.com", "frenchyfab.com",
+    "gearuptofit.com", "gearuptogrow.com", "micegoneguide.com", "mysticaldigits.com",
+    "outdoormisting.com", "plantastichaven.com",
+})
 _SEEN_KEY = "__coord_seen__"
 UTC = dt.timezone.utc
 
@@ -288,9 +296,35 @@ def _fetch_all(pairs, fetch):
     return out
 
 
+@lru_cache(maxsize=8)
+def _configured_publishers(raw):
+    """Additive operator registry: {domain: [repository, ...]}. Invalid configuration fails conservative."""
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("not a mapping")
+        out = {}
+        for domain, repos in data.items():
+            if not isinstance(domain, str) or not config.DOMAIN_RE.fullmatch(domain) or not isinstance(repos, list):
+                raise ValueError("invalid publisher registry entry")
+            if not all(isinstance(repo, str) and repo in SIBLINGS for repo in repos):
+                raise ValueError("unknown publisher")
+            out[_dom(domain)] = frozenset(repos)
+        return out
+    except (ValueError, TypeError):
+        log("[coord] invalid INDEX_ENGINE_COORD_EXPECTED registry; treating missing publishers as unknown")
+        return None
+
+
 def _expected(repo, dom, today):
-    """True when this sibling published a trusted file for the domain within EXPECT_DAYS (this process's memory,
-    loaded from and saved to the database by load_seen/save_seen)."""
+    """Explicit registry or recent trusted history."""
+    configured = _configured_publishers(os.environ.get("INDEX_ENGINE_COORD_EXPECTED", ""))
+    if configured is None or repo in configured.get(dom, ()):
+        return True
+    if repo == "douphealth/aeo-optimization" and dom in _EXPECTED_AEO:
+        return True
     with _lock:
         last = _seen.get(f"{repo}|{dom}")
     if not last:

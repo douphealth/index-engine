@@ -117,6 +117,29 @@ class Lease:
             self.dash.set_fence(None, None)
 
 
+def lease_request(dash, ttl_s=TTL_S):
+    """Acquire initially; renew only the original fence for a restored hosted job.
+
+    A lapsed fence is a different state lineage, even with the same runner ID.
+    """
+    rid, kind = runner_id(), runner_kind()
+    original = os.environ.get("INDEX_ENGINE_RUNNER_FENCE") if kind == "hosted" else None
+    if original is None:
+        return dash.lease("acquire", {"runner_id": rid, "kind": kind, "ttl_s": ttl_s})
+    try:
+        fence = int(original)
+    except (TypeError, ValueError):
+        fence = 0
+    if fence <= 0:
+        return 400, {"ok": False, "why": "invalid original hosted fence"}
+    status, body = dash.lease("renew", {"runner_id": rid, "fence": fence, "ttl_s": ttl_s})
+    if status == 200 and isinstance(body, dict) and body.get("ok"):
+        renewed = body.get("lease") or {}
+        if renewed.get("runner_id") != rid or renewed.get("fence") != fence:
+            return 409, {"ok": False, "why": "original hosted fence was not confirmed"}
+    return status, body
+
+
 def take(dash, settings, ttl_s=TTL_S):
     """Take the runner lease for this tick or run. -> a Lease (check .ok); it becomes CURRENT."""
     global CURRENT
@@ -125,7 +148,7 @@ def take(dash, settings, ttl_s=TTL_S):
     status, body = (None, None)
     if dash is not None:
         try:
-            status, body = dash.lease("acquire", {"runner_id": rid, "kind": kind, "ttl_s": ttl_s})
+            status, body = lease_request(dash, ttl_s)
         except Exception as e:
             status, body = None, {"why": f"{type(e).__name__}: {str(e)[:120]}"}
     if status == 200 and isinstance(body, dict) and body.get("ok"):
@@ -135,7 +158,7 @@ def take(dash, settings, ttl_s=TTL_S):
         CURRENT = Lease(True, fence=lease["fence"], dash=dash, ttl_s=ttl_s, primary=body.get("primary"),
                         previous=prev, hosted_policy=hosted_policy).start()
         log(f"[runner] {rid} ({kind}) holds the runner lease, fence {lease['fence']}"
-            + ("" if body.get("primary") else " as the standby: the primary has not run for 30 minutes"))
+            + (" as the standby: the primary has not run for 30 minutes" if body.get("primary") is False else ""))
         return CURRENT
     if status == 409:
         holder = (body or {}).get("holder") or {}
