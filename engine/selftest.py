@@ -98,6 +98,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, '<?xml version="1.0"?><rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel>'
                                    f'<title>Test Plants</title><atom:link rel="hub" href="{base}/hub"/>{items}</channel></rss>',
                               "application/rss+xml")
+        if p == "/wp-json/aeo/v1/ping":                # the AEO helper: link saves keep the modified date
+            return self._send(200, json.dumps({"version": 4, "features": ["keep_modified"]}), "application/json")
         if p.startswith("/wp-json/wp/v2/"):
             return self.wp_get(base, p, parse_qs(u.query))
         if p == "/redirect-me/":

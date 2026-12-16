@@ -1001,6 +1001,16 @@ def _apply_one(db, lk, wpc, auto=False):
         bk.write_text(json.dumps({"link": lk, "post": loc, "raw_before": raw}, ensure_ascii=False), encoding="utf-8")
         try:
             wpc.update(loc[0], loc[1], new, expect=raw, keep_modified=True, url=lk["source"])
+        except wp.DateWouldMove:
+            return False, ("not applied: this site has no helper that keeps the post's modified date, and one link is not "
+                           "a reason to re-date a post (sitemap lastmod churn); nothing was saved")
+        except wp.DateMoved as e:
+            from . import alerts
+            alerts.add(db, lk["site"], lk["source"], "redate_detected", "high",
+                       f"Adding one internal link moved the post's modified date although the helper was asked to keep it. "
+                       f"{'The link was taken out again' if e.rolled_back else 'The link could NOT be taken out: check the post'}. "
+                       "Link saves on this site should stop until the helper's keep_modified works.")
+            return False, f"the modified date moved; {'rolled back' if e.rolled_back else 'NOT rolled back'} (alert raised)"
         except wp.WriteConflict:
             return False, "the post changed while the link was being added (another editor or engine); nothing was saved"
         after, _ = wpc.raw(*loc)
@@ -1065,7 +1075,10 @@ def _undo(db, lk, wpc, report):
             report(lk["id"], "undone", "the link was already gone", None)
         else:
             new = raw.replace(added, op["anchor"], 1)
-            wpc.update(op["post_id"], op["post_type"], new, expect=raw, keep_modified=True, url=op["source"])
+            # Taking a link back is the owner's request and only lowers risk: it keeps the date where the helper can,
+            # and is not refused where it cannot.
+            keep = "keep_modified" in (getattr(wpc, "helper_features", lambda: frozenset())() or ())
+            wpc.update(op["post_id"], op["post_type"], new, expect=raw, keep_modified=keep, url=op["source"])
             _store_saved(db, op["source"], new)
             purged = purge(db, lk["site"], [op["source"]])
             report(lk["id"], "undone", f"link removed (cache purge: {purged})", None)

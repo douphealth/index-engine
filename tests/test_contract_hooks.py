@@ -182,7 +182,8 @@ class LinkOpsAuto(unittest.TestCase):
         lk = {"id": f"{status:0>16}", "site": "a.example", "source": "https://a.example/s/",
               "target": f"https://a.example/{status}/", "anchor": "anchor words", "status": status}
         reports = []
-        links.apply(self.db, [lk], {}, {"a.example": self.wp}, lambda *a: reports.append(a))
+        links.apply(self.db, [lk], {"link_autopilot": True, "strict_opt_out": ["a.example"]}, {"a.example": self.wp},
+                    lambda *a: reports.append(a))
         self.assertEqual(reports[0][1], "applied", reports)
         return self.db.execute("SELECT l.status, a.auto, l.result FROM link_ops l LEFT JOIN link_auto a ON a.id = l.id "
                                "WHERE l.id=?", (lk["id"],)).fetchone()

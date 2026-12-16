@@ -137,6 +137,17 @@ class WriteUnverified(RuntimeError):
         self.rolled_back = rolled_back
 
 
+class DateWouldMove(WriteConflict):
+    """A save that must keep the post's modified date (keep_modified) on a site whose helper cannot keep it: refused,
+    nothing written. Without the helper every save moves the date, the sitemap lastmod and dateModified, and that
+    manufactured freshness pulls re-audits, re-inspections and IndexNow/Bing resubmissions (P0 re-date churn)."""
+
+
+class DateMoved(WriteUnverified):
+    """keep_modified was asked and the helper said it could, but WordPress moved modified_gmt anyway. The content was
+    taken back when nobody changed the post since (rolled_back=True); the date itself cannot be restored by the API."""
+
+
 def _same(a, b):
     """Compare content without erasing significant internal whitespace (words, pre, code, shortcodes)."""
     return (str(a or "").replace("\r\n", "\n").replace("\r", "\n").strip() ==
@@ -320,10 +331,14 @@ class WPClient:
         if expect is None and coordination.mode() != "off":
             # Without the content it was made from, a save cannot tell whether it would overwrite someone else's change.
             raise WriteConflict(f"{typ}/{pid}: no base content to compare against (expect); nothing was saved")
+        if keep_modified and "keep_modified" not in self.helper_features():
+            raise DateWouldMove(f"{typ}/{pid}: this change must not re-date the post, and {getattr(self, 'site', self.base)} "
+                                "has no helper that keeps the modified date (aeo-engine-helper keep_modified); nothing was saved")
+        mod_before = None
         try:
             with sharedlocks.guard(url, expect) as g:
                 if expect is not None:
-                    now, _ = self.raw(pid, typ)
+                    now, mod_before = self.raw(pid, typ)
                     link = getattr(self, "_links", {}).get((typ, pid))
                     if url and link and not same_page(norm(link), url):
                         raise WriteConflict(f"{typ}/{pid} is {link}, not {url}: the post id no longer names that page; "
@@ -342,9 +357,39 @@ class WPClient:
                     raise sharedlocks.Refused(f"{blocked}; nothing was saved")
                 out = self._call("POST", f"{typ}/{pid}", json=body)
                 self._verify(pid, typ, raw, expect, out, keep_modified, guard=g)
+                if keep_modified and mod_before:
+                    self._verify_date(pid, typ, raw, expect, out, mod_before, guard=g)
                 return out
         except sharedlocks.Refused as e:
             raise LockRefused(str(e)) from None
+
+    def _verify_date(self, pid, typ, sent, before, out, mod_before, guard=None):
+        """keep_modified: the post's modified_gmt must be what it was before the save. If it moved, the content is
+        put back (only while the post still holds exactly what was sent) and DateMoved is raised for an alert."""
+        from . import runner
+        mod_after = out.get("modified_gmt") if isinstance(out, dict) else None
+        if not mod_after:
+            try:
+                _, mod_after = self.raw(pid, typ)
+            except Exception:
+                mod_after = None
+        if not mod_after or str(mod_after) == str(mod_before):
+            return
+        rolled = False
+        try:
+            now, _ = self.raw(pid, typ)
+            if _same(now, sent) and before is not None and not runner.writes_blocked():
+                if guard is not None:
+                    guard.check()
+                self._call("POST", f"{typ}/{pid}", json={"content": before, "aeo_keep_modified": True})
+                back, _ = self.raw(pid, typ)
+                rolled = _same(back, before)
+        except Exception as e:
+            log(f"[wp] {typ}/{pid}: rollback after a moved date failed: {type(e).__name__}")
+        log(f"[wp] {typ}/{pid}: modified date moved {mod_before} -> {mod_after} despite keep_modified; "
+            f"content {'rolled back' if rolled else 'NOT rolled back'}")
+        raise DateMoved(f"{typ}/{pid}: WordPress moved the modified date ({mod_before} -> {mod_after}) although "
+                        f"keep_modified was asked; content {'rolled back' if rolled else 'left as saved'}", rolled_back=rolled)
 
     def _verify(self, pid, typ, sent, before, out, keep_modified, guard=None):
         """Verify the stored content. A missing edit-context response requires a read, not a success assumption.

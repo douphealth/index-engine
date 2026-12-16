@@ -1174,6 +1174,8 @@ const ALERT_TITLE = {
   engine_update_rejected: () => "An engine update was rejected", upload_incomplete: () => "An upload was incomplete",
   equity_at_risk: () => "Pages with search history are out of search", content_churn: () => "Something keeps rewriting posts",
   rankings_collapsed: () => "Rankings collapsed (retired check)",
+  redate_detected: () => "A link save re-dated a post", noindex_incident: () => "Noindex incident: pages flipped to noindex",
+  engine_rules_unexplained: () => "Noindex rules the engine did not set",
   database_damaged: () => "The engine's database needs a look",
 };
 const GOOD_TITLE = { newly_indexed: "pages newly indexed", unblocked: "pages indexable again", pages_unblocked: "pages indexable again",

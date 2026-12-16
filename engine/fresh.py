@@ -296,6 +296,8 @@ def _new_items(db, site, meta, found, waiting):
     host = urlsplit(meta.get("base") or config.site_base(site)).netloc
     have = {r["url"]: parse_ts(r["lastmod"]) for r in db.execute("SELECT url, lastmod FROM urls WHERE site=?", (site,))}
     trusted, now = sitemaps.lastmod_trusted(meta), now_iso()
+    from .submit import engine_touched
+    ours = engine_touched(db, site)                 # a lastmod the engine's own save moved is not a fresh change
     items = {x[0]: x for x in waiting}
     for loc, lastmod in found.items():
         url, lm = norm(loc), parse_ts(lastmod)
@@ -303,6 +305,8 @@ def _new_items(db, site, meta, found, waiting):
             continue
         if url in have and not (trusted and lm and have[url] and lm > have[url]):
             continue
+        if url in have and url in ours and have[url] and (parse_ts(ours[url]) or have[url]) >= have[url]:
+            continue                                # moved by the engine's own save (P0 re-date churn): not re-audited
         items[url] = (url, "page", lm.isoformat() if lm else now, None)
     cap = min(config.AUDIT_SITE_MAX.get(site, SITEMAP_ITEMS_DEFAULT), SITEMAP_ITEMS_DEFAULT)   # a tick stays light
     ordered = sorted(items.values(), key=lambda x: (x[2], x[0]), reverse=True)
