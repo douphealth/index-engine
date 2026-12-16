@@ -303,14 +303,16 @@
     const live = sites.filter((s) => !disabled.has(s.site));
     const autonomous = setting(state, "autonomous", false) === true;
     const strictIncluded = autonomous && setting(state, "autonomous_strict_sites", false) === true;
-    const linkAutopilot = autonomous || setting(state, "link_autopilot", true) !== false;
-    const strict = (site) => STRICT_SITES.includes(site) && !strictIncluded;
+    const linkAutopilot = autonomous || setting(state, "link_autopilot", false) === true;
+    const strict = (site) => STRICT_SITES.includes(site) && !strictIncluded;   // one click per change (own rules)
+    const optOut = setting(state, "strict_opt_out", []);
+    const optedOut = (site) => Array.isArray(optOut) && optOut.includes(site);   // no auto work until named (P0 pacing)
     return {
       summary, state, now, disabled, sites, live, liveSet: new Set(live.map((s) => s.site)),
       engine: engineStatus(state, now), daily: dailyRunStatus(state.runs, state.settings, now), data: dataFreshness(summary, now),
       alerts: openAlerts(state), autonomous, strict,
-      cleanAuto: (site) => autonomous && !strict(site),
-      linkAuto: (site) => linkAutopilot && !strict(site),
+      cleanAuto: (site) => autonomous && !strict(site) && optedOut(site),
+      linkAuto: (site) => linkAutopilot && !strict(site) && optedOut(site),
       paused: setting(state, "submit_paused", false) === true,
     };
   }

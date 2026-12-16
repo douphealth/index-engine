@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from . import config, sharedlocks, util
+from . import config, pacing, sharedlocks, util
 from .util import log, norm, now_iso
 
 MIN_AGE_DAYS = 120
@@ -350,6 +350,7 @@ def apply(db, items, settings, clients, report, undo_only=False):
     for r in db.execute("SELECT site FROM prune_ops WHERE status='applied' AND julianday('now') - julianday(applied_at) < 1"):
         done[r["site"]] += 1
     ready, touched = {}, set()
+    pace = pacing.Gate(db, settings, "prunes")       # an approved prune is a touch: Approve-all trickles at the budget
     for it in items:
         site, wpc = it["site"], clients.get(it["site"])
         if it["status"] not in ("approved", "undo") or (undo_only and it["status"] != "undo"):
@@ -369,7 +370,7 @@ def apply(db, items, settings, clients, report, undo_only=False):
         if why:
             report(it["id"], "failed", why, None)
             continue
-        if done[site] >= cap:
+        if done[site] >= cap or not pace.allow(site):
             continue
         if site not in ready:
             ready[site] = install_helper(wpc)
@@ -381,6 +382,7 @@ def apply(db, items, settings, clients, report, undo_only=False):
         report(it["id"], "applied" if ok else "failed", msg, now_iso() if ok else None)
         if ok:
             done[site] += 1
+            pace.note(site)
             touched.add(site)
     db.commit()
     return touched

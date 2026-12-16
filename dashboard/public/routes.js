@@ -463,7 +463,7 @@ function viewPlan(params) {
   for (const l of S.st.links) (byTarget[l.target] ||= []).push(l);
   // The link autopilot searches every page's text for a natural anchor daily, so a page it has not ruled out is its
   // job, not the owner's. Kept: pages it searched and found no anchor for, and pages on sites it does not touch.
-  const autopilot = (site) => (setting("autonomous", false) === true || setting("link_autopilot", true) !== false) && !isStrict(site);
+  const autopilot = (site) => (setting("autonomous", false) === true || setting("link_autopilot", false) === true) && !noAutoWork(site);
   const retried = (a) => a.action === "add_links" && !(byTarget[a.url] || []).length && a.anchor_status !== "no_anchor" && autopilot(a.site);
   const acts = (S.summary.actions || []).filter((a) => !pruned.has(a.url));
   const left = acts.filter(retried);
@@ -533,7 +533,7 @@ function viewLinks(params) {
   const cap = QUEUES.link.cap();
   const paused = setting("submit_paused", false);
   const pausedSites = new Set([...(setting("sites_disabled", []) || []), ...(setting("writes_paused_sites", []) || [])]);
-  const autopilot = setting("link_autopilot", true);
+  const autopilot = setting("link_autopilot", false) === true;
 
   // What the engine will do with approved links: per site, `cap` in any 24 hours, oldest approval first.
   const slotsOf = () => {
@@ -869,12 +869,16 @@ function viewSettings() {
   const hidden = box("run_hidden", true);          // on unless turned off; the engine reads it the same way (api/engine/state)
   const retry = form.input("google_retry", { type: "checkbox", checked: setting("google_retry", true) !== false }, chk);
   const autonomous = box("autonomous", false);
-  const strictSites = box("autonomous_strict_sites", false);
+  const optOut = form.input("strict_opt_out", { type: "text", placeholder: "none: every site is strict",
+    value: (Array.isArray(setting("strict_opt_out", [])) ? setting("strict_opt_out", []) : []).join(", ") },
+    (el) => el.value.split(/[\s,]+/).map((x) => x.trim().toLowerCase()).filter(Boolean));
+  const touchBudget = number("touches_per_site_per_week", 3, 0, 4);
+  const touchGap = number("touch_spacing_hours", 48, 48, 336);
   const cleanCap = number("cleanups_per_site_per_day", 10, 0, 30);
   const pruneCap = number("prunes_per_site_per_day", 25, 0, 100);
   const holdPct = number("holdout_pct", 10, 0, 30);
   const linkCap = number("links_per_site_per_day", 5, 0, 10);
-  const autopilot = form.input("link_autopilot", { type: "checkbox", checked: setting("link_autopilot", true) !== false }, chk);
+  const autopilot = box("link_autopilot", false);   // off unless turned on (P0 pacing, 16 Dec 2026)
   const autoUpdate = form.input("auto_update", { type: "checkbox", checked: setting("auto_update", true) !== false }, chk);
   const notifyOn = form.input("notify_enabled", { type: "checkbox", checked: setting("notify_enabled", true) !== false }, chk);
   const kindsNow = setting("notify_kinds", null);
@@ -920,17 +924,19 @@ function viewSettings() {
       save()),
     h("div", { class: "card stack" }, h("h2", { text: "Autonomous mode" }),
       h("label", { class: "chk" }, autonomous, "Apply proposed internal links and content cleanups without waiting for my approval"),
-      h("div", { class: "muted tiny", text: "Within the daily caps below. Each change is backed up, verified in WordPress and on the live page, logged, and can be undone. " +
+      h("div", { class: "muted tiny", text: "Within the weekly budget and the daily caps below. Each change is backed up, verified in WordPress and on the live page, logged, and can be undone. " +
         "Per site, until one cleanup is confirmed gone from the live page, at most one autonomous cleanup runs a day; two failures in a row stop autonomous cleanups on that site for 24 hours and raise an urgent alert. " +
         "It never noindexes, redirects, merges or deletes pages (prunes always wait for you), and never writes text." }),
-      h("label", { class: "chk" }, strictSites, "Include gearuptofit (its AGENTS.md asks for your click on every change; tick only if you are overriding that rule)"),
+      field("Sites opted out of strict treatment (comma-separated)", optOut, "Every site is strict until you name it here: no autopilot link and no Autonomous cleanup without your click. Approved changes still apply within the weekly budget."),
+      field("Changes per site per week, links + cleanups + prunes together (max 4)", touchBudget, "One budget for every change the engine makes to a site. Your gate is 2-3 a week; 0 pauses all changes."),
+      field("Hours between two changes on one site (at least 48)", touchGap, "A second change on the same site waits at least this long."),
       field("Cleanups applied per site per day (max 30)", cleanCap, "Cleanups beyond this wait for the next day. Each one saves and re-dates a post. 0 pauses cleanups."),
       field("Prunes applied per site per day (max 100)", pruneCap, "Noindex and 301 rules from the prune queue. They never apply without your approval, even in Autonomous mode; this only spreads approved ones over days. 0 pauses them."),
       field("Control group: share of pages held back (0 to 30%)", holdPct, "A fixed share of the pages a link or cleanup could go to waits 31 days, so Results can show what the change itself does. 0 switches the experiment off."),
       save()),
     h("div", { class: "card stack" }, h("h2", { text: "Internal links" }),
       field("Links applied per site per day (max 10)", linkCap, "Approved links beyond this wait for a free slot. Keep it low: your portfolio guardrails forbid bulk edits, and every saved post is re-dated. 0 pauses link changes."),
-      h("label", { class: "chk" }, autopilot, "Link autopilot: apply the best-ranked link proposals without waiting for approval (always on in Autonomous mode; gearuptofit only if included above)"),
+      h("label", { class: "chk" }, autopilot, "Link autopilot: apply the best-ranked link proposals without waiting for approval (off by default; only on sites opted out of strict treatment above)"),
       h("div", { class: "muted tiny", text: "Every applied link is backed up, verified on the live page, logged, and can be undone from the Links page." }),
       save()),
     notifications,

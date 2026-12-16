@@ -27,6 +27,11 @@ const VALIDATE = {
   cleanups_per_site_per_day: (v) => Number.isInteger(v) && v >= 0 && v <= 30,
   prunes_per_site_per_day: (v) => Number.isInteger(v) && v >= 0 && v <= 100,
   holdout_pct: (v) => Number.isInteger(v) && v >= 0 && v <= 30,
+  // One weekly touch budget per site shared by links, cleanups and prunes, 48 h apart at least (engine/pacing.py).
+  touches_per_site_per_week: (v) => Number.isInteger(v) && v >= 0 && v <= 4,
+  touch_spacing_hours: (v) => Number.isInteger(v) && v >= 48 && v <= 336,
+  // Every site is strict (owner's click on every change) until named here.
+  strict_opt_out: siteList(50),
   autonomous: isBool,
   // Websites added from the dashboard (plain domain names); the engine adds them to its site list on the next tick.
   sites_extra: (v) => Array.isArray(v) && v.length <= 100 && v.every((s) => typeof s === "string" && DOMAIN_RE.test(s)),

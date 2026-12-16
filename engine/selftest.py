@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
 
-from . import (audit, bing, brain, config, dashboard, discover, fresh, google, links, model, queries, recovery, report, sitemaps, store,
+from . import (audit, bing, brain, config, dashboard, discover, fresh, google, links, model, pacing, queries, recovery, report, sitemaps, store,
                submit, traffic, triage, util, wp)
 
 KEY = "abcdef1234567890abcdef1234567890"
@@ -647,10 +647,8 @@ def _main():
     other = dict(lk, id="0123456789abcdef", target=base + "/orphan/", anchor="beginners")
     links.apply(db, [other], {"links_per_site_per_day": 1}, {base: wpc}, rep)
     check(len(reports) == n_rep, "the daily per-site link cap is respected")
-    links.STRICT_SITES.add(base)
     links.apply(db, [dict(other, status="proposed")], {"links_per_site_per_day": 5, "link_autopilot": True}, {base: wpc}, rep)
-    links.STRICT_SITES.discard(base)
-    check(len(reports) == n_rep, "autopilot never applies an unapproved link on a strict site")
+    check(len(reports) == n_rep, "autopilot never applies an unapproved link on a strict site (every site by default)")
     links.apply(db, [dict(lk, status="undo")], {}, {base: wpc}, rep)
     check(reports[-1][1] == "undone" and f'href="{lk.get("target")}"' not in RAW["/good-indexed/"],
           "undo removes exactly the added link")
@@ -675,6 +673,7 @@ def _main():
     (tmp / "cf-token.txt").write_text("Index Engine token: selftest-cf-token-123", encoding="utf-8")
     config.CF_TOKEN_FILE = tmp / "cf-token.txt"
     real_requests, links.requests = links.requests, FakeCF()
+    real_gate, pacing.gate = pacing.gate, (lambda *a, **k: (True, ""))   # the re-apply below is not a new touch to pace
     try:
         links.apply(db, [lk], {"links_per_site_per_day": 5}, {base: wpc}, rep)
         msg = reports[-1][2]
@@ -701,6 +700,7 @@ def _main():
               and len([c for c in links.requests.calls if c[0] == "POST"]) == len(purges) + 1, "undo also purges the page")
     finally:
         links.requests = real_requests
+        pacing.gate = real_gate
         config.CF_TOKEN_FILE = tmp / "no-token.txt"
 
     # ---- fresh-content autopilot

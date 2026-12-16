@@ -17,14 +17,20 @@ async function state(db, headers = {}) {
 
 const hex = (n) => n.toString(16).padStart(16, "0");
 
-test("link autopilot is on when never set: the engine gets proposed links, never for strict sites", async () => {
+test("link autopilot is OFF when never set, and on only for sites opted out of strict treatment by name", async () => {
   const db = database();
   try {
     proposal(db, "a".repeat(16), "plantastichaven.com", "proposed");
     proposal(db, "b".repeat(16), "gearuptofit.com", "proposed");
     proposal(db, "c".repeat(16), "gearuptofit.com", "approved");
-    const s = await state(db);
-    assert.equal(s.settings.link_autopilot, true);
+    let s = await state(db);
+    assert.equal(s.settings.link_autopilot, false);
+    assert.deepEqual(s.links.map((l) => l.id), ["c".repeat(16)]);
+    setting(db, "link_autopilot", true);
+    s = await state(db);
+    assert.deepEqual(s.links.map((l) => l.id), ["c".repeat(16)], "every site is strict until named");
+    setting(db, "strict_opt_out", ["plantastichaven.com"]);
+    s = await state(db);
     assert.deepEqual(s.links.map((l) => l.id).sort(), ["a".repeat(16), "c".repeat(16)]);
   } finally { db.sql.close(); }
 });
@@ -107,22 +113,29 @@ test("cleanups: only approved ones reach the engine until Autonomous mode is swi
     assert.deepEqual(s.cleanups.map((c) => c.id), ["3".repeat(16)]);
     setting(db, "autonomous", true);
     s = await state(db);
-    assert.deepEqual(s.cleanups.map((c) => c.id).sort(), ["1".repeat(16), "3".repeat(16)]);   // strict site still left out
+    assert.deepEqual(s.cleanups.map((c) => c.id), ["3".repeat(16)]);                          // every site strict
+    setting(db, "strict_opt_out", ["plantastichaven.com"]);
+    s = await state(db);
+    assert.deepEqual(s.cleanups.map((c) => c.id).sort(), ["1".repeat(16), "3".repeat(16)]);   // gearuptofit not named
   } finally { db.sql.close(); }
 });
 
-test("Autonomous mode implies the link autopilot and includes strict sites only when the owner opts them in", async () => {
+test("Autonomous mode implies the link autopilot and includes a site only when the owner names it", async () => {
   const db = database();
   try {
     setting(db, "link_autopilot", false);
     setting(db, "autonomous", true);
+    setting(db, "strict_opt_out", ["plantastichaven.com"]);
     proposal(db, "a".repeat(16), "plantastichaven.com", "proposed");
     proposal(db, "b".repeat(16), "gearuptofit.com", "proposed");
     cleanupRow(db, "2".repeat(16), "gearuptofit.com", "proposed");
     let s = await state(db);
     assert.equal(s.settings.link_autopilot, true);
     assert.deepEqual(s.links.map((l) => l.id), ["a".repeat(16)]);
-    setting(db, "autonomous_strict_sites", true);
+    setting(db, "autonomous_strict_sites", true);                       // the old switch no longer opts anything out
+    s = await state(db);
+    assert.deepEqual(s.links.map((l) => l.id), ["a".repeat(16)]);
+    setting(db, "strict_opt_out", ["plantastichaven.com", "gearuptofit.com"]);
     s = await state(db);
     assert.deepEqual(s.links.map((l) => l.id).sort(), ["a".repeat(16), "b".repeat(16)]);
     assert.deepEqual(s.cleanups.map((c) => c.id), ["2".repeat(16)]);
@@ -134,6 +147,7 @@ test("autonomous cleanups come in per-site windows: a big site cannot crowd out 
   try {
     setting(db, "autonomous", true);
     setting(db, "sites_disabled", ["paused.example"]);
+    setting(db, "strict_opt_out", ["big.example", "small.example", "owner.example", "paused.example"]);
     let n = 0;
     for (let i = 0; i < 99; i++) cleanupRow(db, hex(++n), "big.example", "proposed", 5000 + i);                // site A
     for (let i = 0; i < 7; i++) cleanupRow(db, hex(++n), "small.example", "proposed", 10 + i);                // site B
@@ -149,7 +163,7 @@ test("autonomous cleanups come in per-site windows: a big site cannot crowd out 
     assert.ok(by("big.example").length <= 30 && by("big.example").length > 0);
     const words = (id) => db.sql.prepare("SELECT words FROM cleanup_proposals WHERE id = ?").get(id).words;
     assert.equal(Math.min(...by("big.example").map((c) => words(c.id))), 5000 + 99 - 30, "the site's 30 biggest");
-    setting(db, "autonomous_strict_sites", true);
+    setting(db, "strict_opt_out", ["big.example", "gearuptofit.com"]);
     assert.equal((await state(db)).cleanups.filter((c) => c.site === "gearuptofit.com").length, 4);
   } finally { db.sql.close(); }
 });
@@ -170,6 +184,8 @@ test("the link autopilot takes at most 10 per site, best gain first, and skips p
   try {
     setting(db, "sites_disabled", ["paused.example"]);
     setting(db, "writes_paused_sites", ["hold.example"]);
+    setting(db, "link_autopilot", true);
+    setting(db, "strict_opt_out", ["big.example", "small.example", "paused.example", "hold.example"]);
     let n = 0;
     for (let i = 0; i < 25; i++) proposal(db, hex(++n), "big.example", "proposed", 100 + i);
     for (let i = 0; i < 3; i++) proposal(db, hex(++n), "small.example", "proposed", 1 + i);

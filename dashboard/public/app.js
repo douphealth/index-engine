@@ -561,7 +561,10 @@ function rowButtons(kind, status) {
     failed: [["approve", "Retry", "primary"], ["reject", keep, ""]], applied: [["undo", "Undo", ""]], undo_failed: [["undo", "Retry undo", "primary"]],
     rejected: [["reopen", "Reopen", ""]], undone: [["reopen", "Reopen", ""]] })[status] || [];
 }
+// One-at-a-time approval: sites whose own rules ask for a click on every change (gearuptofit AGENTS.md).
 const isStrict = (site) => IndexGuide.STRICT_SITES.includes(site) && !(setting("autonomous", false) === true && setting("autonomous_strict_sites", false) === true);
+// No autopilot or Autonomous work: every site until the owner opts it out by name (engine/pacing.py strict, P0 16 Dec 2026).
+const noAutoWork = (site) => { const o = setting("strict_opt_out", []); return !(Array.isArray(o) && o.includes(site)); };
 const pcNote = () => (engineStatus().cls === "bad" ? "your PC is off or asleep, so it happens when it is back" : "your PC picks it up within 10 minutes");
 
 /** Send one owner decision for many rows, in slices. Rows that moved are updated here; anything unexpected reloads. */
