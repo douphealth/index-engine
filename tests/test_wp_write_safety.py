@@ -60,12 +60,31 @@ class UpdateTest(unittest.TestCase):
         self.assertEqual((method, url), ("POST", f"https://{S}/wp-json/wp/v2/posts/7"))
         self.assertEqual(c.s.request.call_args[1]["json"], {"content": "<p>new</p>"})
 
-    def test_keep_modified_only_where_the_helper_offers_it(self):
-        for helper, sent in ((["keep_modified", "seo_meta"], True), (["seo_meta"], False), (None, False)):
+    def test_keep_modified_save_is_refused_without_the_helper(self):
+        """P0 re-date churn: a save that must keep the date is never sent where the date would move."""
+        c = client(["keep_modified", "seo_meta"])
+        c.update(7, "posts", "<p>new</p>", keep_modified=True)
+        self.assertTrue(c.s.request.call_args[1]["json"].get("aeo_keep_modified"))
+        for helper in (["seo_meta"], None):
             c = client(helper)
-            c.update(7, "posts", "<p>new</p>", keep_modified=True)
-            body = c.s.request.call_args[1]["json"]
-            self.assertEqual(body.get("aeo_keep_modified", False), sent, helper)
+            with self.assertRaises(wp.DateWouldMove):
+                c.update(7, "posts", "<p>new</p>", keep_modified=True)
+            c.s.request.assert_not_called()
+
+    def test_moved_date_is_rolled_back_and_raised(self):
+        c = client(["keep_modified"])
+        posts = {"raw": BODY, "mod": "2026-12-01T00:00:00"}
+
+        def request(method, url, **kw):
+            if method == "POST":
+                posts["raw"], posts["mod"] = kw["json"]["content"], "2026-12-16T07:00:00"
+            return Resp(200, {"id": 7, "content": {"raw": posts["raw"]}, "modified_gmt": posts["mod"]})
+        c.s.request.side_effect = request
+        with patch.object(wp.WPClient, "raw", lambda self, pid, typ: (posts["raw"], posts["mod"])):
+            with self.assertRaises(wp.DateMoved) as e:
+                c.update(7, "posts", "<p>new</p>", expect=BODY, keep_modified=True)
+        self.assertTrue(e.exception.rolled_back)
+        self.assertEqual(posts["raw"], BODY)
 
     def test_no_keep_modified_unless_asked(self):
         c = client(["keep_modified"])
@@ -97,6 +116,9 @@ class FakeWP:
         if self.edit and self.reads == 1:
             self.post = self.edit                      # another engine saves right after our read
         return out, "2026-12-01T00:00:00"
+
+    def helper_features(self):
+        return frozenset({"keep_modified"})
 
     def update(self, pid, typ, raw, expect=None, keep_modified=False, url=None):
         self.urls = getattr(self, "urls", []) + [url]

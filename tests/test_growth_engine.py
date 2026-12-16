@@ -1,14 +1,15 @@
-"""Growth engine (Dec 2026): search equity at risk, noindex source, content churn, recorded interventions, DataforSEO."""
+"""Growth engine (Dec 2026): search equity at risk, noindex source, content churn, recorded interventions, forbidden DataForSEO."""
 import datetime as dt
 import json
 import sqlite3
 import tempfile
 import time
+import os
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from engine import alerts, churn, config, dataforseo, equity, interventions, ledger, store
+from engine import alerts, churn, config, equity, interventions, ledger, store
 
 S = "site.example"
 UTC = dt.timezone.utc
@@ -289,51 +290,22 @@ class InterventionTests(unittest.TestCase):
         self.assertNotIn("others_saved", out["28"]["google"])
 
 
-# ---------------------------------------------------------------- DataforSEO
+# ---------------------------------------------------------------- DataForSEO is forbidden
 
-ANSWER = {"cost": 0.0102, "tasks": [{"status_code": 20000, "cost": 0.0102, "result": [{"items": [
-    {"year": 2026, "month": m, "metrics": {"organic": {"count": c, "pos_1": 1, "pos_2_3": 2, "pos_4_10": 3, "etv": 12.5}}}
-    for m, c in ((1, 90), (2, 95), (3, 100), (4, 100), (5, 104), (6, 40), (7, 10), (8, 0), (9, 0), (10, 2), (11, 1))]}]}]}
+class ForbiddenSpendTests(unittest.TestCase):
+    """The owner's hard rule: no DataForSEO in the engine. The module is gone and startup refuses its credentials."""
+    def test_module_is_gone(self):
+        import importlib.util
+        self.assertIsNone(importlib.util.find_spec("engine.dataforseo"))
 
-
-class DataforseoTests(unittest.TestCase):
-    def test_parse(self):
-        rows, cost = dataforseo.parse(ANSWER)
-        self.assertEqual(rows[0], ("2026-01", 90, 3, 6, 12.5))
-        self.assertEqual(cost, 0.0102)
-        with self.assertRaises(RuntimeError):
-            dataforseo.parse({"tasks": [{"status_code": 40100, "status_message": "auth"}]})
-
-    def test_no_credentials_no_call(self):
-        with mock.patch.object(dataforseo, "credentials", return_value=None):
-            sess = mock.Mock()
-            self.assertEqual(dataforseo.pull(new_db(), [S], session=sess), 0)
-            sess.post.assert_not_called()
-
-    def test_pull_budget_and_collapse_alert(self):
-        db = new_db()
-        sess = mock.Mock()
-        sess.post.return_value = Resp(200, body=ANSWER)
-        with mock.patch.object(dataforseo, "credentials", return_value=("login-x", "secret-pw")), \
-                mock.patch.object(dataforseo, "_month", return_value="2026-12"), \
-                mock.patch.object(config, "DATAFORSEO_MONTHLY_USD", 0.025):    # one reservation (0.02) fits, two do not
-            self.assertEqual(dataforseo.pull(db, [S, "two.example", "three.example"], session=sess), 1)
-            self.assertEqual(sess.post.call_count, 1)                 # the second site would pass the cap: first stops
-            self.assertAlmostEqual(dataforseo.spent(db), 0.0102)
-            args = sess.post.call_args
-            self.assertEqual(args.kwargs["json"][0]["target"], S)
-            dataforseo.raise_alerts(db, [S])
-            v = dataforseo.verdict(db, S)
-        self.assertEqual((v["latest"], v["peak"], v["peak_month"]), (1, 104, "2026-05"))
-        a = db.execute("SELECT * FROM alerts WHERE kind='rankings_collapsed'").fetchone()
-        self.assertIn("third-party sample", a["message"])
-
-    def test_current_partial_month_is_not_compared(self):
-        db = new_db()
-        db.executemany("INSERT INTO rank_history(site, month, keywords) VALUES(?,?,?)",
-                       [(S, "2026-09", 100), (S, "2026-10", 100), (S, "2026-11", 100), (S, "2026-12", 0)])
-        with mock.patch.object(dataforseo, "_month", return_value="2026-12"):
-            self.assertEqual(dataforseo.verdict(db, S)["latest"], 100)
+    def test_startup_refuses_credentials(self):
+        import indexengine
+        clean = {k: v for k, v in os.environ.items() if k not in config.FORBIDDEN_CREDENTIAL_ENV}
+        with mock.patch.object(config, "FORBIDDEN_CREDENTIAL_FILES", ()):
+            with mock.patch.dict("os.environ", dict(clean, DATAFORSEO_LOGIN="x"), clear=True):
+                self.assertEqual(indexengine.forbidden_spend(), ["$DATAFORSEO_LOGIN"])
+            with mock.patch.dict("os.environ", clean, clear=True):
+                self.assertEqual(indexengine.forbidden_spend(), [])
 
 
 if __name__ == "__main__":

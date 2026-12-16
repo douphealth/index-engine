@@ -15,10 +15,11 @@ Rules this module keeps:
   * a contradiction (Google's verdict older than other evidence) is acted on by a re-inspection, which is a read
     (google.inspection_candidates), never by a submission;
   * a submission never counts as indexed;
-  * the engine never guesses intent: a noindex is intentional only with an approved prune, the owner's documented
-    exclusion, or a standing exclusion the sitemap agrees with; a recent unexplained one goes to the owner, and so does
-    a recent one on a page with clicks on a site with a documented exclusion. An intentional exclusion that still earns
-    clicks is low confidence and asks the owner to confirm it.
+  * the engine never guesses intent: a noindex is intentional only with an applied, owner-approved prune or an owner
+    attestation at most 90 days old (engine/incident.py; since 16 Dec 2026 age alone never makes it intentional: an
+    old unexplained one is NOINDEX_UNATTESTED, technical); a recent unexplained one goes to the owner, and so does a
+    recent one on a page with clicks even when attested. An intentional exclusion that still earns clicks is low
+    confidence and asks the owner to confirm it.
 
 Classes: technical | intentional | insufficient | content | indexed_ok. The causes and the thresholds come from the
 indexation audit of 3 Dec 2026 (10,977 URLs)."""
@@ -27,7 +28,7 @@ import json
 from collections import Counter, defaultdict
 from urllib.parse import urlsplit
 
-from . import config, crawl
+from . import config, crawl, incident
 from .google import state_of
 from .triage import BLOCKERS, FAILED_ANSWERS, KNOWN_BUCKETS, passing_outage, site_judgment
 from .util import log, parse_ts
@@ -38,7 +39,8 @@ CAUSES = {
     "indexed_ok": ("INDEXED_CONFIRMED", "INDEXED_BY_IMPRESSIONS"),
     "intentional": ("PRUNED_WITH_APPROVAL", "OWNER_NOINDEX", "STANDING_NOINDEX", "DOCUMENTED_REDIRECT", "MERGED_BY_REDIRECT",
                     "CANONICAL_ELSEWHERE", "ROBOTS_BLOCKED", "NOT_HTML"),
-    "technical": ("PAGE_FAILS", "TRANSIENT_FAILURE", "NOINDEX_IN_SITEMAP", "NOINDEX_RECENT_CHANGE", "SITEMAP_LISTS_REDIRECT",
+    "technical": ("PAGE_FAILS", "TRANSIENT_FAILURE", "NOINDEX_IN_SITEMAP", "NOINDEX_RECENT_CHANGE", "NOINDEX_UNATTESTED",
+                  "SITEMAP_LISTS_REDIRECT",
                   "REDIRECT_TO_HOME", "CANONICAL_ELSEWHERE_IN_SITEMAP", "ROBOTS_BLOCKED_IN_SITEMAP", "NOT_HTML_IN_SITEMAP",
                   "FAILURE_FIXED_RECRAWLED", "FAILURE_FIXED_NOT_RECRAWLED", "NOT_IN_SITEMAP", "SITEMAP_NOT_READ",
                   "WEAK_INTERNAL_LINKS"),
@@ -245,7 +247,8 @@ def site_context(db, site, res, now=None, span=None):
             "crawl": fetched, "crawl_last": span[0], "crawl_days": span[1],
             "cover": crawl_cover(db, site, res["rows"], fetched, span),
             "outage": passing_outage(res["rows"], res["buckets"]),
-            "history": history(db, site), "blocks": recent_blocks(db, site), "extra": extras(db, site)}
+            "history": history(db, site), "blocks": recent_blocks(db, site), "extra": extras(db, site),
+            "attest": incident.attestations(now)}
 
 
 def _quality(flags, lift=None):
@@ -365,22 +368,31 @@ def decide(r, flags, x, ctx):
             if r["in_sitemap"]:
                 return out("technical", "NOINDEX_IN_SITEMAP", "high", "Noindexed, yet a sitemap lists it: mixed signals.",
                            "Decide: remove the noindex if it should rank, else drop it from the sitemap.", "audit", equity)
-            # The owner's own prune explains a noindex, except a recent one on a page that still earned clicks: that is
-            # put to the owner like any recent unexplained noindex (a prompt to confirm, never an action) (GR8).
-            if ctx["site"] in OWNER_NOINDEX_SITES and not (recent and clicks):
-                return out("intentional", "OWNER_NOINDEX", "high", f"Noindexed by {OWNER_NOINDEX_SITES[ctx['site']]}; the sitemap leaves it out too.",
+            # A noindex is intentional only with an approved prune (above) or the owner's attestation, at most
+            # incident.ATTEST_MAX_DAYS old (P0, 16 Dec 2026): age alone never makes it intentional, and a hard-coded
+            # "the owner runs a prune here" is not an attestation. A recent one on a page that still earned clicks is
+            # put to the owner even when attested (a prompt to confirm, never an action) (GR8).
+            att = incident.attested(ctx.get("attest"), ctx["site"], url)
+            if att and not (recent and clicks):
+                cause = "OWNER_NOINDEX" if ctx["site"] in OWNER_NOINDEX_SITES else "STANDING_NOINDEX"
+                return out("intentional", cause, "high", f"Noindexed on purpose: the owner attested it on {att['attested_at']}"
+                           + (f" ({att['reason']})" if att["reason"] else "") + "; the sitemap leaves it out too.",
                            NONE, "audit", equity,
-                           [("owner", r["checked_at"], f"This site's owner keeps pages out of Google on purpose: {OWNER_NOINDEX_SITES[ctx['site']]}")])
+                           [("owner", att["attested_at"], f"Owner attestation of {att['attested_at']} (expires after "
+                                                          f"{incident.ATTEST_MAX_DAYS} days)")])
             if recent:
                 return out("technical", "NOINDEX_RECENT_CHANGE", "medium", f"Was indexable, noindexed since {_day(blocked_at)}; "
                            "nothing on record says it was deliberate.",
                            "Confirm the noindex was set on purpose; if not, remove it (check its clicks first).", "audit", equity,
                            [("audit", blocked_at, f"Was indexable before; seen noindexed from {_day(blocked_at)}, with no approved prune")])
-            return out("intentional", "STANDING_NOINDEX", "medium",
-                       "A standing noindex the site's sitemap also omits: the site's own exclusion.", NONE, "audit", equity,
+            known = f" ({OWNER_NOINDEX_SITES[ctx['site']]})" if ctx["site"] in OWNER_NOINDEX_SITES else ""
+            return out("technical", "NOINDEX_UNATTESTED", "medium",
+                       f"Noindexed{known}, with no approved prune and no current owner attestation on record.",
+                       "Remove the noindex if the page should rank; if it is deliberate, attest it in "
+                       "Index-Engine-Noindex-Attestations.json (expires after 90 days).", "audit", equity,
                        [("audit", blocked_at or r["checked_at"],
                          f"Noindexed since {_day(blocked_at)}, over {RECENT_BLOCK_DAYS} days ago" if blocked_at else
-                         "Noindexed whenever the engine read it; no change on record")])
+                         "Noindexed whenever the engine read it; nothing on record says it is deliberate")])
         if b == "REDIRECTS":
             if r["in_sitemap"]:
                 return out("technical", "SITEMAP_LISTS_REDIRECT", "high", f"A sitemap lists it, but it redirects to {r['final_url']}.",
@@ -623,7 +635,7 @@ def site_rollup(db, results, diag):
         if recent >= RECENT_NOINDEX_MIN:
             msgs.append(("fix", f"{recent:,} pages became noindex in the last {RECENT_BLOCK_DAYS} days with nothing on record saying "
                                 "it was deliberate. Confirm it was on purpose; if not, remove the noindex (check each page's "
-                                "clicks first)."))
+                                f"clicks first). {incident.rules_note(db, site)}"))
         out[site] = msgs
     return out
 
@@ -635,6 +647,11 @@ DECISIONS = {
                               lambda n: f"These pages could be found on Google before and were switched to noindex in the last "
                                         f"{RECENT_BLOCK_DAYS} days. Nothing on record (no approved prune) says it was on purpose. "
                                         "Confirm it was deliberate; if not, remove the noindex, checking each page's clicks first."),
+    "NOINDEX_UNATTESTED": (1, 2, "medium", "not estimated: confirm intent first",
+                           lambda n: f"{n:,} {'page is' if n == 1 else 'pages are'} noindexed with nothing on record saying why",
+                           lambda n: "No approved prune and no current owner attestation explains these noindexes. An old "
+                                     "noindex is not a deliberate one. Remove it where the page should rank; where it is "
+                                     "deliberate, attest it (Index-Engine-Noindex-Attestations.json, 90-day expiry)."),
     "NOINDEX_IN_SITEMAP": (1, 2, "medium", "not estimated: confirm intent first",
                            lambda n: f"{n:,} {'page is' if n == 1 else 'pages are'} hidden from Google (noindex) but listed in the sitemap",
                            lambda n: "A noindex tells Google to leave the page out, while the sitemap asks it to index the "

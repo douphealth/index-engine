@@ -561,7 +561,10 @@ function rowButtons(kind, status) {
     failed: [["approve", "Retry", "primary"], ["reject", keep, ""]], applied: [["undo", "Undo", ""]], undo_failed: [["undo", "Retry undo", "primary"]],
     rejected: [["reopen", "Reopen", ""]], undone: [["reopen", "Reopen", ""]] })[status] || [];
 }
+// One-at-a-time approval: sites whose own rules ask for a click on every change (gearuptofit AGENTS.md).
 const isStrict = (site) => IndexGuide.STRICT_SITES.includes(site) && !(setting("autonomous", false) === true && setting("autonomous_strict_sites", false) === true);
+// No autopilot or Autonomous work: every site until the owner opts it out by name (engine/pacing.py strict, P0 16 Dec 2026).
+const noAutoWork = (site) => { const o = setting("strict_opt_out", []); return !(Array.isArray(o) && o.includes(site)); };
 const pcNote = () => (engineStatus().cls === "bad" ? "your PC is off or asleep, so it happens when it is back" : "your PC picks it up within 10 minutes");
 
 /** Send one owner decision for many rows, in slices. Rows that moved are updated here; anything unexpected reloads. */
@@ -1170,7 +1173,9 @@ const ALERT_TITLE = {
   engine_rolled_back: () => "The engine rolled back an update", engine_update_blocked: () => "An engine update is on hold",
   engine_update_rejected: () => "An engine update was rejected", upload_incomplete: () => "An upload was incomplete",
   equity_at_risk: () => "Pages with search history are out of search", content_churn: () => "Something keeps rewriting posts",
-  rankings_collapsed: () => "Rankings collapsed (DataforSEO estimate)",
+  rankings_collapsed: () => "Rankings collapsed (retired check)",
+  redate_detected: () => "A link save re-dated a post", noindex_incident: () => "Noindex incident: pages flipped to noindex",
+  engine_rules_unexplained: () => "Noindex rules the engine did not set",
   database_damaged: () => "The engine's database needs a look",
 };
 const GOOD_TITLE = { newly_indexed: "pages newly indexed", unblocked: "pages indexable again", pages_unblocked: "pages indexable again",

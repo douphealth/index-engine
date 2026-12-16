@@ -1149,9 +1149,9 @@ def trickle_active(db):
 
 
 def growth_checks(db, args, sites):
-    """Search equity at risk (16 months), content churn by other writers and third-party ranking collapse: alerts on
-    Today and out/equity_at_risk.csv. Read-only towards the sites; each check fails alone."""
-    from engine import churn, dataforseo, equity
+    """Search equity at risk (16 months) and content churn by other writers: alerts on Today and
+    out/equity_at_risk.csv. Read-only towards the sites; each check fails alone."""
+    from engine import churn, equity
     if not args.no_creds:
         try:
             found = equity.run(db, sites)
@@ -1162,11 +1162,24 @@ def growth_checks(db, args, sites):
                 log(f"[equity] {n} pages with 16-month search history are out of search now ({path})")
         except Exception as e:
             log(f"[equity] check failed: {type(e).__name__}: {str(e)[:160]}")
-    for what, fn in (("churn", churn.raise_alerts), ("dataforseo", dataforseo.raise_alerts)):
+    for what, fn in (("churn", churn.raise_alerts),):
         try:
             fn(db, sites)
         except Exception as e:
             log(f"[{what}] alerts failed: {type(e).__name__}: {str(e)[:160]}")
+    if not args.no_creds:                          # weekly, read-only: the prune helper's live rules vs prune_ops (P0)
+        try:
+            from engine import incident
+            due = [s_ for s_ in sites if (days_since((store.get_meta(db, s_).get(incident.META_RULES) or {}).get("at"))
+                                          or incident.RULES_AUDIT_DAYS) >= incident.RULES_AUDIT_DAYS]
+            clients = wp_clients(due) if due else {}
+            for s_, wpc in clients.items():
+                try:
+                    incident.audit_rules(db, s_, wpc)
+                except Exception as e:
+                    log(f"[incident] {s_}: rules audit failed: {type(e).__name__}: {str(e)[:160]}")
+        except Exception as e:
+            log(f"[incident] rules audit failed: {type(e).__name__}: {str(e)[:160]}")
 
 
 def pipeline(db, args, sites):
@@ -1210,11 +1223,6 @@ def pipeline(db, args, sites):
             except Exception as e:
                 log(f"[aeo] llms.txt check failed: {type(e).__name__}: {str(e)[:160]}")
             crawl.pull(db, sites)                                  # which pages Googlebot/Bingbot fetched (Cloudflare analytics)
-            try:                                                   # opt-in, budget-capped: third-party ranking history
-                from engine import dataforseo
-                dataforseo.pull(db, sites)
-            except Exception as e:
-                log(f"[dataforseo] ranking history failed: {type(e).__name__}: {str(e)[:160]}")
             try:                                                   # v3: the owner's revenue files and GA4 (read-only)
                 from engine import revenue, ga4
                 try:
@@ -1909,7 +1917,7 @@ def lease_cmd(args):
 def build_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["run", "tick", "publish", "status", "seed", "selftest", "doctor", "update", "onboard",
-                                        "interventions", "canary", "runtime", "recovery", "transitions",
+                                        "interventions", "canary", "runtime", "recovery", "transitions", "rules-audit",
                                         "backup", "restore", "coord-export", "lease"])
     ap.add_argument("--site", action="append", help="limit to a site (repeatable)")
     ap.add_argument("--dry-run", action="store_true", help="decide everything, submit and change nothing")
@@ -1955,11 +1963,27 @@ def build_parser():
     return ap
 
 
+def forbidden_spend():
+    """What DataForSEO credentials are present (file paths and env names; never values). DataForSEO is forbidden in this
+    engine by the owner's hard rule: a budget cap on a forbidden thing is not compliance, so the engine refuses to run
+    at all while any credential for it is on the machine."""
+    found = [str(p) for p in config.FORBIDDEN_CREDENTIAL_FILES if Path(p).exists()]
+    found += [f"${name}" for name in config.FORBIDDEN_CREDENTIAL_ENV if os.environ.get(name)]
+    return found
+
+
 def main():
     install_crash_capture()
     utf8_stdout()
     args = build_parser().parse_args()
     if args.command in ("tick", "run", "publish"):
+        found = forbidden_spend()
+        if found:
+            msg = ("REFUSING TO RUN: DataForSEO credentials are present (" + ", ".join(found) + "). DataForSEO is "
+                   "forbidden in the Index Engine. Delete them (or move them out of the portfolio folder) and run again.")
+            log(msg)
+            print(msg, file=sys.stderr)
+            sys.exit(3)
         console_guards()
     try:
         if args.command == "run":
@@ -1981,6 +2005,22 @@ def main():
             db.commit()
         elif args.command == "onboard":
             onboard_cmd(args)
+        elif args.command == "rules-audit":           # read-only: the prune helper's live rules vs this PC's prune_ops
+            from engine import incident
+            db = store.connect()
+            sites_ = args.site or config.SITES
+            clients = wp_clients(sites_)
+            for s_ in sites_:
+                if s_ not in clients:
+                    print(f"{s_}: no WordPress login on this PC; not checked")
+                    continue
+                rec = incident.audit_rules(db, s_, clients[s_], force=True)
+                print(f"{s_}: helper {rec['helper']}; live {rec['noindex']} noindex + {rec['redirects']} redirect rules; "
+                      f"{incident.engine_rules_count(db, s_)} applied by this PC; "
+                      f"{len(rec['unexplained'])} UNEXPLAINED" + (f": {', '.join(rec['unexplained'][:10])}" if rec["unexplained"] else ""))
+                inc = incident.open_incident(db, s_)
+                if inc:
+                    print(f"   OPEN noindex incident: {inc['n']} pages since {inc['first'][:10]}, {inc['equity_pages']} with equity")
         elif args.command == "interventions":         # read the records, sync the ledger, print what was measured
             from engine import interventions, ledger
             db = store.connect()

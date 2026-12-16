@@ -414,8 +414,10 @@
     const autonomous = setting(state, "autonomous", false) === true;
     const strictIncluded = autonomous && setting(state, "autonomous_strict_sites", false) === true;
     const strictSites = (G && G.STRICT_SITES) || ["gearuptofit.com"];
-    const strict = (site) => strictSites.includes(site) && !strictIncluded;
-    const linkAutopilot = autonomous || setting(state, "link_autopilot", true) !== false;
+    const strict = (site) => strictSites.includes(site) && !strictIncluded;   // one click per change (own rules)
+    const optOut = setting(state, "strict_opt_out", []);
+    const optedOut = (site) => Array.isArray(optOut) && optOut.includes(site);   // no auto work until named (P0 pacing)
+    const linkAutopilot = autonomous || setting(state, "link_autopilot", false) === true;
     const model = summary.model || {};
     const modelGood = ["good", "fair"].includes(model.quality) && model.used_for_actions === true;
     const holdoutOk = Object.values(summary.experiment || {}).some((e) => e && e.treat && e.hold && num(e.treat.n) >= 30 && num(e.hold.n) >= 30);
@@ -433,7 +435,7 @@
     const actionState = new Map(array(state.action_state).filter((a) => a && typeof a.key === "string").map((a) => [a.key, a]));
     const ignored = new Set(array(state.url_state).filter((u) => u && Number(u.ignored) === 1).map((u) => normUrl(u.url)));
     return { summary, state, now, sites, site: (s) => bySite.get(s) || null, disabled, strict, autonomous,
-      cleanAuto: (s) => autonomous && !strict(s), linkAuto: (s) => linkAutopilot && !strict(s),
+      cleanAuto: (s) => autonomous && !strict(s) && optedOut(s), linkAuto: (s) => linkAutopilot && !strict(s) && optedOut(s),
       modelConf: modelGood ? "medium" : "low", modelQuality: model.quality || "unknown", holdoutOk, ranked, ver, actionState, ignored,
       generatedAt: summary.generated_at || null, cap: (k, d) => Number(setting(state, k, d)) };
   }

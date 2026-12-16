@@ -204,8 +204,12 @@ class ApplyTest(unittest.TestCase):
                              "2026-11-01T00:00:00+00:00"))
 
     def apply(self, items, settings=None):
+        """The autopilot on and plantastichaven opted out of strict treatment; the weekly budget lifted (tested in
+        test_link_autopilot_default) so the wording cap is exercised alone."""
         clients = {lk["site"]: object() for lk in items}
-        return links.apply(self.db, items, settings or {}, clients, lambda *a: self.reports.append(a))
+        settings = settings or {"link_autopilot": True, "strict_opt_out": ["plantastichaven.com"]}
+        with patch("engine.pacing.gate", return_value=(True, "")):
+            return links.apply(self.db, items, settings, clients, lambda *a: self.reports.append(a))
 
     def test_an_auto_link_over_the_cap_is_left_for_the_owner(self):
         self.old(2)

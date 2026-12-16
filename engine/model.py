@@ -178,6 +178,12 @@ def frame(db, link_sources=None):
                {"pg.at" if graph else "NULL"} AS graph_at
         FROM triage t JOIN urls u ON u.url=t.url LEFT JOIN audits a ON a.url=t.url LEFT JOIN perf p ON p.url=t.url
         LEFT JOIN gsc g ON g.url=t.url {"LEFT JOIN page_graph pg ON pg.url=t.url" if graph else ""}""").fetchall()
+    try:                                     # pages in an open noindex incident: no training on, no scoring of them (P0)
+        from .incident import frozen_urls
+        frozen = frozen_urls(db)
+    except Exception:
+        frozen = set()
+    rows = [r for r in rows if r["url"] not in frozen]
     has_depth = {r["site"] for r in rows if r["click_depth"] is not None}     # sites whose home page was read
     sig = signals_asof(db)
     links = _link_counts(db, link_sources)

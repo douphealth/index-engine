@@ -256,7 +256,7 @@ class BlockedLoginAlertTest(Base):
 
     def test_one_warning_a_week_when_autonomous_work_waits_for_a_login(self):
         items = [cleanup_item("proposed", "a" * 16, f"https://{S}/a/"), cleanup_item("proposed", "b" * 16, f"https://{S}/b/")]
-        cleanup.apply(self.db, items, {"autonomous": True}, {}, self.reports)
+        cleanup.apply(self.db, items, {"autonomous": True, "strict_opt_out": [S]}, {}, self.reports)
         got = [tuple(r) for r in self.alerts()]
         self.assertEqual(got, [(S, "autonomous_blocked_no_login", "warn",
                                 f"2 automatic cleanups on {S} are waiting because the WordPress login failed.")])

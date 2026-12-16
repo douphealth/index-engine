@@ -206,6 +206,9 @@ if (require.main === module) {
   test("with Autonomous mode on, only owner-only cleanups and the strict site wait", () => {
     const { summary, state } = nov30();
     state.settings.autonomous = { value: true };
+    // Every site is strict until named (P0 pacing): nothing is automatic, so efficientgptprompts' cleanup waits too.
+    assert.ok(G.needsYou(summary, state, null, NOW30).some((c) => c.key === "cleanup:efficientgptprompts.com"));
+    state.settings.strict_opt_out = { value: ["efficientgptprompts.com", "mysticaldigits.com"] };
     const cards = G.needsYou(summary, state, null, NOW30);
     const owner = cards.find((c) => c.key === "cleanup:mysticaldigits.com");
     assert.equal(owner.title, "Review 1 owner-only cleanup on mysticaldigits.com");

@@ -149,9 +149,26 @@ def resemblance(a, b):
     return sum(1 for h in union if h in both) / k
 
 
+def engine_touched(db, site=None):
+    """{url: latest applied_at} of the pages this engine saved itself (link sources, cleanups). A lastmod that moved
+    because of the engine's own save is not news for search engines unless the content changed materially (P0
+    re-date churn: save -> lastmod -> re-audit/re-inspect -> IndexNow/Bing resubmit -> sitemap resubmit)."""
+    out = {}
+    for q in ("SELECT source, applied_at FROM link_ops WHERE applied_at IS NOT NULL" + (" AND site=?" if site else ""),
+              "SELECT url, applied_at FROM cleanup_ops WHERE applied_at IS NOT NULL" + (" AND site=?" if site else "")):
+        try:
+            for url, at in db.execute(q, (site,) if site else ()):
+                if url and at and (url not in out or at > out[url]):
+                    out[url] = at
+        except Exception:                          # a database from before these tables
+            continue
+    return out
+
+
 def due(db, rows, channel, now=None):
     rows = list(rows)
     latest = _latest_successes(db, rows, channel)
+    touched = engine_touched(db)
     now = now or dt.datetime.now(dt.timezone.utc)
     out = []
     for r in rows:
@@ -164,7 +181,11 @@ def due(db, rows, channel, now=None):
         lm_new, lm_old = parse_ts(r["lastmod"]), parse_ts(last["lastmod"])
         moved = lastmod_state(r["lastmod"], now) == "ok" and lm_new and (lm_old is None or lm_new > lm_old)
         same = resemblance(_get(r, "sketch"), _get(last, "content_sig"))
-        if moved or (same is not None and same < config.SUBMIT_CHANGED_RESEMBLANCE):
+        material = same is not None and same < config.SUBMIT_CHANGED_RESEMBLANCE
+        ours = touched.get(r["url"])
+        if moved and not material and ours and ours > (last["submitted_at"] or ""):
+            moved = False                          # the engine's own save moved the date: not a reason to resubmit
+        if moved or material:
             out.append((1, shown, -value_score(r), r["url"], r["lastmod"]))
         elif not shown and not r["bing_crawled"] and (days_since(last["submitted_at"]) or 0) >= config.RESUBMIT_UNCHANGED_DAYS:
             out.append((2, shown, -value_score(r), r["url"], r["lastmod"]))

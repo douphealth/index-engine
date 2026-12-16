@@ -82,7 +82,8 @@ class PageStakes(unittest.TestCase):
         audit.save(self.db, fetch(u, noindex=1), None)
         (a,) = rows(self.db, "became_blocked")
         self.assertEqual(a["severity"], "high")
-        self.assertEqual(a["message"], "Was indexable, now noindex (meta). It earned 5 Google clicks in 90 days and 20 Bing clicks.")
+        self.assertEqual(a["message"], "Was indexable, now noindex (meta). It earned 5 Google clicks in 90 days and 20 Bing clicks. "
+                                       "Engine-applied rules here: 0 (live rules not audited yet).")
 
     def test_a_page_noindexed_then_inspected_as_not_indexed_makes_one_alert(self):
         for path, clicks in (("/quiet/", 0), ("/earner/", 25)):

@@ -204,17 +204,10 @@ COORD_MAX_HOLD_MINUTES = 30    # contracts/lease.v1: never held longer; renewal 
 # 'enforce': no site write unless the shared folder works (engine/coordination.py operational()). 'off' only for tests
 # and read-only tools (INDEX_ENGINE_COORDINATION=off).
 COORD_MODE = "enforce"
-# DataforSEO ranking history (engine/dataforseo.py): opt-in. Off unless the credential file (login on the first line,
-# password on the second) or DATAFORSEO_LOGIN and DATAFORSEO_PASSWORD exist. Paid per call: capped per calendar month.
-DATAFORSEO_FILE = Path(os.environ.get("INDEX_ENGINE_DATAFORSEO_FILE", PORTFOLIO / "Index-Engine-DataforSEO.txt"))
-DATAFORSEO_MONTHLY_USD = float(os.environ.get("INDEX_ENGINE_DATAFORSEO_MONTHLY_USD", "1.0"))
-DATAFORSEO_REFRESH_DAYS = 28
-# Reserved before a call whose cost is not known yet (a fresh install, or above the largest cost seen recently). Set
-# above the ~$0.01 that one historical_rank_overview answer has stated, so a first call never passes the cap.
-DATAFORSEO_EST_COST_USD = float(os.environ.get("INDEX_ENGINE_DATAFORSEO_EST_COST_USD", "0.02"))
-DATAFORSEO_STALE_RESERVATION_MIN = 60   # a reservation still open after this was left by a crashed run
-DATAFORSEO_LOCATION = 2840      # United States
-DATAFORSEO_LANGUAGE = "en"
+# DataForSEO is forbidden in this engine (owner's hard rule, 16 Dec 2026): no module, no call, no budget. These are the
+# places its credentials used to live; startup refuses to run while any of them exists (indexengine.forbidden_spend).
+FORBIDDEN_CREDENTIAL_FILES = (PORTFOLIO / "Index-Engine-DataforSEO.txt",)
+FORBIDDEN_CREDENTIAL_ENV = ("DATAFORSEO_LOGIN", "DATAFORSEO_PASSWORD", "INDEX_ENGINE_DATAFORSEO_FILE")
 
 
 DOMAIN_RE = re.compile(r"^(?=.{4,80}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$")

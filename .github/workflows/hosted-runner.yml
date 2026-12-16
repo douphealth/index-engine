@@ -62,8 +62,7 @@ jobs:
           WP_CREDENTIALS_JSON: ${{ secrets.WP_CREDENTIALS_JSON }}
           INDEXNOW_KEYS_JSON: ${{ secrets.INDEXNOW_KEYS_JSON }}
           CF_ANALYTICS_TOKEN: ${{ secrets.CF_ANALYTICS_TOKEN }}
-          DATAFORSEO_LOGIN: ${{ secrets.DATAFORSEO_LOGIN }}
-          DATAFORSEO_PASSWORD: ${{ secrets.DATAFORSEO_PASSWORD }}
+          FORBIDDEN_DATAFORSEO: ${{ secrets.DATAFORSEO_LOGIN }}${{ secrets.DATAFORSEO_PASSWORD }}
         run: |
           umask 077
           test -n "$GSC_BING" && test -n "$DASHBOARD_URL" && test -n "$ENGINE_TOKEN" && test -n "$INDEX_ENGINE_BACKUP_KEY" \
@@ -86,14 +85,14 @@ jobs:
           if [ -n "$CF_ANALYTICS_TOKEN" ]; then
             printf '%s' "$CF_ANALYTICS_TOKEN" > ../Index-Engine-Cloudflare-Analytics-Token.txt
           fi
-          if [ -n "$DATAFORSEO_LOGIN" ] || [ -n "$DATAFORSEO_PASSWORD" ]; then
-            test -n "$DATAFORSEO_LOGIN" && test -n "$DATAFORSEO_PASSWORD" || { echo "::error::DataForSEO requires both credential secrets"; exit 1; }
-            printf '%s\n%s\n' "$DATAFORSEO_LOGIN" "$DATAFORSEO_PASSWORD" > ../Index-Engine-DataforSEO.txt
+          # DataForSEO is forbidden in the engine (owner's hard rule): a secret for it fails the run loudly.
+          if [ -n "$FORBIDDEN_DATAFORSEO" ]; then
+            echo "::error::DATAFORSEO_* secrets are set; DataForSEO is forbidden in the Index Engine. Delete the secrets."; exit 1
           fi
           mkdir -p ../Index-Engine-Interventions out state
           {
             echo "### Hosted runner capabilities (configuration only; not connectivity tests)"
-            for name in WP_CREDENTIALS_JSON INDEXNOW_KEYS_JSON CF_ANALYTICS_TOKEN DATAFORSEO_LOGIN; do
+            for name in WP_CREDENTIALS_JSON INDEXNOW_KEYS_JSON CF_ANALYTICS_TOKEN; do
               if [ -n "${!name}" ]; then echo "- $name: configured"; else echo "- $name: not configured"; fi
             done
             echo "- Shared external-intervention and revenue feeds: not provisioned"

@@ -309,6 +309,8 @@ test("dismiss and snooze: hidden under 'Reverted & closed' until 'until' passes;
 
 test("WD4: a dismissed or snoozed action_state row never hides an approval-queue card", () => {
   const { summary, state } = world();
+  state.settings.link_autopilot = { value: true };                    // off by default since the P0 pacing fix
+  state.settings.strict_opt_out = { value: ["frenchyfab.com"] };
   // The review's example: an engine decision whose id equals a group key (producer 'link', id 'link:<site>:auto').
   const keys = ["prune:frenchyfab.com", "cleanup:mysticaldigits.com", "link:frenchyfab.com:auto", "link:frenchyfab.com:applied"];
   const before = M.build(summary, state, NOW30);

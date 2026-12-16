@@ -436,7 +436,9 @@ class RecalibrationTests(LedgerCase):
         applied.clear()
         with patch.object(cleanup, "_apply_one", lambda db, it, wpc, auto: applied.append((it["id"], auto)) or (True, "ok")), \
                 patch.object(cleanup, "_log_change"), patch.object(cleanup, "_verified_before", return_value=True):
-            cleanup.apply(self.db, items, {"autonomous": True}, {SITE: object()}, lambda *a: None)
+            with patch("engine.pacing.gate", return_value=(True, "")):    # the weekly budget is tested elsewhere
+                cleanup.apply(self.db, items, {"autonomous": True, "strict_opt_out": [SITE]}, {SITE: object()},
+                              lambda *a: None)
         self.assertEqual(applied, [("p1", True), ("a1", False)])
 
     def test_the_brake_sees_impressions_lost_on_the_typical_cleaned_page(self):

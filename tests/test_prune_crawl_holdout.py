@@ -206,13 +206,14 @@ class ApplyTest(unittest.TestCase):
         self.run_apply([it], wpc)
         self.assertEqual(wpc.rules["redirects"]["/old-post/"]["to"], f"https://{S}/better/")
 
-    def test_daily_cap(self):
+    def test_touch_budget_spaces_prunes(self):
+        """Approve-all no longer bulk-applies: one prune per site per run (48 h spacing, engine/pacing.py)."""
         wpc = FakeWP()
         items = [{"id": f"{i:016x}", "site": S, "url": U, "action": "noindex", "status": "approved"} for i in range(3)]
         with patch.object(prune, "live_state", return_value=(True, True)), patch("engine.links.purge", return_value="x"), \
                 patch("engine.links._log_change"), patch("engine.recovery.revalidate", return_value=None):
             prune.apply(self.db, items, {"prunes_per_site_per_day": 2}, {S: wpc}, self.report)
-        self.assertEqual(sum(1 for r in self.reports if r[1] == "applied"), 2)
+        self.assertEqual(sum(1 for r in self.reports if r[1] == "applied"), 1)
 
 
 class CrawlTest(unittest.TestCase):

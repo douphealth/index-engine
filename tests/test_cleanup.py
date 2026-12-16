@@ -222,8 +222,19 @@ class ApplyTests(unittest.TestCase):
         self.assertEqual(wp.saves, 0)
 
 
+AUTO = {"autonomous": True, "strict_opt_out": [S]}
+
+
 class AutonomousTests(ApplyTests):
-    """Autonomous mode: proposed cleanups are applied without a click, with a canary and a circuit breaker per site."""
+    """Autonomous mode: proposed cleanups are applied without a click, with a canary and a circuit breaker per site.
+    The weekly touch budget (engine/pacing.py, tested in test_link_autopilot_default) is lifted here so the canary and
+    the breaker can be exercised on their own; S is opted out of strict treatment by name."""
+
+    def setUp(self):
+        super().setUp()
+        p = patch("engine.pacing.gate", return_value=(True, ""))
+        p.start()
+        self.addCleanup(p.stop)
 
     def add_post(self, wp, slug, pid):
         url = f"https://{S}/{slug}/"
@@ -250,6 +261,8 @@ class AutonomousTests(ApplyTests):
             cl.apply(self.db, [strict], {"autonomous": True}, {"gearuptofit.com": wp}, self.report)
             self.assertEqual(wp.saves, 0)
             cl.apply(self.db, [item], {"autonomous": True}, {S: wp}, self.report)
+            self.assertEqual(wp.saves, 0)                             # every site is strict until opted out by name
+            cl.apply(self.db, [item], AUTO, {S: wp}, self.report)
         self.assertEqual(self.reports[-1][1], "applied")
         self.assertEqual(self.db.execute("SELECT auto FROM cleanup_ops").fetchone()[0], 1)
 
@@ -265,24 +278,24 @@ class AutonomousTests(ApplyTests):
         secs = json.loads(self.item["sections"]) + [{"heading": "Sources and further reading", "kind": "boilerplate"}]
         held = dict(self.item, status="proposed", sections=json.dumps(secs))
         with self.live(wp):
-            cl.apply(self.db, [held], {"autonomous": True}, {S: wp}, self.report)
+            cl.apply(self.db, [held], AUTO, {S: wp}, self.report)
             self.assertEqual((wp.saves, self.reports), (0, []))
-            cl.apply(self.db, [dict(held, status="approved")], {"autonomous": True}, {S: wp}, self.report)
+            cl.apply(self.db, [dict(held, status="approved")], AUTO, {S: wp}, self.report)
         self.assertEqual(self.reports[-1][1], "applied", "the owner's approval still applies it")
 
     def test_canary_one_a_day_until_one_is_verified_on_the_live_page(self):
         wp = FakeWP(self.raw)
         items = [dict(self.item, status="proposed"), self.add_post(wp, "b", 8), self.add_post(wp, "c", 9)]
         with patch.object(cl, "get", lambda url, timeout=None: FakeResp(self.raw)):      # live page never changes
-            cl.apply(self.db, items, {"autonomous": True}, {S: wp}, self.report)
+            cl.apply(self.db, items, AUTO, {S: wp}, self.report)
         self.assertEqual(len(self.reports), 1)                       # the canary only
         with self.live_all(wp):
-            cl.apply(self.db, items[1:], {"autonomous": True}, {S: wp}, self.report)
+            cl.apply(self.db, items[1:], AUTO, {S: wp}, self.report)
         self.assertEqual(len(self.reports), 1)                       # still not verified: wait for tomorrow
         self.db.execute("DELETE FROM cleanup_ops")
         wp.posts[(7, "posts")] = self.raw                             # a fresh day: the canary post as it was
         with self.live_all(wp):
-            cl.apply(self.db, items, {"autonomous": True}, {S: wp}, self.report)
+            cl.apply(self.db, items, AUTO, {S: wp}, self.report)
         self.assertIn("gone from the live page", self.reports[1][2])
         self.assertEqual(len(self.reports), 4)                       # canary verified live: the rest follow within the cap
 
@@ -291,14 +304,14 @@ class AutonomousTests(ApplyTests):
         wp.update = lambda pid, typ, raw, **kw: None                       # WordPress never stores anything
         items = [dict(self.item, status="proposed"), self.add_post(wp, "b", 8), self.add_post(wp, "c", 9)]
         with self.live_all(wp):
-            cl.apply(self.db, items, {"autonomous": True}, {S: wp}, self.report)
+            cl.apply(self.db, items, AUTO, {S: wp}, self.report)
         self.assertEqual([r[1] for r in self.reports], ["failed", "failed"])
         self.assertIsNotNone(cl.breaker(self.db, S))
         alert = self.db.execute("SELECT severity, kind FROM alerts").fetchone()
         self.assertEqual((alert[0], alert[1]), ("high", "autonomous_paused"))
         n = len(self.reports)
         with self.live_all(wp):
-            cl.apply(self.db, items, {"autonomous": True}, {S: wp}, self.report)
+            cl.apply(self.db, items, AUTO, {S: wp}, self.report)
         self.assertEqual(len(self.reports), n)                       # breaker open: no more autonomous attempts
 
 

@@ -11,8 +11,10 @@ crawled, not indexed" pages. Rules that keep it safe:
   * one wording links a target at most twice (MAX_SAME_ANCHOR) and never makes up more than half of its in-text links;
     a link the autopilot would add beyond that waits for the owner; existing links are never undone;
   * never inside headings, links, buttons, captions, quotes, tables, code, scripts or shortcodes;
-  * only approved links are applied (approval in the dashboard), at most `links_per_site_per_day` per site
-    (default 5, never above 10); sites in STRICT_SITES are never auto-approved (gearuptofit AGENTS.md rule 3/2);
+  * only approved links are applied (approval in the dashboard), within the site's weekly touch budget shared with
+    cleanups and prunes (engine/pacing.py: default 3 a week, 48 h apart) and at most `links_per_site_per_day`; the
+    autopilot is off unless the owner switches it on, and never acts on a strict site (every site until the owner opts
+    it out by name);
   * raw content is backed up before each save, the result is verified in WordPress and on the live page,
     the change is logged, and Undo removes exactly the link that was added.
 """
@@ -33,7 +35,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from . import config, memo, store, wp
+from . import config, memo, pacing, store, wp
 from .triage import BLOCKERS, STOP as _STOP, clean_title
 from .util import SECRETS, bare_host, days_since, fetched, get, log, norm, now_iso
 
@@ -932,7 +934,11 @@ def apply(db, links, settings, clients, report, undo_only=False):
     """Apply approved links and undo requested ones. report(id, status, result, applied_at) mirrors to the dashboard.
     undo_only: process the undo requests and nothing else (changes are paused, but taking one back only lowers the risk)."""
     cap = max(0, min(MAX_PER_DAY, int(settings.get("links_per_site_per_day", 5) or 0)))
-    autopilot = settings.get("link_autopilot", True) is not False or bool(settings.get("autonomous"))   # Autonomous mode implies it
+    # Off unless the owner switched it on (P0, 16 Dec 2026: it was on by default). Autonomous mode implies it.
+    autopilot = settings.get("link_autopilot") is True or bool(settings.get("autonomous"))
+    pace = pacing.Gate(db, settings, "links")
+    from . import incident
+    frozen = incident.frozen_urls(db)                # pages in an open noindex incident: no link to or from them
     done = defaultdict(int)
     for r in db.execute("SELECT site FROM link_ops WHERE status='applied' AND julianday('now') - julianday(applied_at) < 1"):
         done[r["site"]] += 1
@@ -948,9 +954,14 @@ def apply(db, links, settings, clients, report, undo_only=False):
         if status in ("approved", "proposed") and _resync(db, lk, report):
             continue
         auto = status == "proposed"
-        if auto and (not autopilot or (site in STRICT_SITES and not (settings.get("autonomous") and settings.get("autonomous_strict_sites")))):
-            continue
+        if auto and (not autopilot or pacing.strict(site, settings)):
+            continue                                 # every site is strict until the owner opts it out by name
         if status not in ("approved", "proposed") or done[site] >= cap:
+            continue
+        if lk["source"] in frozen or lk["target"] in frozen:
+            log(f"[links] held: {lk['source']} -> {lk['target']} touches a page in an open noindex incident")
+            continue
+        if not pace.allow(site):                     # one weekly touch budget per site, 48 h apart (engine/pacing.py)
             continue
         if auto:                                     # the owner's approval stands; the autopilot never over-uses a wording
             n = applied_with_wording(db, lk["target"], lk["anchor"])
@@ -964,6 +975,7 @@ def apply(db, links, settings, clients, report, undo_only=False):
         report(lk["id"], "applied" if ok else "failed", msg, now_iso() if ok else None)
         if ok:
             done[site] += 1
+            pace.note(site)
             touched.add(site)
             _log_change(site, f"- {now_iso()[:16]}Z | Index Engine link autopilot, {'auto-approved' if auto else 'owner-approved in the dashboard'} | "
                               f"internal link on {lk['source']} -> {lk['target']} (anchor \"{lk['anchor']}\") | "
@@ -994,6 +1006,16 @@ def _apply_one(db, lk, wpc, auto=False):
         bk.write_text(json.dumps({"link": lk, "post": loc, "raw_before": raw}, ensure_ascii=False), encoding="utf-8")
         try:
             wpc.update(loc[0], loc[1], new, expect=raw, keep_modified=True, url=lk["source"])
+        except wp.DateWouldMove:
+            return False, ("not applied: this site has no helper that keeps the post's modified date, and one link is not "
+                           "a reason to re-date a post (sitemap lastmod churn); nothing was saved")
+        except wp.DateMoved as e:
+            from . import alerts
+            alerts.add(db, lk["site"], lk["source"], "redate_detected", "high",
+                       f"Adding one internal link moved the post's modified date although the helper was asked to keep it. "
+                       f"{'The link was taken out again' if e.rolled_back else 'The link could NOT be taken out: check the post'}. "
+                       "Link saves on this site should stop until the helper's keep_modified works.")
+            return False, f"the modified date moved; {'rolled back' if e.rolled_back else 'NOT rolled back'} (alert raised)"
         except wp.WriteConflict:
             return False, "the post changed while the link was being added (another editor or engine); nothing was saved"
         after, _ = wpc.raw(*loc)
@@ -1058,7 +1080,10 @@ def _undo(db, lk, wpc, report):
             report(lk["id"], "undone", "the link was already gone", None)
         else:
             new = raw.replace(added, op["anchor"], 1)
-            wpc.update(op["post_id"], op["post_type"], new, expect=raw, keep_modified=True, url=op["source"])
+            # Taking a link back is the owner's request and only lowers risk: it keeps the date where the helper can,
+            # and is not refused where it cannot.
+            keep = "keep_modified" in (getattr(wpc, "helper_features", lambda: frozenset())() or ())
+            wpc.update(op["post_id"], op["post_type"], new, expect=raw, keep_modified=keep, url=op["source"])
             _store_saved(db, op["source"], new)
             purged = purge(db, lk["site"], [op["source"]])
             report(lk["id"], "undone", f"link removed (cache purge: {purged})", None)

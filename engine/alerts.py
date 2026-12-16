@@ -454,8 +454,8 @@ def _churn_check(db, r, cache):
 
 
 def _rankings_check(db, r, cache):
-    from . import dataforseo
-    return dataforseo.cleared(db, r["site"])
+    """rankings_collapsed came from the DataForSEO module, which is gone (forbidden): an open one is closed."""
+    return True
 
 
 # When each kind is over. A kind not listed here (engine_task_reverted, good news, unknown kinds) never closes by itself.

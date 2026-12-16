@@ -22,6 +22,7 @@
     PRUNED_WITH_APPROVAL: "removed from Google with your approval",
     OWNER_NOINDEX: "hidden by your own prune",
     STANDING_NOINDEX: "kept out of Google (noindex) for a long time",
+    NOINDEX_UNATTESTED: "noindexed with nothing on record saying why",
     DOCUMENTED_REDIRECT: "a planned redirect",
     MERGED_BY_REDIRECT: "merged into another page",
     CANONICAL_ELSEWHERE: "points to another page as the main copy",

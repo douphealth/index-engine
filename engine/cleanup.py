@@ -11,11 +11,11 @@ What it proposes to cut (whole sections: the heading and everything up to the ne
                it loses nothing unique. A section with the same heading but its own content (a real "Direct answer") is kept.
 Safety rules:
   * nothing is applied without the owner's approval in the dashboard, unless the owner switched on Autonomous mode;
-    either way at most `cleanups_per_site_per_day` posts per site per day (default 10, never above 30): every save
-    re-dates a post. Autonomous mode adds two brakes per site: a canary (until one cleanup is confirmed gone from the
+    either way within the site's weekly touch budget shared with links and prunes (engine/pacing.py: default 3 a week,
+    48 h apart) and at most `cleanups_per_site_per_day`: every save re-dates a post. Autonomous mode adds two brakes per site: a canary (until one cleanup is confirmed gone from the
     live page, at most one autonomous cleanup a day) and a circuit breaker (two failed autonomous cleanups within 24
-    hours stop autonomous cleanups on that site for 24 hours and raise an urgent alert). gearuptofit is left out of
-    Autonomous mode unless the owner includes it explicitly (its AGENTS.md requires the owner's click);
+    hours stop autonomous cleanups on that site for 24 hours and raise an urgent alert). Every site is left out of
+    Autonomous mode until the owner opts it out of strict treatment by name (strict_opt_out);
   * a section is cut only when it is cleanly separable: it ends at a later heading of the same or a higher level (or is
     short), and the cut keeps every HTML element and Gutenberg block balanced;
   * the post is re-read at apply time and the sections are found again by their heading text; the raw content is backed up
@@ -34,7 +34,7 @@ import re
 import time
 from collections import Counter, defaultdict
 
-from . import alerts, config, holdout, memo, store, wp
+from . import alerts, config, holdout, memo, pacing, store, wp
 from .links import _log_change, _site_guard_check, locate, purge
 from .recovery import GENERIC, LEFTOVERS, _shape, numbered_templates
 from .util import get, log, now_iso
@@ -372,7 +372,7 @@ def owner_only(item):
 
 def autonomous_for(settings, site):
     """May the engine act on this site without the owner's click?"""
-    return bool(settings.get("autonomous")) and (site not in STRICT_SITES or bool(settings.get("autonomous_strict_sites")))
+    return bool(settings.get("autonomous")) and not pacing.strict(site, settings)
 
 
 def breaker(db, site):
@@ -430,6 +430,7 @@ def apply(db, items, settings, clients, report, undo_only=False):
     fails, blocked = defaultdict(int), defaultdict(int)
     touched = set()
     brake = store.get_meta(db, "__engine__").get("cleanup_brake")    # measured harm (results._brake): approved only
+    pace = pacing.Gate(db, settings, "cleanups")
     for it in items:
         site, wpc = it["site"], clients.get(it["site"])
         if undo_only and it["status"] != "undo":
@@ -450,7 +451,7 @@ def apply(db, items, settings, clients, report, undo_only=False):
                 continue
         elif it["status"] != "approved":
             continue
-        if done[site] >= cap:
+        if done[site] >= cap or not pace.allow(site):
             continue
         if not wpc:
             report(it["id"], "failed", "no WordPress login for this site", None)
@@ -459,6 +460,7 @@ def apply(db, items, settings, clients, report, undo_only=False):
         report(it["id"], "applied" if ok else "failed", msg, now_iso() if ok else None)
         if ok:
             done[site] += 1
+            pace.note(site)
             auto_done[site] += 1 if auto else 0
             fails[site] = 0
             touched.add(site)

@@ -626,19 +626,20 @@ const TodayUI = (() => {
 
   function todayHow() {
     const on = todaySetting("autonomous", false) === true;
-    const strict = todaySetting("autonomous_strict_sites", false) === true;
+    const optOut = todaySetting("strict_opt_out", []);
+    const named = Array.isArray(optOut) ? optOut : [];
     const li = (t) => h("li", { text: t });
     const toggle = async (btn) => {
       if (!on && !confirm("Turn on Autonomous mode?\n\nYour PC will apply internal links and content cleanups without waiting for your click, " +
-        `within the daily caps (${todaySetting("cleanups_per_site_per_day", 10)} cleanups and ${todaySetting("links_per_site_per_day", 5)} links per site). ` +
-        "Every change is backed up, verified and can be undone. gearuptofit stays manual unless you include it in Settings. Prunes always wait for you.")) return;
+        `on the sites you opted out of strict treatment in Settings, within ${todaySetting("touches_per_site_per_week", 3)} changes per site per week, 48 hours apart. ` +
+        "Every change is backed up, verified and can be undone. Every other site stays manual. Prunes always wait for you.")) return;
       btn.disabled = true;
       try { await api.post("/api/settings", { autonomous: !on }); await loadAll(); toast(on ? "Autonomous mode off: changes wait for your approval again." : "Autonomous mode on. Your PC acts on its next tick (within 10 minutes)."); render(); }
       catch (e) { btn.disabled = false; toast(e.message); }
     };
     return h("details", { class: "card how" },
       h("summary", {}, h("span", { text: "How autonomy works" }), h("span", { class: `chip ${on ? "s-ok" : "s-none"}`, text: on ? "On" : "Off" })),
-      h("p", { class: "small muted", text: on ? `Your PC finds, fixes and verifies on its own${strict ? ", on every site" : ", on every site except gearuptofit"}, within daily caps.`
+      h("p", { class: "small muted", text: on ? `Your PC finds, fixes and verifies on its own${named.length ? ` on ${named.join(", ")}` : ", on no site yet (every site is strict until you name it in Settings)"}, within ${todaySetting("touches_per_site_per_week", 3)} changes per site per week.`
         : "Off: the engine measures, submits and proposes, and waits for your approval before it changes a post." }),
       h("div", { class: "grid" },
         h("div", {}, h("b", { text: "Always, every 10 minutes or daily" }), h("ul", { class: "small" },
