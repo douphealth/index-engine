@@ -197,13 +197,11 @@ CREATE INDEX IF NOT EXISTS post_saves_site ON post_saves(site, modified);
 -- Interventions made outside the engine (engine/interventions.py): one row per record file, measured by the ledger.
 CREATE TABLE IF NOT EXISTS interventions(id TEXT PRIMARY KEY, site TEXT, file TEXT, sha TEXT, data TEXT,
   imported_at TEXT, error TEXT);
--- Third-party ranking history (engine/dataforseo.py, opt-in): Google organic keywords per month, as DataforSEO
--- estimates them.
+-- Retired (16 Dec 2026): ranking history of the removed DataForSEO module. Kept so existing databases and the canary
+-- stay readable; nothing writes it any more.
 CREATE TABLE IF NOT EXISTS rank_history(site TEXT, month TEXT, keywords INT, top3 INT, top10 INT, etv REAL, at TEXT,
   PRIMARY KEY(site, month));
--- DataforSEO spend ledger: a row is reserved at the estimated cost before each paid call (under a write lock, so two
--- processes cannot both take the last of the budget), then settled at the cost the answer states, released when the
--- request was refused, or kept as 'unknown' at the reservation when the outcome is not known (timeout, crash).
+-- Retired (16 Dec 2026): the removed DataForSEO module's spend ledger. Kept for existing databases; never written.
 CREATE TABLE IF NOT EXISTS dataforseo_spend(id INTEGER PRIMARY KEY AUTOINCREMENT, month TEXT, site TEXT,
   reserved REAL, actual REAL, status TEXT, at TEXT, settled_at TEXT, note TEXT);
 CREATE INDEX IF NOT EXISTS dataforseo_spend_month ON dataforseo_spend(month, status);

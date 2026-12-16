@@ -8,7 +8,7 @@ the four checks added on 9 Dec 2026 and what stays manual.
 
 | Step | Where it runs | Notes |
 |---|---|---|
-| Observe | `discover`, `audit`, `google`, `bing`, `traffic`, `queries`, `crawl`, `ga4`, `revenue`, **`equity`**, **`dataforseo`** | Each daily run. Search equity covers 16 months, once a week |
+| Observe | `discover`, `audit`, `google`, `bing`, `traffic`, `queries`, `crawl`, `ga4`, `revenue`, **`equity`** | Each daily run. Search equity covers 16 months, once a week |
 | Diagnose | `triage`, `diagnose`, `recovery`, `revival`, `cannibal`, `neardup`, `aeo`, **`equity.source`**, **`churn`** | URL-level states, site-level collapse, lost clicks, scaled content |
 | Prioritize | `model.score`, `opportunities`, `actioncards`, dashboard Today (`guide.js`) | Ranked by expected gain. Site-wide problems come before page work |
 | Back up | `out/backups/` (cleanups), the prune helper's single option, `wp.update(expect=...)` | A save is refused if someone else changed the post since it was read |
@@ -75,14 +75,12 @@ A change made by hand, by a Claude session or by another engine gets one JSON fi
 - **Rankings.** These results never change the engine's own rankings.
 - **Invalid records.** They are logged and shown by `python indexengine.py interventions`.
 
-### Ranking history (`engine/dataforseo.py`, opt-in)
-- **Off by default.** It runs only with `Index-Engine-DataforSEO.txt` (login on the first line, API password on the
-  second) or `DATAFORSEO_LOGIN`/`DATAFORSEO_PASSWORD`.
-- **Data.** One `historical_rank_overview` call per site every 28 days, stored by month in `rank_history`.
-- **Budget.** The cost DataforSEO states for each call is summed per calendar month. A call that would take the month
-  past `INDEX_ENGINE_DATAFORSEO_MONTHLY_USD` (default $1) is not made.
-- **Alert.** `rankings_collapsed` (warn) fires when the last complete month keeps under 20% of the best of the 12
-  before it. The alert says it is a third-party estimate.
+### DataForSEO: forbidden (removed 16 Dec 2026)
+- The module, its call in the daily run, its budget settings and its hosted secrets are gone. A capped budget on a
+  forbidden spend is not compliance.
+- `tick`, `run` and `publish` exit with code 3 while `Index-Engine-DataforSEO.txt` or `DATAFORSEO_LOGIN`,
+  `DATAFORSEO_PASSWORD` or `INDEX_ENGINE_DATAFORSEO_FILE` exists; the hosted runner fails if a `DATAFORSEO_*` secret is
+  set. Open `rankings_collapsed` alerts close on the next run. `rank_history` and `dataforseo_spend` stay as inert tables.
 
 ## Known blockers (9 Dec 2026)
 - **gearuptofit.com and affiliatemarketingforsuccess.com have no WordPress application password on the PC.** Links,

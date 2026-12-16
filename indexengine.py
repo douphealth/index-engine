@@ -1149,9 +1149,9 @@ def trickle_active(db):
 
 
 def growth_checks(db, args, sites):
-    """Search equity at risk (16 months), content churn by other writers and third-party ranking collapse: alerts on
-    Today and out/equity_at_risk.csv. Read-only towards the sites; each check fails alone."""
-    from engine import churn, dataforseo, equity
+    """Search equity at risk (16 months) and content churn by other writers: alerts on Today and
+    out/equity_at_risk.csv. Read-only towards the sites; each check fails alone."""
+    from engine import churn, equity
     if not args.no_creds:
         try:
             found = equity.run(db, sites)
@@ -1162,7 +1162,7 @@ def growth_checks(db, args, sites):
                 log(f"[equity] {n} pages with 16-month search history are out of search now ({path})")
         except Exception as e:
             log(f"[equity] check failed: {type(e).__name__}: {str(e)[:160]}")
-    for what, fn in (("churn", churn.raise_alerts), ("dataforseo", dataforseo.raise_alerts)):
+    for what, fn in (("churn", churn.raise_alerts),):
         try:
             fn(db, sites)
         except Exception as e:
@@ -1210,11 +1210,6 @@ def pipeline(db, args, sites):
             except Exception as e:
                 log(f"[aeo] llms.txt check failed: {type(e).__name__}: {str(e)[:160]}")
             crawl.pull(db, sites)                                  # which pages Googlebot/Bingbot fetched (Cloudflare analytics)
-            try:                                                   # opt-in, budget-capped: third-party ranking history
-                from engine import dataforseo
-                dataforseo.pull(db, sites)
-            except Exception as e:
-                log(f"[dataforseo] ranking history failed: {type(e).__name__}: {str(e)[:160]}")
             try:                                                   # v3: the owner's revenue files and GA4 (read-only)
                 from engine import revenue, ga4
                 try:
@@ -1955,11 +1950,27 @@ def build_parser():
     return ap
 
 
+def forbidden_spend():
+    """What DataForSEO credentials are present (file paths and env names; never values). DataForSEO is forbidden in this
+    engine by the owner's hard rule: a budget cap on a forbidden thing is not compliance, so the engine refuses to run
+    at all while any credential for it is on the machine."""
+    found = [str(p) for p in config.FORBIDDEN_CREDENTIAL_FILES if Path(p).exists()]
+    found += [f"${name}" for name in config.FORBIDDEN_CREDENTIAL_ENV if os.environ.get(name)]
+    return found
+
+
 def main():
     install_crash_capture()
     utf8_stdout()
     args = build_parser().parse_args()
     if args.command in ("tick", "run", "publish"):
+        found = forbidden_spend()
+        if found:
+            msg = ("REFUSING TO RUN: DataForSEO credentials are present (" + ", ".join(found) + "). DataForSEO is "
+                   "forbidden in the Index Engine. Delete them (or move them out of the portfolio folder) and run again.")
+            log(msg)
+            print(msg, file=sys.stderr)
+            sys.exit(3)
         console_guards()
     try:
         if args.command == "run":

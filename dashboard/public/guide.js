@@ -384,7 +384,7 @@
     access_wordpress: (n, s) => `WordPress login failed for ${s}`,
     equity_at_risk: (n, s) => `Pages with search history are out of search on ${s}`,
     content_churn: (n, s) => `Something keeps rewriting posts on ${s}`,
-    rankings_collapsed: (n, s) => `${s} lost most of its rankings (DataforSEO)`,
+    rankings_collapsed: (n, s) => `${s} lost most of its rankings (retired check)`,
   };
   const ALERT_GO = {      // kind -> [button, href(site)]
     became_blocked: ["See pages", (s) => `#/site/${encodeURIComponent(s)}?bucket=NOINDEX`],
