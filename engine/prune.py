@@ -372,6 +372,10 @@ def apply(db, items, settings, clients, report, undo_only=False):
             continue
         if done[site] >= cap or not pace.allow(site):
             continue
+        from .incident import open_incident
+        if open_incident(db, site):                  # a noindex incident is open: no new noindex/redirect on the site
+            log(f"[prune] {site}: held while a noindex incident is open")
+            continue
         if site not in ready:
             ready[site] = install_helper(wpc)
         ok, why = ready[site]

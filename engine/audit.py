@@ -642,13 +642,16 @@ def _became_blocked(db, site, rec):
     if _consolidated(rec):
         alerts.add_to_group(db, site, "pages_redirected", "warn", rec["url"], f"to {_path(rec['final_url'])}", REDIRECTED_GROUP)
         return
+    from .incident import rules_note
+    note = rules_note(db, site)                     # every wave alert says how many noindex rules are the engine's own
     if alerts.page_stakes(db, rec["url"]) == "high":
         alerts.add(db, site, rec["url"], "became_blocked", "high",
-                   f"Was indexable, now {_why_blocked(rec)}. {alerts.click_note(db, rec['url'])}")
+                   f"Was indexable, now {_why_blocked(rec)}. {alerts.click_note(db, rec['url'])} {note}")
         return
     why = _why_blocked(rec)
     why = why if not why.startswith(("redirecting to", "canonical pointing to")) else why.split(" to ")[0]
-    alerts.add_to_group(db, site, "pages_blocked", "warn", rec["url"], why, BLOCKED_GROUP)
+    alerts.add_to_group(db, site, "pages_blocked", "warn", rec["url"], why,
+                        lambda items, n: BLOCKED_GROUP(items, n) + " " + note)
     n, earlier = _blocked_this_week(db, site)
     if n >= 20 and n >= SITEWIDE_SHARE * (_site_indexable(db, site) + n):
         # So many looks site-wide (a theme or plugin switch), not a page-by-page cleanup. Counted over the week's open
@@ -658,7 +661,7 @@ def _became_blocked(db, site, rec):
                          + alerts.open_only(db) + " ORDER BY id DESC LIMIT 1", (site,)).fetchone()
         if row:
             data = json.loads(row["data"] or "{}")
-            message = BLOCKED_GROUP(data.get("items") or [], data.get("n") or 0)
+            message = BLOCKED_GROUP(data.get("items") or [], data.get("n") or 0) + " " + note
             if earlier:
                 message += (f" With the {earlier:,} reported in the last 7 days, {n:,} pages of this site stopped being "
                             "indexable: that looks site-wide (a theme or SEO plugin change), not a page-by-page cleanup.")

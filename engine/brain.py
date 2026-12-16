@@ -81,6 +81,13 @@ def analyze(db, sites):
             results[_s].setdefault('decisions', []).extend(diagnose.decisions(_s, diag.get(_s)))
     except Exception as e:
         log(f'[diagnose] failed: {str(e)[:160]}')
+    try:                                           # noindex incidents: urgent alert, tier-1 decision, freeze (P0)
+        from . import incident
+        incident.run(db, list(results))
+        for _s in results:
+            results[_s].setdefault('decisions', []).extend(incident.decisions(db, _s))
+    except Exception as e:
+        log(f'[incident] failed: {type(e).__name__}: {str(e)[:160]}')
     pruned, demoted = prune_targets(db, results), demoted_sites(results)
     try:
         from . import interventions, ledger

@@ -18,6 +18,12 @@ from engine import actioncards, brain, crawl, diagnose, store, triage
 NOW = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
 
 
+def attest(*sites):
+    """The owner's attestation (engine/incident.py) that every noindex on these sites is deliberate, dated today."""
+    att = {s: [{"all": True, "urls": set(), "reason": "test", "attested_at": NOW.date().isoformat()}] for s in sites}
+    return patch("engine.incident.attestations", return_value=att)
+
+
 def ago(days):
     return (NOW - dt.timedelta(days=days)).isoformat()
 
@@ -124,14 +130,27 @@ class Diagnose(unittest.TestCase):
         f.run(s)
         self.assertEqual(tuple(f.row(u)[k] for k in ("cls", "cause", "confidence")), ("technical", "NOINDEX_IN_SITEMAP", "high"))
 
-    def test_a_standing_noindex_is_intentional_unless_it_earns_clicks(self):
+    def test_an_old_unexplained_noindex_is_never_intentional(self):
+        """P0 (16 Dec 2026): age alone used to turn an unexplained noindex into 'intentional, needs no action'."""
+        f, s = self.f, "one.test"
+        old = f.page(s, noindex=1, in_sitemap=0)
+        f.db.execute("INSERT INTO alerts(at, site, url, kind, severity, message) VALUES(?,?,?,?,?,?)",
+                     (ago(45), s, old, "became_blocked", "high", "Was indexable, now noindex"))
+        f.run(s)
+        got = f.row(old)
+        self.assertEqual((got["cls"], got["cause"]), ("technical", "NOINDEX_UNATTESTED"))
+        self.assertIn("attest", got["cause_action"])
+        self.assertIn(f"diagnose:{s}:NOINDEX_UNATTESTED", [d["id"] for d in diagnose.decisions(s, f.tallies[s])])
+
+    def test_a_standing_noindex_is_intentional_only_when_attested_and_not_earning(self):
         f, s = self.f, "one.test"
         quiet = f.page(s, noindex=1, in_sitemap=0)
         earner = f.page(s, noindex=1, in_sitemap=0, bing_clicks=3, bing_impr=40)
-        f.run(s)
+        with attest(s):
+            f.run(s)
         got = f.row(quiet)
         self.assertEqual((got["cls"], got["cause"], got["confidence"], got["cause_action"]),
-                         ("intentional", "STANDING_NOINDEX", "medium", "none: intentional"))
+                         ("intentional", "STANDING_NOINDEX", "high", "none: intentional"))
         got = f.row(earner)
         self.assertEqual((got["cls"], got["cause"], got["confidence"]), ("intentional", "STANDING_NOINDEX", "low"))
         self.assertTrue(got["cause_action"].startswith("Confirm it should stay out"))
@@ -159,16 +178,20 @@ class Diagnose(unittest.TestCase):
         self.assertEqual((got["cls"], got["cause"], got["cause_action"]), ("intentional", "PRUNED_WITH_APPROVAL", "none: intentional"))
         self.assertTrue(any(e["src"] == "owner" for e in got["evidence"]))
 
-    def test_the_owner_s_own_prune_on_gearuptofit(self):
+    def test_the_owner_s_own_prune_on_gearuptofit_needs_an_attestation(self):
         f, s = self.f, "gearuptofit.com"
         u = f.page(s, noindex=1, in_sitemap=0)
         f.run(s)
+        got = f.row(u)
+        self.assertEqual((got["cls"], got["cause"]), ("technical", "NOINDEX_UNATTESTED"))
+        with attest(s):
+            f.run(s)
         got = f.row(u)
         self.assertEqual((got["cls"], got["cause"], got["confidence"], got["cause_action"]),
                          ("intentional", "OWNER_NOINDEX", "high", "none: intentional"))
         owner = [e for e in got["evidence"] if e["src"] == "owner"]
         self.assertEqual(len(owner), 1)
-        self.assertIn("gutf_prune_noindex_ids", owner[0]["fact"])
+        self.assertIn("attestation", owner[0]["fact"])
 
     def test_a_recent_noindex_with_clicks_on_gearuptofit_is_put_to_the_owner(self):
         """GR8: on gearuptofit every noindex outside the sitemap read as the owner's own prune, before the recent-change
@@ -180,7 +203,8 @@ class Diagnose(unittest.TestCase):
         for u, days in ((recent_clicks, 5), (recent_none, 5), (old_clicks, 45)):
             f.db.execute("INSERT INTO alerts(at, site, url, kind, severity, message) VALUES(?,?,?,?,?,?)",
                          (ago(days), s, u, "became_blocked", "high", "Was indexable, now noindex"))
-        f.run(s)
+        with attest(s):
+            f.run(s)
         got = f.row(recent_clicks)
         self.assertEqual((got["cls"], got["cause"]), ("technical", "NOINDEX_RECENT_CHANGE"))
         self.assertTrue(got["cause_action"].startswith("Confirm the noindex was set on purpose"))
@@ -577,7 +601,8 @@ class SiteRollupAndDecisions(unittest.TestCase):
         f, s = self.f, "gearuptofit.com"
         f.page(s, noindex=1)
         quiet = f.page(s, noindex=1, in_sitemap=0)
-        f.run(s)
+        with attest(s):
+            f.run(s)
         clean = actioncards.clean(diagnose.decisions(s, f.tallies[s]), [s])
         self.assertEqual([(c["id"], c["owner_only"]) for c in clean], [(f"diagnose:{s}:NOINDEX_IN_SITEMAP", True)])
         out = diagnose.site_rollup(f.db, f.results, f.tallies)[s]

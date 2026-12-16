@@ -937,6 +937,8 @@ def apply(db, links, settings, clients, report, undo_only=False):
     # Off unless the owner switched it on (P0, 16 Dec 2026: it was on by default). Autonomous mode implies it.
     autopilot = settings.get("link_autopilot") is True or bool(settings.get("autonomous"))
     pace = pacing.Gate(db, settings, "links")
+    from . import incident
+    frozen = incident.frozen_urls(db)                # pages in an open noindex incident: no link to or from them
     done = defaultdict(int)
     for r in db.execute("SELECT site FROM link_ops WHERE status='applied' AND julianday('now') - julianday(applied_at) < 1"):
         done[r["site"]] += 1
@@ -955,6 +957,9 @@ def apply(db, links, settings, clients, report, undo_only=False):
         if auto and (not autopilot or pacing.strict(site, settings)):
             continue                                 # every site is strict until the owner opts it out by name
         if status not in ("approved", "proposed") or done[site] >= cap:
+            continue
+        if lk["source"] in frozen or lk["target"] in frozen:
+            log(f"[links] held: {lk['source']} -> {lk['target']} touches a page in an open noindex incident")
             continue
         if not pace.allow(site):                     # one weekly touch budget per site, 48 h apart (engine/pacing.py)
             continue
