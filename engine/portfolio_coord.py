@@ -126,16 +126,59 @@ def build(db, site, today=None, keep_days=KEEP_DAYS):
     claims = sorted(latest.values(), key=lambda c: (c["kind"], c["url"]))
     return {"schema": SCHEMA, "repo": REPO, "domain": dom, "updated": today.isoformat(), "keep_days": keep_days,
             "acts": ["bing", "edit", "indexnow", "inspect"], "covers": ["bing", "edit", "indexnow", "inspect"],
-            "usage": {k: dict(sorted(v.items())) for k, v in sorted(usage.items())}, "claims": claims}
+            "usage": {k: dict(sorted(v.items())) for k, v in sorted(usage.items())}, "claims": claims,
+            "noindex": noindex_decisions(db, site, since)}
+
+
+NOINDEX_MECHANISM = "index-engine helper: robots meta via SEO plugin filters + X-Robots-Tag header + sitemap exclusion"
+
+
+def noindex_decisions(db, site, since):
+    """Every noindex this engine set on the site that is still live, whatever its age (a standing noindex matters to
+    the siblings as long as it serves), and those undone since `since`: [{url, post_id, day, status, guard}]. guard is
+    today's noindex guard verdict (engine/noindex_restore.py): restore (fails a gate), unconfirmed (a source is missing),
+    keep (passes). Public pages only; an error leaves the list empty and says so in the log, never fails the file."""
+    dom = _dom(site)
+    try:
+        rows = db.execute("SELECT url, post_id, applied_at, status FROM prune_ops WHERE site=? AND action='noindex' "
+                          "AND (status='applied' OR (status='undone' AND applied_at>=?)) ORDER BY url",
+                          (site, since)).fetchall()
+    except Exception:
+        return []
+    verdict = {}
+    if any(r["status"] == "applied" for r in rows):
+        try:
+            from . import noindex_restore
+            verdict = {x["url"]: x["verdict"] for x in noindex_restore.build(db, [site])}
+        except Exception as e:
+            log(f"[coord] {site}: noindex guard verdicts not computed ({type(e).__name__})")
+    out = []
+    for r in rows:
+        url, day = r["url"], str(r["applied_at"] or "")[:10]
+        if not url or not day or not _owns(dom, url) or "?" in url or "#" in url:
+            continue
+        e = {"url": url, "day": day, "status": "live" if r["status"] == "applied" else "undone",
+             "mechanism": NOINDEX_MECHANISM}
+        if r["post_id"]:
+            e["post_id"] = str(r["post_id"])
+        if r["status"] == "applied":
+            e["guard"] = verdict.get(url, "unknown")
+        out.append(e)
+    return out
 
 
 def dump(doc):
     """One header field and one claim per line, as the siblings write it, so git diffs stay small."""
-    head = {k: v for k, v in doc.items() if k != "claims"}
+    head = {k: v for k, v in doc.items() if k not in ("claims", "noindex")}
     lines = ["{"] + [f" {json.dumps(k)}: {json.dumps(v, sort_keys=True)}," for k, v in head.items()]
     lines.append(' "claims": [')
     claims = doc.get("claims") or []
     lines += [f"  {json.dumps(c, sort_keys=True)}{',' if i < len(claims) - 1 else ''}" for i, c in enumerate(claims)]
+    noindex = doc.get("noindex")
+    if noindex is not None:
+        lines.append(" ],")
+        lines.append(' "noindex": [')
+        lines += [f"  {json.dumps(c, sort_keys=True)}{',' if i < len(noindex) - 1 else ''}" for i, c in enumerate(noindex)]
     lines += [" ]", "}"]
     return "\n".join(lines) + "\n"
 

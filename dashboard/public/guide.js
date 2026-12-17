@@ -546,7 +546,7 @@
     }
 
     // ---- approvals (tier 1): the prune queue, cleanups and links that wait for the owner
-    const pruneCap = setting(c.state, "prunes_per_site_per_day", 25);
+    const pruneCap = setting(c.state, "prunes_per_site_per_day", 5);
     for (const g of pruneGroups(c)) {
       const n = g.rows.length;
       add({ key: `prune:${g.site}`, kind: "prune", tier: 1, rank: 2, site: g.site, label: "Approval", count: n, ids: g.ids,

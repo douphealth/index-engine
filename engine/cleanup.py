@@ -12,7 +12,9 @@ What it proposes to cut (whole sections: the heading and everything up to the ne
 Safety rules:
   * nothing is applied without the owner's approval in the dashboard, unless the owner switched on Autonomous mode;
     either way within the site's weekly touch budget shared with links and prunes (engine/pacing.py: default 3 a week,
-    48 h apart) and at most `cleanups_per_site_per_day`: every save re-dates a post. Autonomous mode adds two brakes per site: a canary (until one cleanup is confirmed gone from the
+    48 h apart) and at most `cleanups_per_site_per_day`. Every save keeps the post's modified date (keep_modified, the
+    field links.py uses since #42): cutting pipeline scaffolding is not a reason to re-date a post (sitemap lastmod,
+    dateModified, IndexNow/Bing resubmits). A site whose helper cannot keep the date gets no cleanup. Autonomous mode adds two brakes per site: a canary (until one cleanup is confirmed gone from the
     live page, at most one autonomous cleanup a day) and a circuit breaker (two failed autonomous cleanups within 24
     hours stop autonomous cleanups on that site for 24 hours and raise an urgent alert). Every site is left out of
     Autonomous mode until the owner opts it out of strict treatment by name (strict_opt_out);
@@ -480,6 +482,12 @@ def apply(db, items, settings, clients, report, undo_only=False):
     return touched
 
 
+def _keeps_date(wpc):
+    """Whether a save on this site can keep the modified date. A restore or an undo is never refused for it (taking
+    the engine's own change back lowers the risk), but keeps the date where the helper can."""
+    return "keep_modified" in (getattr(wpc, "helper_features", lambda: frozenset())() or ())
+
+
 def _apply_one(db, it, wpc, auto=False):
     try:
         wanted = it.get("sections")
@@ -498,7 +506,17 @@ def _apply_one(db, it, wpc, auto=False):
         bk.write_text(json.dumps({"item": {k: it.get(k) for k in ("id", "site", "url")}, "post": loc, "raw_before": raw},
                                  ensure_ascii=False), encoding="utf-8")
         try:
-            wpc.update(loc[0], loc[1], new, expect=raw, url=it["url"])    # a cut section is a content change: the date moves
+            # Keep the modified date (#42 did it for links; 263 cleanup saves re-dated posts before this).
+            wpc.update(loc[0], loc[1], new, expect=raw, keep_modified=True, url=it["url"])
+        except wp.DateWouldMove:
+            return False, ("not applied: this site has no helper that keeps the post's modified date, and removing "
+                           "scaffolding is not a reason to re-date a post (sitemap lastmod churn); nothing was saved")
+        except wp.DateMoved as e:
+            alerts.add(db, it["site"], it["url"], "redate_detected", "high",
+                       "A cleanup moved the post's modified date although the helper was asked to keep it. "
+                       f"{'The cleanup was taken back' if e.rolled_back else 'The cleanup could NOT be taken back: check the post'}. "
+                       "Cleanups on this site should stop until the helper's keep_modified works.")
+            return False, f"the modified date moved; {'rolled back' if e.rolled_back else 'NOT rolled back'} (alert raised)"
         except wp.WriteConflict:
             return False, "the post changed while the cleanup was being prepared (another editor or engine); nothing was saved"
         after, _ = wpc.raw(*loc)
@@ -506,7 +524,7 @@ def _apply_one(db, it, wpc, auto=False):
         had = Counter(_norm_heading(x["heading"]) for x in sections(raw))
         if after == raw or any(left[_norm_heading(g)] >= had[_norm_heading(g)] for g in gone):
             try:                                          # restore only what this save left: never another writer's text
-                wpc.update(loc[0], loc[1], raw, expect=after, url=it["url"])
+                wpc.update(loc[0], loc[1], raw, expect=after, keep_modified=_keeps_date(wpc), url=it["url"])
             except wp.WriteConflict:
                 return False, ("WordPress did not store the cleaned content, and the post changed again before it could "
                                "be restored (another editor or engine); the backup is in " + bk.name)
@@ -576,7 +594,7 @@ def _undo(db, it, wpc, report):
                    + op["backup"], None)
             return
         if not restored:
-            wpc.update(op["post_id"], op["post_type"], before, expect=raw, url=op["url"])
+            wpc.update(op["post_id"], op["post_type"], before, expect=raw, keep_modified=_keeps_date(wpc), url=op["url"])
         purged = purge(db, it["site"], [op["url"]])
         db.execute("UPDATE cleanup_ops SET status='undone' WHERE id=?", (it["id"],))
         report(it["id"], "undone", f"original content {'was already back' if restored else 'restored'} (cache purge: {purged})",

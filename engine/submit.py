@@ -15,6 +15,9 @@ Rules that keep this from being spam:
     Inspection is observation, and the Indexing API is not used for articles;
   * IndexNow first (one call reaches Bing and the other IndexNow engines), the Bing API when a site
     has no IndexNow key or IndexNow refuses the batch, both with --both.
+  * last, at the send itself (unsendable): never a URL this engine noindexed or redirected (a live prune rule), nor one
+    whose latest read, or a newer Google inspection, says not 200, redirected or noindex. The audit can predate the
+    rule: on 16 Dec 2026, 31 pages the engine itself had noindexed went to IndexNow on an older read.
 
 The Bing API gives each site a daily and a monthly allowance (100 a day for a new site). When it runs out
 the rest waits, and the log says how many wait and for how long; IndexNow has no such allowance.
@@ -193,6 +196,52 @@ def due(db, rows, channel, now=None):
     return [(u, lm) for _, _, _, u, lm in out]
 
 
+BLOCKED_STATES = ("BLOCKED_BY_META_TAG", "BLOCKED_BY_HTTP_HEADER")
+
+
+def unsendable(db, urls):
+    """{url: why} for the URLs that must never go to IndexNow or Bing now, whatever made them due: a rule this engine
+    set (prune_ops noindex or redirect, applied), a latest read that is not 200, redirected or noindex, no read at all,
+    or a Google inspection newer than that read that saw a noindex. Read-only, fails closed (an error drops them all)."""
+    urls = sorted(set(urls))
+    out = {}
+    try:
+        for i in range(0, len(urls), 400):
+            part = urls[i:i + 400]
+            marks = ",".join("?" * len(part))
+            for r in db.execute(f"SELECT url, action FROM prune_ops WHERE status='applied' AND url IN ({marks})", part):
+                out.setdefault(r[0], f"this engine's own {r[1]} rule is live")
+            seen = set()
+            for r in db.execute(f"""SELECT a.url, a.status, a.hops, a.noindex, a.noindex_src, a.checked_at,
+                                           g.indexing_state, g.inspected_at
+                                    FROM audits a LEFT JOIN gsc g ON g.url=a.url WHERE a.url IN ({marks})""", part):
+                seen.add(r[0])
+                if r[1] != 200:
+                    out.setdefault(r[0], f"its latest read answered HTTP {r[1]}")
+                elif r[2]:
+                    out.setdefault(r[0], "its latest read was redirected")
+                elif r[3]:
+                    out.setdefault(r[0], f"its latest read is noindex ({r[4] or 'meta or header'})")
+                elif r[6] in BLOCKED_STATES and (r[7] or "") > (r[5] or ""):
+                    out.setdefault(r[0], "Google's inspection, newer than the latest read, saw a noindex")
+            for u in part:
+                if u not in seen:
+                    out.setdefault(u, "never read")
+    except Exception as e:                          # fail closed: an unreadable table sends nothing
+        log(f"[submit] submission filter failed ({type(e).__name__}): nothing is sent")
+        return {u: "the submission filter could not read the database" for u in urls}
+    return out
+
+
+def _sendable(db, site, due_now):
+    """due_now with every unsendable URL removed; logs how many were held and why (first reasons)."""
+    drop = unsendable(db, {u for items in due_now.values() for u, _ in items})
+    if drop:
+        why = sorted({w for w in drop.values()})[:3]
+        log(f"[submit] {site}: {len(drop)} due URLs held at submission (noindex, redirect or non-200): {'; '.join(why)}")
+    return {ch: [(u, lm) for u, lm in items if u not in drop] for ch, items in due_now.items()}
+
+
 def site_gate(site, items):
     """Run the site's own pre-submission gate when it has one; keep only its PASS lines. Fails closed."""
     gate = config.SITE_GATES.get(site)
@@ -304,6 +353,7 @@ def run(db, sites, bing_client=None, bing_sites=None, indexnow_client=None, dry_
             union = list({u: lm for items in due_now.values() for u, lm in items}.items())
             passed = {u for u, _ in site_gate(site, union)}
             due_now = {ch: [(u, lm) for u, lm in items if u in passed] for ch, items in due_now.items()}
+        due_now = _sendable(db, site, due_now)
         if key:
             host, k, loc = key
             items = due_now["indexnow"][: min(cap, config.INDEXNOW_MAX_PER_POST)]
@@ -322,7 +372,8 @@ def run(db, sites, bing_client=None, bing_sites=None, indexnow_client=None, dry_
                 if not ok and can_bing and not use_bing:
                     # IndexNow refused the batch: the Bing API still reaches Bing today, within its allowance.
                     use_bing = True
-                    due_now["bing"] = [(u, lm) for u, lm in due(db, rows, "bing") if passed is None or u in passed]
+                    due_now["bing"] = _sendable(db, site, {"bing": [(u, lm) for u, lm in due(db, rows, "bing")
+                                                                     if passed is None or u in passed]})["bing"]
                     log(f"[submit] {site}: falling back to the Bing URL Submission API for this run")
                 left = len(due_now["indexnow"]) - len(items)
                 if ok and left > 0 and cap >= config.INDEXNOW_MAX_PER_POST:

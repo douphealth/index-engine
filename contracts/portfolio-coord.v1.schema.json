@@ -16,6 +16,22 @@
                "description": "kinds this file lists every time the engine acts; a kind in acts but not in covers is unknown to readers"},
     "usage": {"type": "object", "description": "{kind: {YYYY-MM-DD: calls}}",
               "additionalProperties": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}},
+    "noindex": {
+      "type": "array",
+      "description": "Optional (index-engine): every noindex this engine set on the site that still serves, whatever its age, and those undone within keep_days. guard is today's noindex-guard verdict: restore (fails a gate), unconfirmed (a source is missing), keep (passes). Readers that do not know this field ignore it.",
+      "items": {
+        "type": "object",
+        "required": ["url", "day", "status"],
+        "properties": {
+          "url": {"type": "string"},
+          "day": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$"},
+          "status": {"enum": ["live", "undone"]},
+          "post_id": {"type": "string"},
+          "mechanism": {"type": "string"},
+          "guard": {"enum": ["restore", "unconfirmed", "keep", "unknown"]}
+        }
+      }
+    },
     "claims": {
       "type": "array",
       "items": {

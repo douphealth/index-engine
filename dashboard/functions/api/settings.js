@@ -25,7 +25,7 @@ const VALIDATE = {
   link_autopilot: isBool,
   links_per_site_per_day: (v) => Number.isInteger(v) && v >= 0 && v <= 10,
   cleanups_per_site_per_day: (v) => Number.isInteger(v) && v >= 0 && v <= 30,
-  prunes_per_site_per_day: (v) => Number.isInteger(v) && v >= 0 && v <= 100,
+  prunes_per_site_per_day: (v) => Number.isInteger(v) && v >= 0 && v <= 5,  // engine/prune.py MAX_PER_DAY (noindex incident, Dec 2026)
   holdout_pct: (v) => Number.isInteger(v) && v >= 0 && v <= 30,
   // One weekly touch budget per site shared by links, cleanups and prunes, 48 h apart at least (engine/pacing.py).
   touches_per_site_per_week: (v) => Number.isInteger(v) && v >= 0 && v <= 4,

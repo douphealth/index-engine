@@ -1918,7 +1918,7 @@ def build_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", choices=["run", "tick", "publish", "status", "seed", "selftest", "doctor", "update", "onboard",
                                         "interventions", "canary", "runtime", "recovery", "transitions", "rules-audit",
-                                        "backup", "restore", "coord-export", "lease"])
+                                        "backup", "restore", "coord-export", "lease", "noindex-restore"])
     ap.add_argument("--site", action="append", help="limit to a site (repeatable)")
     ap.add_argument("--dry-run", action="store_true", help="decide everything, submit and change nothing")
     ap.add_argument("--no-submit", action="store_true", help="skip the submission stage")
@@ -1940,7 +1940,13 @@ def build_parser():
     ap.add_argument("--inspect-max", type=int, help="max URL inspections per property this run (0 = none)")
     ap.add_argument("--submit-max", type=int, help="max URLs to submit per site per channel this run")
     ap.add_argument("--bing-check", type=int, default=200, help="GetUrlInfo checks per site this run")
-    ap.add_argument("--db", help="canary: the database COPY to check (never the live one)")
+    ap.add_argument("--db", help="canary: the database COPY to check (never the live one); noindex-restore: read the "
+                                 "list from this database (a copy is fine)")
+    ap.add_argument("--apply", action="store_true", help="noindex-restore: undo the engine's own noindex for the rows of "
+                                                         "--list (owner-approved only; without it: dry run, list only)")
+    ap.add_argument("--list", dest="restore_list", help="noindex-restore --apply: the reviewed noindex_restore_list.json")
+    ap.add_argument("--url", action="append", help="noindex-restore --apply: only these URLs of the list (repeatable)")
+    ap.add_argument("--max-gets", type=int, default=40, help="noindex-restore: live GETs for the dry-run list (default 40)")
     ap.add_argument("--top", type=int, default=20, help="recovery: rows to print per site")
     ap.add_argument("--cohort", type=int, default=0, help="recovery: pick this many treated URLs and matched controls")
     ap.add_argument("--save", action="store_true", help="recovery: record the cohort (local database only)")
@@ -1961,6 +1967,46 @@ def build_parser():
     ap.add_argument("--from", dest="seed_from", default=str(config.PORTFOLIO / "portfolio-audit-2026-09-17" / "data"),
                     help="seed: folder with an export_gsc_bing.py export")
     return ap
+
+
+def noindex_restore_cmd(args):
+    """Without --apply (the default): read-only. Every live engine noindex judged by today's noindex guard, at most
+    --max-gets polite live GETs, written to out/noindex_restore_list.{md,csv,json} (or --out). With --apply --list FILE:
+    undo exactly the engine's own rule for that file's 'restore' rows (--site/--url narrow it), with a backup of the
+    site's rules and a live re-check. Applying needs the owner's explicit approval of that list."""
+    from engine import noindex_restore
+    if not args.apply:
+        db = store.connect(Path(args.db)) if args.db else store.connect()
+        rows = noindex_restore.build(db, args.site)
+        gets = noindex_restore.live(rows, max(0, min(40, args.max_gets)))     # read-only GETs, at most 40
+        paths = noindex_restore.write(rows, args.out or config.OUT, gets)
+        for site, s_ in sorted(noindex_restore.summary(rows).items()):
+            print(f"{site}: restore {s_['restore']}, unconfirmed {s_['unconfirmed']}, keep {s_['keep']}; "
+                  f"trust pages: {len(s_['trust'])}")
+        print(f"Dry run, nothing changed. List: {paths['md']}")
+        return 0
+    if not args.restore_list:
+        print("noindex-restore --apply needs --list <the reviewed noindex_restore_list.json>", file=sys.stderr)
+        return 2
+    blocked = write_gate()
+    if blocked:
+        print(f"noindex-restore: writes are blocked here: {blocked}", file=sys.stderr)
+        return 2
+    rows = json.loads(Path(args.restore_list).read_text(encoding="utf-8"))["rows"]
+    rows = [r for r in rows if (not args.site or r["site"] in args.site) and (not args.url or r["url"] in args.url)]
+    db = store.connect()
+    dash = None if args.no_dashboard else Dashboard.from_config()
+
+    def report_(pid, status, result, applied_at):
+        if dash is not None:
+            safe(dash.prune_result, pid, status, result, applied_at, what="report prune restore")
+
+    with RunLock():
+        clients = wp_clients(sorted({r["site"] for r in rows if r.get("verdict") == "restore"}), db)
+        out = noindex_restore.restore(db, rows, clients, report_)
+    for url, status, msg in out:
+        print(f"{status:<13} {url}  {msg}")
+    return 0 if all(st in ("restored", "skipped") for _, st, _ in out) else 1
 
 
 def forbidden_spend():
@@ -2063,6 +2109,8 @@ def main():
             sys.exit(statebackup.cli_restore(args, None if (args.from_file and not args.handoff) else Dashboard.from_config()))
         elif args.command == "lease":               # take (exit 0) or report the holder (exit 75); --release gives it back
             sys.exit(lease_cmd(args))
+        elif args.command == "noindex-restore":     # dry run: the restore list; --apply: owner-approved undo
+            sys.exit(noindex_restore_cmd(args))
         elif args.command == "coord-export":        # this engine's portfolio-coord/1 claims, one file per site
             from engine import portfolio_coord
             out = portfolio_coord.export(store.connect(), args.site or config.SITES, args.out or (config.OUT / "coord"))

@@ -875,7 +875,7 @@ function viewSettings() {
   const touchBudget = number("touches_per_site_per_week", 3, 0, 4);
   const touchGap = number("touch_spacing_hours", 48, 48, 336);
   const cleanCap = number("cleanups_per_site_per_day", 10, 0, 30);
-  const pruneCap = number("prunes_per_site_per_day", 25, 0, 100);
+  const pruneCap = number("prunes_per_site_per_day", 5, 0, 5);
   const holdPct = number("holdout_pct", 10, 0, 30);
   const linkCap = number("links_per_site_per_day", 5, 0, 10);
   const autopilot = box("link_autopilot", false);   // off unless turned on (P0 pacing, 16 Dec 2026)
@@ -931,7 +931,7 @@ function viewSettings() {
       field("Changes per site per week, links + cleanups + prunes together (max 4)", touchBudget, "One budget for every change the engine makes to a site. Your gate is 2-3 a week; 0 pauses all changes."),
       field("Hours between two changes on one site (at least 48)", touchGap, "A second change on the same site waits at least this long."),
       field("Cleanups applied per site per day (max 30)", cleanCap, "Cleanups beyond this wait for the next day. Each one saves and re-dates a post. 0 pauses cleanups."),
-      field("Prunes applied per site per day (max 100)", pruneCap, "Noindex and 301 rules from the prune queue. They never apply without your approval, even in Autonomous mode; this only spreads approved ones over days. 0 pauses them."),
+      field("Prunes applied per site per day (max 5)", pruneCap, "Noindex and 301 rules from the prune queue. They never apply without your approval, even in Autonomous mode; this only spreads approved ones over days. 0 pauses them."),
       field("Control group: share of pages held back (0 to 30%)", holdPct, "A fixed share of the pages a link or cleanup could go to waits 31 days, so Results can show what the change itself does. 0 switches the experiment off."),
       save()),
     h("div", { class: "card stack" }, h("h2", { text: "Internal links" }),

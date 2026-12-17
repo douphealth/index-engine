@@ -27,6 +27,21 @@ def evidence(db, days=1, inbound=True, complete=True, equity=True):
                    "VALUES(?,?,?,?,?,?,?,?,?)", (S, "2025-08-01", "2026-11-28", 1, 1, 0, "equity-v2", "current", iso(days)))
 
 
+def site_gates_pass(db, indexed=5, known=25, nav=()):
+    """The site-level noindex guard passes (engine/noindex_guard.py): Google indexes under half of `known` pages with a
+    verdict, and the home page was read recently with its links (`nav`: paths it links to outside the content)."""
+    for i in range(known):
+        db.execute("INSERT OR REPLACE INTO triage(url, site, bucket, flags) VALUES(?,?,?,?)",
+                   (f"https://{S}/verdict-{i}/", S, "INDEXED" if i < indexed else "CRAWLED_NOT_INDEXED", ""))
+    home = f"https://{S}/"
+    db.execute("INSERT OR IGNORE INTO urls(url, site, kind, first_seen) VALUES(?,?,?,?)", (home, S, "page", iso(400)))
+    db.execute("INSERT OR IGNORE INTO audits(url) VALUES(?)", (home,))
+    db.execute("UPDATE audits SET status=200, hops=0, checked_at=? WHERE url=?", (iso(1), home))
+    db.execute("INSERT OR REPLACE INTO links(src, dst, in_content) VALUES(?,?,1)", (home, f"https://{S}/some-article/"))
+    for p in nav:
+        db.execute("INSERT OR REPLACE INTO links(src, dst, in_content) VALUES(?,?,0)", (home, f"https://{S}/{p}/"))
+
+
 class PlanEvidenceTests(unittest.TestCase):
     def setUp(self):
         self.db = new_db()
@@ -94,6 +109,7 @@ class ExecutionRevalidationTests(unittest.TestCase):
                         (iso(1), self.url))
         self.db.execute("INSERT INTO triage(url, site, bucket, flags) VALUES(?,?,?,?)", (self.url, S, "CRAWLED_NOT_INDEXED", ""))
         evidence(self.db)
+        site_gates_pass(self.db)
         self.item = {"id": "a" * 16, "site": S, "url": self.url, "action": "noindex", "status": "approved"}
 
     def test_clean_evidence_passes(self):

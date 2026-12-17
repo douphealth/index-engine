@@ -28,7 +28,7 @@ import re
 from collections import Counter, defaultdict
 from urllib.parse import quote, urlsplit
 
-from . import memo
+from . import memo, noindex_guard
 from .triage import BLOCKERS, clean_title, tokens
 from .util import days_since
 
@@ -420,7 +420,7 @@ def prune_plan(db, site, buckets, dups, inbound=None, artifacts=None):
     strength = {r["url"]: 5 * (r["gc"] + r["bc"]) + 0.05 * (r["gi"] + r["bi"]) for r in live}
     indexed = [(r["url"], r["title"] or "", strength[r["url"]]) for r in live
                if buckets[r["url"]][0] == "INDEXED" or r["gc"] + r["bc"] > 0]
-    out = []
+    out, guard = [], None
     for r in live:
         url = r["url"]
         bucket, flags = buckets[url]
@@ -490,6 +490,13 @@ def prune_plan(db, site, buckets, dups, inbound=None, artifacts=None):
         else:
             d, why = "review", (f"No clicks and {impr} impressions, but nothing else counts against it"
                                 f"{' (indexed by Google)' if bucket == 'INDEXED' else ''}. Owner's call: improve, merge or keep.")
+        if d in ("noindex", "redirect", "merge"):
+            # Trust and utility pages and pages in the site navigation are never pruned (noindex incident, Dec 2026).
+            guard = guard or noindex_guard.Context(db)
+            held = noindex_guard.page_reasons(db, site, url, "redirect", guard, r["kind"] or "", r["title"] or "")
+            if held:
+                d, why = "keep", f"Never pruned: {'; '.join(held)}."
+                ev.pop("target", None)
         out.append({**ev, "decision": d, "why": why})
     order = {d: i for i, d in enumerate(("fix", "noindex", "merge", "redirect", "review", "keep"))}
     out.sort(key=lambda x: (order[x["decision"]], -(x["google_impr_90d"] + x["bing_impr"]), x["url"]))
@@ -563,6 +570,11 @@ def revalidate(db, item):
             return "the redirect target is not about the same subject"
     else:
         return f"unknown action {action}"
+    # The noindex guard (engine/noindex_guard.py): trust/utility and navigation pages, sites at or over 50% indexed,
+    # any click, 20+ impressions, inbound links, and any source missing for the site.
+    held = noindex_guard.check(db, site, url, action)
+    if held:
+        return "; ".join(held)
     return None
 
 

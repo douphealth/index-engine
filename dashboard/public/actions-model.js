@@ -570,7 +570,7 @@
     if (g.status === "undo_failed") aliases.push("undo_failed");
     const redirect = g.kind === "prune" && g.rows.some((r) => r.action === "redirect");
     const owner = g.kind === "cleanup" && guide() && g.rows.some((r) => guide().ownerOnly(r));
-    const cap = { prune: ctx.cap("prunes_per_site_per_day", 25), cleanup: ctx.cap("cleanups_per_site_per_day", 10), link: ctx.cap("links_per_site_per_day", 5) }[g.kind];
+    const cap = { prune: ctx.cap("prunes_per_site_per_day", 5), cleanup: ctx.cap("cleanups_per_site_per_day", 10), link: ctx.cap("links_per_site_per_day", 5) }[g.kind];
     const verification = ["applied", "verified"].includes(g.lc) || g.kind === "request" ? groupVerification(g.kind, g.rows, g.vers, ctx.now) : null;
     const first = (f) => (g.rows.find(f) || {});
     let title, why;
