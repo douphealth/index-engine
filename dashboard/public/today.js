@@ -234,7 +234,7 @@ const TodayUI = (() => {
       if (!r.ok) { failed = (r.body || {}).error || `HTTP ${r.status}`; break; }
       changed += Number(r.body.changed) || 0;
     }
-    const cap = Number(todaySetting("prunes_per_site_per_day", 25));
+    const cap = Number(todaySetting("prunes_per_site_per_day", 5));
     await loadAll();
     render();
     if (failed) {
@@ -260,7 +260,7 @@ const TodayUI = (() => {
   /** 'Approve all' for prunes: a sheet with each site's count, evidence, pace and the undo note. More than 50 pages
       at once must be approved one site at a time. */
   function openPruneSheet(site) {
-    const cap = Number(todaySetting("prunes_per_site_per_day", 25));
+    const cap = Number(todaySetting("prunes_per_site_per_day", 5));
     const disabled = new Set(todaySetting("sites_disabled", []) || []);
     const live = ((S.summary && S.summary.sites) || []).map((s) => s.site).filter((s) => !disabled.has(s));
     const rows = TodayModel.pruneSites(S.st.prunes, live, cap);

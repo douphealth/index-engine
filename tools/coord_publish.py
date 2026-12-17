@@ -92,6 +92,21 @@ def valid(doc, domain, today=None):
             return "claim has an invalid URL"
         if not (host == domain or host.endswith("." + domain)):
             return "claim for another host"
+    noindex = doc.get("noindex", [])
+    if not isinstance(noindex, list):
+        return "noindex is not a list"
+    for n in noindex:                       # this engine's noindex decisions (engine/portfolio_coord.noindex_decisions)
+        if not isinstance(n, dict) or n.get("status") not in ("live", "undone"):
+            return "bad noindex entry"
+        d = _day(n.get("day"))
+        if d is None or d > today + dt.timedelta(days=MAX_SKEW_DAYS):
+            return "bad noindex day"
+        raw = n.get("url")
+        if not isinstance(raw, str) or any(ch.isspace() or ord(ch) < 32 for ch in raw) or "?" in raw or "#" in raw:
+            return "noindex entry is not a public canonical URL"
+        host = (urlsplit(raw).hostname or "").lower().removeprefix("www.")
+        if urlsplit(raw).scheme not in ("http", "https") or not (host == domain or host.endswith("." + domain)):
+            return "noindex entry for another host"
     return None
 
 

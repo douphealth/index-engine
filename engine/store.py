@@ -277,6 +277,9 @@ MIGRATIONS = [
     "error_class TEXT)",
     "CREATE INDEX IF NOT EXISTS run_stages_run ON run_stages(run_id)",
     # Recovery P1: one row per valuable URL Google does not index, with why, what to do and how success is judged.
+    # Noindex guard (Dec 2026): 1 when the page links to dst outside its content (menu, header, footer, sidebar), even
+    # if it also links to it from the text; NULL on rows read before (noindex_guard falls back to in_content=0).
+    "ALTER TABLE links ADD COLUMN in_nav INT",
     "CREATE TABLE IF NOT EXISTS recovery_items(url TEXT PRIMARY KEY, site TEXT, reason TEXT, confidence TEXT, "
     "evidence_at TEXT, action TEXT, dependency TEXT, owner TEXT, next_check TEXT, success TEXT, score REAL, rank INT, "
     "updated_at TEXT)",

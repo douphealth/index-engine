@@ -542,7 +542,7 @@ function pagedList(v, key, items, card, empty) {
    count and go in slices the endpoints accept (100 links, 200 cleanups or prunes per request). Every approval is still
    the owner's own tap; nothing here approves on its own. */
 const QUEUES = {
-  prune: { path: "/api/prune", size: 200, key: "prunes", route: "prune", one: "page", many: "pages", cap: () => Number(setting("prunes_per_site_per_day", 25)) },
+  prune: { path: "/api/prune", size: 200, key: "prunes", route: "prune", one: "page", many: "pages", cap: () => Number(setting("prunes_per_site_per_day", 5)) },
   cleanup: { path: "/api/cleanup", size: 200, key: "cleanups", route: "cleanups", one: "post", many: "posts", cap: () => Number(setting("cleanups_per_site_per_day", 10)) },
   link: { path: "/api/link", size: 100, key: "links", route: "links", one: "link", many: "links", cap: () => Number(setting("links_per_site_per_day", 5)) },
 };

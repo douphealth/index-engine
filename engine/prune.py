@@ -15,6 +15,10 @@ below), through the Code Snippets plugin's REST API. It keeps every rule in one 
 nothing else; deactivating the snippet turns every rule off at once. The engine installs it the first time an approved
 proposal needs it, checks the home page still answers afterwards, and switches it off again if it does not.
 
+Every proposal and every approved row passes the noindex guard (engine/noindex_guard.py) when proposed and again right
+before the rule is written: never trust, utility or navigation pages, only on sites under 50% indexed, no click, under
+20 impressions, no inbound link, and a missing source blocks the site. At most MAX_PER_DAY a site in any 24 hours.
+
 Each applied rule is verified on the live page (a cache-busting URL, then the plain one), recorded in prune_ops, and
 can be undone from the dashboard. Sites with their own prune system or no Code Snippets plugin are left out (EXCLUDED).
 """
@@ -31,8 +35,11 @@ from .util import log, norm, now_iso
 
 MIN_AGE_DAYS = 120
 MAX_IMPR = 20
-MAX_PER_DAY = 100
-DEFAULT_PER_DAY = 25
+# Noindex incident (7-14 Dec 2026): 25 a site a day let 90 rules go live in 8 minutes. Now at most 5 a site in any 24
+# hours (the owner may lower it, never raise it), every rule counted whatever its status now (an undo never frees a
+# slot), and the weekly touch budget (engine/pacing.py, 48 h apart) spreads them over days.
+MAX_PER_DAY = 5
+DEFAULT_PER_DAY = 5
 HELPER_NAME = "Index Engine helper"
 HELPER_VERSION = 1
 EXCLUDED = {
@@ -173,25 +180,37 @@ def eligible(row, linked=frozenset()):
 
 
 def propose(db, results, sites):
-    """Proposals for the dashboard's prune queue, from each site's prune plan. Read-only."""
+    """Proposals for the dashboard's prune queue, from each site's prune plan. Read-only. Every proposal passes the
+    noindex guard (engine/noindex_guard.py): a site that fails its gates, or a missing source, proposes nothing."""
+    from . import noindex_guard
     linked = {r[0] for r in db.execute("SELECT DISTINCT target FROM link_ops WHERE status='applied'")}
     done = {r[0] for r in db.execute("SELECT url FROM prune_ops WHERE status='applied'")}
+    guard = noindex_guard.Context(db)
     out = []
     for site in sites:
         if site in EXCLUDED:
             continue
         plan = ((results.get(site) or {}).get("recovery") or {}).get("plan") or []
         n = defaultdict(int)
+        held = 0
         for row in plan:
             got = eligible(row, linked | done)
             if not got:
                 continue
             action, why = got
+            blocked = noindex_guard.check(db, site, row["url"], action, guard, row.get("kind"), row.get("title"))
+            if blocked:
+                held += 1
+                continue
             n[action] += 1
             out.append({"id": prune_id(row["url"]), "site": site, "url": row["url"], "title": row.get("title") or "",
                         "action": action, "target": row.get("target") if action == "redirect" else None, "why": why,
                         "evidence": {k: row.get(k) for k in ("bucket", "flags", "google_impr_90d", "bing_impr", "words",
                                                              "age_days", "inbound_links")}})
+        if held:
+            site_why = guard.site_reasons(site)
+            log(f"[prune] {site}: {held} plan rows held by the noindex guard"
+                + (f" (site: {'; '.join(site_why)})" if site_why else ""))
         if n:
             log(f"[prune] {site}: {n['noindex']} pages to noindex and {n['redirect']} to redirect, waiting for approval")
     return out
@@ -286,17 +305,25 @@ def _fetch(url, bust=True):
     return requests.get(u, headers={"User-Agent": config.UA}, timeout=40, allow_redirects=False)
 
 
+def robots_layers(resp):
+    """{"header": X-Robots-Tag value, "meta": [content of each robots/googlebot meta tag]} as served. The helper sets
+    the header itself (template_redirect, HELPER_CODE above) but the meta only through the SEO plugin's filters: where
+    a page's robots meta does not pass through wpseo_robots / wp_robots, the header alone carries the noindex (the
+    mysticaldigits author page, Dec 2026: header noindex, meta index)."""
+    import re
+    metas = []
+    for m in re.finditer(r"<meta\b[^>]*>", resp.text[:200_000], re.I):
+        tag = m.group(0)
+        if re.search(r"name\s*=\s*[\"']?(robots|googlebot)\b", tag, re.I):
+            c = re.search(r"content\s*=\s*[\"']([^\"']*)[\"']", tag, re.I)
+            metas.append(c.group(1).strip() if c else "")
+    return {"header": resp.headers.get("X-Robots-Tag") or "", "meta": metas}
+
+
 def served_noindex(resp):
     """True when the response tells search engines not to index it (meta robots or X-Robots-Tag)."""
-    import re
-    if "noindex" in (resp.headers.get("X-Robots-Tag") or "").lower():
-        return True
-    head = resp.text[:200_000]
-    for m in re.finditer(r"<meta\b[^>]*>", head, re.I):
-        tag = m.group(0).lower()
-        if re.search(r"name\s*=\s*[\"']?(robots|googlebot)\b", tag) and "noindex" in tag:
-            return True
-    return False
+    lay = robots_layers(resp)
+    return "noindex" in lay["header"].lower() or any("noindex" in m.lower() for m in lay["meta"])
 
 
 def live_state(url, action, target=None):
@@ -347,8 +374,9 @@ def apply(db, items, settings, clients, report, undo_only=False):
     undo_only: process the undo requests and nothing else (changes are paused, but taking one back only lowers the risk)."""
     cap = max(0, min(MAX_PER_DAY, int(settings.get("prunes_per_site_per_day", DEFAULT_PER_DAY) or 0)))
     done = defaultdict(int)
-    for r in db.execute("SELECT site FROM prune_ops WHERE status='applied' AND julianday('now') - julianday(applied_at) < 1"):
-        done[r["site"]] += 1
+    for r in db.execute("SELECT site FROM prune_ops WHERE applied_at IS NOT NULL "
+                        "AND julianday('now') - julianday(applied_at) < 1"):
+        done[r["site"]] += 1                        # undone rules count too: an undo never frees a slot of the day
     ready, touched = {}, set()
     pace = pacing.Gate(db, settings, "prunes")       # an approved prune is a touch: Approve-all trickles at the budget
     for it in items:

@@ -15,7 +15,9 @@ def iso(days=0):
 
 
 def evidence(db, days=1, inbound=True, complete=True, equity=True):
-    """A site whose search data was read `days` ago on both engines, with Bing's link report and the 16-month history."""
+    """A site whose search data was read `days` ago on both engines, with Bing's link report and the 16-month history.
+    Pages with no known last edit get one 200 days ago (the noindex guard holds a page whose last edit is unknown)."""
+    edits_known(db)
     db.execute("UPDATE perf SET gsc_at=?, bing_at=?", (iso(days), iso(days)))
     db.execute("INSERT OR REPLACE INTO perf(url, site, gsc_at, bing_at) VALUES(?,?,?,?)", (f"https://{S}/#pull", S, iso(days), iso(days)))
     db.execute("INSERT OR REPLACE INTO page_trend(url, site, at) VALUES(?,?,?)", (f"https://{S}/#pull", S, iso(days)))
@@ -25,6 +27,36 @@ def evidence(db, days=1, inbound=True, complete=True, equity=True):
     if equity:
         db.execute("INSERT INTO equity_snapshots(site, start, end, rows, impr, clicks, method, status, at) "
                    "VALUES(?,?,?,?,?,?,?,?,?)", (S, "2025-08-01", "2026-11-28", 1, 1, 0, "equity-v2", "current", iso(days)))
+
+
+def edits_known(db, days=200):
+    db.execute("UPDATE urls SET lastmod=? WHERE site=? AND lastmod IS NULL", (iso(days), S))
+
+
+def ga4_read(db, days=1, state="ok", window=90):
+    """GA4's landing-page report for the site, read `days` ago over `window` days."""
+    end = (NOW - dt.timedelta(days=days + 2)).date()
+    store.set_meta(db, S, ga4={"property": "properties/1", "state": state, "fetched_at": iso(days),
+                               "window": {"start": (end - dt.timedelta(days=window - 1)).isoformat(),
+                                          "end": end.isoformat()}})
+
+
+def site_gates_pass(db, indexed=5, known=25, nav=()):
+    """The site-level noindex guard passes (engine/noindex_guard.py): Google indexes under half of `known` pages with a
+    verdict, GA4's 90-day report is fresh, and the home page was read recently with its links (`nav`: paths it links to
+    outside the content)."""
+    ga4_read(db)
+    edits_known(db)
+    for i in range(known):
+        db.execute("INSERT OR REPLACE INTO triage(url, site, bucket, flags) VALUES(?,?,?,?)",
+                   (f"https://{S}/verdict-{i}/", S, "INDEXED" if i < indexed else "CRAWLED_NOT_INDEXED", ""))
+    home = f"https://{S}/"
+    db.execute("INSERT OR IGNORE INTO urls(url, site, kind, first_seen) VALUES(?,?,?,?)", (home, S, "page", iso(400)))
+    db.execute("INSERT OR IGNORE INTO audits(url) VALUES(?)", (home,))
+    db.execute("UPDATE audits SET status=200, hops=0, checked_at=? WHERE url=?", (iso(1), home))
+    db.execute("INSERT OR REPLACE INTO links(src, dst, in_content) VALUES(?,?,1)", (home, f"https://{S}/some-article/"))
+    for p in nav:
+        db.execute("INSERT OR REPLACE INTO links(src, dst, in_content) VALUES(?,?,0)", (home, f"https://{S}/{p}/"))
 
 
 class PlanEvidenceTests(unittest.TestCase):
@@ -94,6 +126,7 @@ class ExecutionRevalidationTests(unittest.TestCase):
                         (iso(1), self.url))
         self.db.execute("INSERT INTO triage(url, site, bucket, flags) VALUES(?,?,?,?)", (self.url, S, "CRAWLED_NOT_INDEXED", ""))
         evidence(self.db)
+        site_gates_pass(self.db)
         self.item = {"id": "a" * 16, "site": S, "url": self.url, "action": "noindex", "status": "approved"}
 
     def test_clean_evidence_passes(self):

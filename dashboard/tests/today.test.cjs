@@ -174,7 +174,7 @@ if (require.main === module) {
     assert.ok(kinds.indexOf("fixes") > kinds.indexOf("requests"));
     const prune = cards.find((c) => c.key === "prune:efficientgptprompts.com");
     assert.equal(prune.title, "Noindex 282 pages on efficientgptprompts.com");
-    assert.match(prune.why, /^0 clicks in 90 days, under 20 impressions, 120\+ days old, no inbound links\. Applied 25 a day, about 12 days\. Undo any time\.$/);
+    assert.match(prune.why, /^0 clicks in 90 days, under 20 impressions, 120\+ days old, no inbound links\. Applied 5 a day, about 57 days\. Undo any time\.$/);
     assert.deepEqual(prune.cta, { label: "Approve all", action: "approve_prunes" });
     assert.deepEqual(prune.secondary, { label: "Review", href: "#/prune?site=efficientgptprompts.com" });
     assert.equal(cards.find((c) => c.kind === "strict").title, "gearuptofit.com needs your click: 3 links, 2 cleanups");

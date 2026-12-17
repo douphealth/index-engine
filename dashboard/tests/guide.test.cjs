@@ -345,7 +345,7 @@ test("the prune queue is one approval per site, biggest first", () => {
     ["affiliatemarketingforsuccess.com", 69], ["gearuptogrow.com", 30], ["frenchyfab.com", 8], ["micegoneguide.com", 3]]);
   assert.ok(prunes.every((p) => p.tier === 1 && p.label === "Approval"));
   assert.equal(prunes[0].title, "Noindex 282 pages on efficientgptprompts.com");
-  assert.equal(prunes[0].why, "0 clicks in 90 days, under 20 impressions, 120+ days old, no inbound links. Applied 25 a day, about 12 days. Undo any time.");
+  assert.equal(prunes[0].why, "0 clicks in 90 days, under 20 impressions, 120+ days old, no inbound links. Applied 5 a day, about 57 days. Undo any time.");
 });
 
 test("siteHealth puts the collapsed site first, red, with its next step", () => {

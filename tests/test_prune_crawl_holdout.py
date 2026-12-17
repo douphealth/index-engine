@@ -52,7 +52,11 @@ class EligibleTest(unittest.TestCase):
         self.assertEqual(got[0], "redirect")
 
     def test_excluded_sites_get_no_proposals(self):
+        from test_prune_evidence import evidence, iso, site_gates_pass
         db = new_db()
+        db.execute("INSERT INTO urls(url, site, first_seen, lastmod) VALUES(?,?,?,?)", (U, S, iso(400), iso(200)))
+        evidence(db)                    # the noindex guard: every source known, site under 50% indexed, navigation read
+        site_gates_pass(db)
         res = {"gearuptofit.com": {"recovery": {"plan": [plan_row(url="https://gearuptofit.com/x/")]}},
                S: {"recovery": {"plan": [plan_row()]}}}
         out = prune.propose(db, res, ["gearuptofit.com", S])
