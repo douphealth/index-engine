@@ -367,5 +367,82 @@ class CoordinationPublishesNoindex(unittest.TestCase):
         self.assertIn("another host", cp.valid(doc, S))
 
 
+class ReviewGates(unittest.TestCase):
+    """Review of PR #43: trust pages named by their ending or in another language, a menu link that is also in the text,
+    GA4 visits, and the AEO engine's age gates (published 180+ days, unedited 90+), the restore list judging age as of
+    the rule."""
+
+    def setUp(self):
+        self.db = new_db()
+        self.url = add_page(self.db, "forgotten-post")
+        evidence(self.db)
+        site_gates_pass(self.db)
+
+    def test_trust_posts_by_ending_or_our_prefix_and_pages_in_other_languages(self):
+        for slug in ("earnings-disclaimer", "amazon-affiliate-disclosure", "our-team", "our-editorial-policy",
+                     "website-privacy-policy"):
+            self.assertIsNotNone(ng.trust_reason(f"https://x.example/{slug}/", "post"), slug)
+        for slug in ("mentions-legales", "datenschutz", "a-propos", "chi-siamo", "aviso-legal"):
+            self.assertIsNotNone(ng.trust_reason(f"https://x.example/{slug}/", "page"), slug)
+        self.assertIsNotNone(ng.trust_reason("https://x.example/privacidad/", None))     # unknown kind: fail closed
+        self.assertIsNone(ng.trust_reason("https://x.example/what-your-numbers-reveal-about-you/", "post"))
+
+    def test_a_menu_link_that_is_also_in_the_text_is_navigation(self):
+        from engine import audit
+        from test_aeo_extract import FakeResp, Rp
+        home = f"https://{S}/"
+        html = (f'<html><head><title>Home</title></head><body><header><nav><a href="{self.url}">Menu</a></nav></header>'
+                f'<main><article><p>{"word " * 80}<a href="{self.url}">in the text</a></p></article></main></body></html>')
+        resp = FakeResp(200, html.encode("utf-8"))
+        resp.url = home
+        with patch.object(audit, "get", return_value=resp):
+            rec = audit.fetch_page(home, Rp())
+        self.assertIn((self.url, True, True), rec["links"])                 # both flags kept, not merged into one
+        self.db.execute("DELETE FROM links WHERE src=?", (home,))
+        audit.save(self.db, rec, None)
+        self.db.execute("UPDATE audits SET checked_at=?, status=200, hops=0 WHERE url=?", (iso(1), home))
+        self.assertIn(ng._bare(self.url), ng.nav_urls(self.db, S))
+        self.assertIn("navigation", " ".join(ng.check(self.db, S, self.url)))
+
+    def test_a_navigation_link_written_with_www_or_http_is_the_same_page(self):
+        self.db.execute("INSERT INTO links(src, dst, in_content) VALUES(?,?,0)",
+                        (f"https://{S}/", self.url.replace("https://", "http://www.")))
+        self.assertIn("navigation", " ".join(ng.check(self.db, S, self.url)))
+
+    def test_ga4_is_a_source_and_a_visit_blocks_the_page(self):
+        self.assertEqual(ng.check(self.db, S, self.url), [])
+        self.db.execute("INSERT INTO ga4_pages(site, url, channel, sessions, fetched_at) VALUES(?,?,?,?,?)",
+                        (S, self.url, "all", 3, iso(1)))
+        self.assertIn("3 GA4 sessions in 90 days", ng.check(self.db, S, self.url))
+        for state, days, window, want in (("no_property", 1, 90, "GA4 is unknown"), ("ok", 20, 90, "GA4 is stale"),
+                                          ("ok", 1, 30, "less than 90 days")):
+            from test_prune_evidence import ga4_read
+            ga4_read(self.db, days=days, state=state, window=window)
+            self.assertTrue(any(want in r for r in ng.site_reasons(self.db, S)), want)
+
+    def test_young_recently_edited_or_undated_pages_are_held(self):
+        cases = [("UPDATE urls SET first_seen=? WHERE url=?", iso(100), "published 100 days ago"),
+                 ("UPDATE urls SET lastmod=? WHERE url=?", iso(30), "edited 30 days ago"),
+                 ("UPDATE urls SET lastmod=? WHERE url=?", None, "last edit date is unknown")]
+        for sql, value, want in cases:
+            self.db.execute("SAVEPOINT s")
+            self.db.execute(sql, (value, self.url))
+            self.assertTrue(any(want in r for r in ng.check(self.db, S, self.url)), want)
+            self.db.execute("ROLLBACK TO s")
+            self.db.execute("RELEASE s")
+        self.assertEqual(ng.check(self.db, S, self.url), [])
+
+    def test_the_restore_list_judges_age_and_edits_as_of_the_rule(self):
+        db, trust, plain = incident_db()                                    # rules set 10 days ago
+        db.execute("UPDATE urls SET lastmod=? WHERE url=?", (iso(2), plain))   # an edit after the rule ...
+        db.execute("INSERT INTO post_saves(url, site, modified) VALUES(?,?,?)", (plain, S, iso(200)[:19]))
+        self.assertEqual({r["url"]: r["verdict"] for r in nr.build(db)}[plain], "keep")   # ... is not held against it
+        db.execute("DELETE FROM post_saves")
+        db.execute("INSERT INTO post_saves(url, site, modified) VALUES(?,?,?)", (plain, S, iso(40)[:19]))
+        row = {r["url"]: r for r in nr.build(db)}[plain]
+        self.assertEqual(row["verdict"], "restore")                         # edited 30 days before the rule
+        self.assertTrue(any("before the rule" in r for r in row["reasons"]))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4,7 +4,8 @@
   build(db)            every page this engine noindexed whose rule is still live (prune_ops applied), judged by today's
                        noindex guard (engine/noindex_guard.py). `restore` when it fails a gate on known data (trust or
                        utility page, in the navigation, site at or over 50% indexed, any click, 20+ impressions, Bing
-                       click, inbound link, indexed with clicks); `unconfirmed` when a source is missing (it cannot be
+                       click, a GA4 session, inbound link, indexed with clicks, published under 180 or edited under 90
+                       days before the rule was set); `unconfirmed` when a source is missing (it cannot be
                        judged either way); `keep` when it passes every gate. Trust pages first. Read-only.
   live(rows, n)        at most n polite GETs (one at a time, a pause between them, trust pages first): what the page
                        serves now, the robots meta tags and the X-Robots-Tag header, each on its own.
@@ -55,7 +56,9 @@ def build(db, sites=None):
     for op in ops:
         site, url = op["site"], op["url"]
         missing, site_fails = ctx.site_checks(site)
-        page = noindex_guard.page_reasons(db, site, url, "noindex", ctx)
+        # Age and last edit are judged as of when the rule was set; search evidence is the stored one.
+        page_missing, page = noindex_guard.page_checks(db, site, url, "noindex", ctx, at=op["applied_at"])
+        missing = list(missing) + page_missing
         u = _one(db, "SELECT kind FROM urls WHERE url=?", (url,))
         a = _one(db, "SELECT title FROM audits WHERE url=?", (url,))
         trust = noindex_guard.trust_reason(url, u["kind"] if u else "", (a["title"] if a else "") or "")

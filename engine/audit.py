@@ -423,8 +423,12 @@ def fetch_page(url, rp, keep_terms=False, prior=None):
         dst = norm(href, base=r.url)
         if not dst or not same_site(dst, site_host) or SKIP_LINK.search(urlsplit(dst).path) or same_page(dst, r.url):
             continue
-        links[dst] = links.get(dst, False) or in_content
-    rec["links"] = list(links.items())
+        # Two flags per destination: linked from the content anywhere, and linked outside it anywhere (menu, header,
+        # footer, sidebar). A page in the header menu AND in the body text is both; merging them into one flag made it
+        # look like a content-only link and hid it from the noindex guard's navigation gate.
+        c, nav = links.get(dst, (False, False))
+        links[dst] = (c or bool(in_content), nav or not in_content)
+    rec["links"] = [(d, c, nav) for d, (c, nav) in links.items()]
     rec["out_links"] = len(links)
     return rec
 
@@ -694,8 +698,9 @@ def save(db, rec, lastmod):
     db.execute(f"INSERT OR REPLACE INTO audits({','.join(cols)}) VALUES({','.join('?' * len(cols))})", [rec[c] for c in cols])
     if links is not None:                       # None: a 304 (_not_modified), the stored links stand
         db.execute("DELETE FROM links WHERE src=?", (rec["url"],))
-        db.executemany("INSERT OR IGNORE INTO links(src, dst, in_content) VALUES(?,?,?)",
-                       [(rec["url"], d, int(c)) for d, c in links])
+        if links:                               # nothing to insert: never name a column an old table may lack
+            db.executemany("INSERT OR IGNORE INTO links(src, dst, in_content, in_nav) VALUES(?,?,?,?)",
+                           [(rec["url"], d, int(c), int(x[0]) if x else int(not c)) for d, c, *x in links])
     if feats:
         try:
             aeo.save(db, rec["url"], *feats)
