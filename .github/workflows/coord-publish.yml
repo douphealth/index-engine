@@ -7,8 +7,10 @@ name: Publish coordination claims
 # (engine/update.py DATA_ONLY).
 
 on:
-  schedule:
-    - cron: "17 * * * *"
+  # Schedule paused 21 Dec 2026 (owner's writer freeze): no scheduled runs until the owner restores it.
+  # Rollback: remove the two '#' below. workflow_dispatch still allows a manual run.
+  # schedule:
+  #   - cron: "17 * * * *"
   workflow_dispatch:
 
 concurrency: coord-publish
