@@ -12,8 +12,10 @@ name: Hosted runner
 # secret, so a fork or a reader of the cache gets ciphertext only.
 
 on:
-  schedule:
-    - cron: "3-59/10 * * * *"
+  # Schedule paused 21 Dec 2026 (owner's writer freeze): no scheduled runs until the owner restores it.
+  # Rollback: remove the two '#' below. workflow_dispatch still allows a manual run.
+  # schedule:
+  #   - cron: "3-59/10 * * * *"
   workflow_dispatch:
 
 concurrency:
