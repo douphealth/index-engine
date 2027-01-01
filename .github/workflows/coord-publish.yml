@@ -2,7 +2,10 @@ name: Publish coordination claims
 
 # This engine's portfolio-coord/1 claims (engine/portfolio_coord.py), copied from the dashboard into data/coord/ so
 # the sibling engines can read them (douphealth/aeo-optimization reads data/coord/<domain>.json from main).
-# Unconfigured, empty and partial publications are explicitly unhealthy; valid partial updates are committed first.
+# Empty and partial publications are explicitly unhealthy; valid partial updates are committed first. Before the owner
+# has done stage 1 of docs/hosted-runner.md (neither secret exists) there is nothing to publish and nothing broken: the
+# run ends with a notice, and the siblings keep reporting this engine's claims as "none". Once a secret exists, every
+# failure is red again.
 # Commits touch data/coord/ only: CI and the dashboard deploy ignore them, and the engine adopts them without tests
 # (engine/update.py DATA_ONLY).
 
@@ -49,8 +52,14 @@ jobs:
           done
           exit 1
 
+      - name: Not set up yet (docs/hosted-runner.md stage 1)
+        if: steps.copy.outputs.status == 'unconfigured'
+        run: |
+          echo "### Not set up: no claims were published" >> "$GITHUB_STEP_SUMMARY"
+          echo "Add the repository secrets DASHBOARD_URL and ENGINE_TOKEN (docs/hosted-runner.md, stage 1). Nothing else is needed: the next hourly run publishes." >> "$GITHUB_STEP_SUMMARY"
+
       - name: Require complete coordination evidence
-        if: steps.copy.outputs.status != 'ok'
+        if: steps.copy.outputs.status != 'ok' && steps.copy.outputs.status != 'unconfigured'
         run: |
           echo "::error::Coordination incomplete; check copy step and docs/hosted-runner.md stage 1."
           exit 1

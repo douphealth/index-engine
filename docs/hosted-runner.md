@@ -66,7 +66,8 @@ variables → Actions): `DASHBOARD_URL` and `ENGINE_TOKEN` (the values in `Index
 coordination claims" once by hand. Check: `data/coord/<site>.json` appears on main, and AEO's next coordination
 report shows `douphealth/index-engine` with `state: ok` instead of `none`. Do this only after the PC runs this
 version: an older engine would treat each data commit as a code update.
-Rollback: delete the secrets (the workflow then does nothing) and, if wanted, `data/coord/`.
+Until both secrets exist the hourly run ends green with a "Not set up" notice; one without the other is a red run.
+Rollback: delete both secrets (the workflow then does nothing) and, if wanted, `data/coord/`.
 
 **Stage 2: state snapshots.** On the PC: `pip install cryptography`, then
 `python indexengine.py backup --new-key` (creates `D:\Claude\SEO-Setup\Index-Engine-Backup-Key.txt`; keep a copy
