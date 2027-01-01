@@ -7,13 +7,13 @@ document is missing, invalid or stale keeps its previous file. Needs DASHBOARD_U
     python tools/coord_publish.py data/coord
 
 Outcomes (exit code, and `status=` / `changed=` in $GITHUB_OUTPUT when the workflow runs it):
-  unconfigured   0, a ::warning:: annotation: the secrets are missing, nothing is fetched or committed. This used to
-                 leave the commit step to fail on a data/coord folder that did not exist (every hour, a red run that
-                 hid real failures).
+  unconfigured   0, a ::warning:: annotation: neither secret exists (the owner has not set this up), nothing is fetched
+                 or committed, and the run stays green: an hourly red run for a step nobody has taken hides real
+                 failures. One secret without the other is a mistake in the setup: failed.
   ok             0: every listed domain was valid and fresh (changed= how many files differ).
   partial        0, a ::warning:: per domain kept at its previous file (HTTP error, invalid, stale, future-dated).
-  failed         1, an ::error::: the dashboard did not answer, refused the token, or listed domains of which none
-                 could be published. A sibling then reads the previous files, which its own staleness rule ages out.
+  failed         1, an ::error::: only one of the secrets is set, the dashboard did not answer, refused the token, or
+                 listed domains of which none could be published. A sibling then reads the previous files, which its own staleness rule ages out.
 """
 import datetime as dt
 import json
@@ -126,7 +126,12 @@ def _write(p, text):
 
 def main(out_dir, today=None, session=None):
     url, token = os.environ.get("DASHBOARD_URL", "").strip().rstrip("/"), os.environ.get("ENGINE_TOKEN", "").strip()
-    if not url or not token:
+    if bool(url) != bool(token):
+        print(f"::error::coord-publish is half configured: the repository secret {'ENGINE_TOKEN' if url else 'DASHBOARD_URL'} "
+              "is missing (docs/hosted-runner.md, stage 1)")
+        _output(status="failed", changed=0)
+        return 1
+    if not url:
         print("::warning::coord-publish is not configured: add the repository secrets DASHBOARD_URL and ENGINE_TOKEN "
               "(docs/hosted-runner.md, stage 1). Nothing was fetched or committed.")
         _output(status="unconfigured", changed=0)

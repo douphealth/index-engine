@@ -80,6 +80,12 @@ class CoordPublishTest(unittest.TestCase):
         self.assertEqual(self.outputs(), {"status": "unconfigured", "changed": "0"})
         self.assertFalse(self.out.exists())          # the commit step is skipped: no `git add` on a missing folder
 
+    def test_one_secret_without_the_other_is_a_failure(self):
+        for env in ({"DASHBOARD_URL": "https://dash.example"}, {"ENGINE_TOKEN": "t"}):
+            self.gh.unlink(missing_ok=True)
+            self.assertEqual(self.run_main(env), 1)
+            self.assertEqual(self.outputs(), {"status": "failed", "changed": "0"})
+
     def test_valid_documents_are_written_and_read_back_by_the_sibling_parser(self):
         s = Session(["gearuptofit.com"], {"gearuptofit.com": doc()})
         self.assertEqual(self.run_main(ENV, s), 0)
@@ -130,7 +136,7 @@ class CoordPublishTest(unittest.TestCase):
     def test_the_workflow_skips_the_commit_unless_files_changed(self):
         wf = (ROOT / ".github" / "workflows" / "coord-publish.yml").read_text()
         self.assertIn("id: copy", wf)
-        self.assertIn("if: steps.copy.outputs.status != 'ok'", wf)
+        self.assertIn("if: steps.copy.outputs.status != 'ok' && steps.copy.outputs.status != 'unconfigured'\n", wf)
         self.assertIn("if: steps.copy.outputs.changed != '' && steps.copy.outputs.changed != '0'", wf)
 
 
